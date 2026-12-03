@@ -205,8 +205,9 @@ typedef struct lan_endpoint {
 
 typedef struct lan_relay {
     u32 address;
-    u16 port, token_size;
-    u64 xuid, next_register_us;
+    u16 port, token_size, observed_port;
+    u64 xuid, next_register_us, register_sent_us;
+    u32 rtt_min_ms, rtt_avg_ms;
     u8 token[RELAY_TOKEN_LIMIT], nonce[8];
     int ready, awaiting_ack, missed_acks;
 } lan_relay;
@@ -924,6 +925,7 @@ static void relay_register(u64 now)
     copy(wire + 20, relay->nonce, sizeof(relay->nonce));
     put16(wire + 28, relay->token_size);
     copy(wire + 30, relay->token, relay->token_size);
+    relay->register_sent_us = now;
     relay->awaiting_ack = relay_send(wire, 30 + relay->token_size) == LAN_HOST_OK;
     if (!relay->awaiting_ack && relay->missed_acks < 3)
         relay->missed_acks++;
@@ -1708,6 +1710,15 @@ static void receive_datagram(const u8 *wire, u32 size, u32 address, u16 port, u6
         store32(g_lan.xnaddr + XNADDR_INA_ONLINE, observed_ip);
         store16(g_lan.xnaddr + XNADDR_PORT_ONLINE, observed_port);
         copy(g_lan.xnaddr + XNADDR_ONLINE, g_lan.mac, 6);
+        relay->observed_port = observed_port;
+        if (relay->register_sent_us != 0 && now >= relay->register_sent_us) {
+            u32 rtt_ms = (u32)((now - relay->register_sent_us + 500ull) / 1000ull);
+            if (rtt_ms < 1) rtt_ms = 1;
+            if (rtt_ms > 2000) rtt_ms = 2000;
+            if (relay->rtt_min_ms == 0 || rtt_ms < relay->rtt_min_ms)
+                relay->rtt_min_ms = rtt_ms;
+            relay->rtt_avg_ms = relay->rtt_avg_ms == 0 ? rtt_ms : (relay->rtt_avg_ms * 3u + rtt_ms + 2u) / 4u;
+        }
         relay->ready = 1;
         relay->awaiting_ack = 0;
         relay->missed_acks = 0;
@@ -2656,4 +2667,47 @@ PORT_MS_ABI void port_lan_wait(unsigned int activity, unsigned int timeout_ms)
         lan_host_wait(remaining);
     }
     lan_host_unlock();
+}
+
+PORT_MS_ABI int port_lan_relay_rtt(unsigned int *min_ms, unsigned int *med_ms)
+{
+    lan_host_lock();
+    u32 rmin = g_lan.relay.rtt_min_ms;
+    u32 ravg = g_lan.relay.rtt_avg_ms;
+    lan_host_unlock();
+    if (ravg == 0)
+        return 0;
+    if (min_ms != 0)
+        *min_ms = rmin != 0 ? rmin : ravg;
+    if (med_ms != 0)
+        *med_ms = ravg;
+    return 1;
+}
+
+PORT_MS_ABI int port_lan_nat_type(void)
+{
+    lan_host_lock();
+    if (!g_lan.running) {
+        lan_host_unlock();
+        return 1; // XONLINE_NAT_OPEN before LAN starts
+    }
+    u64 now = now_us();
+    int direct_remote = 0, relayed_remote = 0;
+    for (int i = 0; i < LAN_ENDPOINT_LIMIT; i++) {
+        const lan_endpoint *e = &g_lan.endpoints[i];
+        if (!e->used || e->local || now - e->seen_us > 15000000ull)
+            continue;
+        if (direct_fresh(e, now))
+            direct_remote++;
+        else if (e->fallback_us != 0 && now >= e->fallback_us)
+            relayed_remote++;
+    }
+    int port_remapped = g_lan.relay.ready && g_lan.relay.observed_port != 0
+        && g_lan.host_port != 0 && g_lan.relay.observed_port != g_lan.host_port;
+    lan_host_unlock();
+    if (relayed_remote > 0 && direct_remote == 0)
+        return 3; // XONLINE_NAT_STRICT: remote peers cannot reach us directly
+    if (relayed_remote > 0 || port_remapped)
+        return 2; // XONLINE_NAT_MODERATE: NAT port rewrite or partial hole-punching
+    return 1;     // XONLINE_NAT_OPEN
 }

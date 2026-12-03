@@ -75,6 +75,14 @@ enum e_transport_platform;
 // @address 0x3d16c8 network_session_get_join_refuse_reason
 // @address 0x3cd870 ?set_default_session_parameters@c_network_session@@QAAXXZ
 // @address 0x3ce9c8 ?get_secure_key@c_network_session@@QBA_NPAUs_transport_secure_identifier@@PAUs_transport_secure_key@@PAW4e_transport_platform@@@Z
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" {
+char *getenv(const char *name);
+void port_write_error(const char *text);
+int _snprintf(char *buffer, size_t count, const char *format, ...);
+}
+#endif
+
 // @address 0x3cf5e8 ?host_delegate_host@c_network_session@@QAA_NJ_N0@Z
 // @address 0x3d0af0 ?check_to_send_peer_join_abort@c_network_session@@QAAXXZ
 // @address 0x3d1d68 ?acknowledge_join_request@c_network_session@@QAAXPBUtransport_address@@W4e_network_join_refuse_reason@@@Z
@@ -2405,6 +2413,66 @@ __forceinline void c_network_session::idle()
             network_session_update_membership(this);
 
         (*(c_network_session_parameters *)m_session_parameters).update();
+
+#if !defined(_XBOX) || defined(__clang__)
+        {
+            static int s_net_log = -1;
+            static unsigned long s_last_stat_time[4] = { 0, 0, 0, 0 };
+            if (s_net_log < 0)
+            {
+                const char *v = getenv("HALO3_NET_LOG");
+                s_net_log = (v != 0 && v[0] != 0 && v[0] != '0') ? 1 : 0;
+            }
+            if (s_net_log && established() && m_session_type >= 0 && m_session_type < 4)
+            {
+                unsigned long now = network_time_get();
+                if (now - s_last_stat_time[m_session_type] >= 3000)
+                {
+                    s_last_stat_time[m_session_type] = now;
+                    char line[384];
+                    long mode = (*(c_network_session_parameters *)m_session_parameters).m_parameters.session_mode.get();
+                    long host_ch = m_session_membership.get_host_observer_channel_index();
+                    long hrtt = -1, hloss = -1, hbw = -1;
+                    if (host_ch >= 0 && host_ch < 32 && m_observer)
+                    {
+                        hrtt = m_observer->m_channel_observers[host_ch].latency_average;
+                        hloss = m_observer->m_channel_observers[host_ch].loss_average;
+                        hbw = m_observer->m_channel_observers[host_ch].stream_bandwidth_bps;
+                    }
+                    _snprintf(line, sizeof(line) - 1,
+                        "net-stat: type=%d state=%d mode=%ld is_host=%d local=%ld host=%ld peers=%ld bw=%ld cap=%ld host_rtt=%ldms host_loss=%ld%% host_stream=%ld\n",
+                        (int)m_session_type, (int)m_local_state, mode, is_host() ? 1 : 0,
+                        m_session_membership.local_peer_index(), m_session_membership.host_peer_index(),
+                        m_session_membership.get_peer_count(),
+                        m_observer ? m_observer->m_bandwidth_bps : -1L,
+                        m_observer ? m_observer->m_stream_bandwidth_cap_bps : -1L,
+                        hrtt, hloss, hbw);
+                    line[sizeof(line) - 1] = 0;
+                    port_write_error(line);
+                    if (is_host() && m_observer && m_session_type == _network_session_type_group)
+                    {
+                        for (long p = m_session_membership.get_first_peer(); p != -1; p = m_session_membership.get_next_peer(p))
+                        {
+                            if (p == m_session_membership.local_peer_index())
+                                continue;
+                            long ch = m_session_membership.m_peer_channels[p].observer_channel_index;
+                            if (ch >= 0 && ch < 32)
+                            {
+                                _snprintf(line, sizeof(line) - 1,
+                                    "net-stat:   remote peer=%ld rtt=%ldms loss=%ld%% stream=%ld max=%ld\n",
+                                    p, m_observer->m_channel_observers[ch].latency_average,
+                                    m_observer->m_channel_observers[ch].loss_average,
+                                    m_observer->m_channel_observers[ch].stream_bandwidth_bps,
+                                    m_observer->m_channel_observers[ch].stream_maximum_bandwidth_bps);
+                                line[sizeof(line) - 1] = 0;
+                                port_write_error(line);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#endif
 
         if (simulation_is_initialized())
         {

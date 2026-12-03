@@ -126,6 +126,10 @@ int port_lan_qos_lookup(unsigned int count, const void *const *xnaddrs, const vo
     void *event, void **qos);
 int port_lan_qos_release(void *qos);
 int port_lan_qos_listen_stats(const void *xnkid, void *stats);
+// Measured UDP RTT (milliseconds) to the Live H3RL relay; returns 1 when measured, 0 before the first ACK.
+PORT_MS_ABI int port_lan_relay_rtt(unsigned int *min_ms, unsigned int *med_ms);
+// Observed NAT type from relay port mapping and direct-vs-relayed peer reachability: 1=Open, 2=Moderate, 3=Strict.
+PORT_MS_ABI int port_lan_nat_type(void);
 
 #ifdef __cplusplus
 }

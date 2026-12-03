@@ -1395,13 +1395,13 @@ static void apply_pc_broadband_network_configuration(s_network_configuration *co
         config->channel_configuration.establishment_timeout = receive_grace_msec;
 #endif
     config->observer.simulation_packet_rate = 30.0f;
-    config->observer.stream_minimum_bandwidth_bps = 0x10000;
-    config->observer.stream_minimum_game_bps = 0x20000;
+    config->observer.stream_minimum_bandwidth_bps = 0x4000;
+    config->observer.stream_minimum_game_bps = 0x10000;
     config->observer.stream_desired_bps = 0x40000;
     config->observer.stream_desired_high_priority_bps = 0x60000;
     config->observer.stream_desired_low_priority_bps = 0x60000;
-    config->observer.stream_initial_maximum_bps = 0x800000;
-    config->observer.stream_initial_low_maximum_bps = 0x800000;
+    config->observer.stream_initial_maximum_bps = 0x200000;
+    config->observer.stream_initial_low_maximum_bps = 0x180000;
     config->observer.stream_maximum_bandwidth_bps = 0x1000000;
     config->observer.stream_maximum_probe_bps = 0x60000;
     config->observer.stream_bandwidth_step_bps = 0x20000;

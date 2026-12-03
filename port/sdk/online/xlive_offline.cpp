@@ -372,7 +372,17 @@ DWORD XOnlineCleanup()
     return ERROR_SUCCESS;
 }
 
-XONLINE_NAT_TYPE XOnlineGetNatType() { return XONLINE_NAT_OPEN; } // no router between this console and the Internet
+XONLINE_NAT_TYPE XOnlineGetNatType()
+{
+    if (port_lan_active()) {
+        int nat = port_lan_nat_type();
+        if (nat == 3)
+            return XONLINE_NAT_STRICT;
+        if (nat == 2)
+            return XONLINE_NAT_MODERATE;
+    }
+    return XONLINE_NAT_OPEN;
+}
 
 // ---- content ----
 //
@@ -2063,10 +2073,14 @@ INT XNetQosServiceLookup(DWORD dwFlags, HANDLE hEvent, XNQOS **ppxnqos)
             q.axnqosinfo[0].bFlags = XNET_XNQOSINFO_COMPLETE | XNET_XNQOSINFO_TARGET_CONTACTED;
             q.axnqosinfo[0].cProbesXmit = 4;
             q.axnqosinfo[0].cProbesRecv = 4;
-            q.axnqosinfo[0].wRttMinInMsecs = 20;
-            q.axnqosinfo[0].wRttMedInMsecs = 20;
-            q.axnqosinfo[0].dwUpBitsPerSec = 10000000;
-            q.axnqosinfo[0].dwDnBitsPerSec = 10000000;
+            unsigned int rtt_min = 50, rtt_med = 50;
+            port_lan_relay_rtt(&rtt_min, &rtt_med);
+            q.axnqosinfo[0].wRttMinInMsecs = (WORD)(rtt_min > 0xffffu ? 0xffffu : rtt_min);
+            q.axnqosinfo[0].wRttMedInMsecs = (WORD)(rtt_med > 0xffffu ? 0xffffu : rtt_med);
+            // Conservative 2 Mbps baseline (sufficient for 16-player host capacity without falsely
+            // claiming 10 Mbps or continually disputing real in-match bandwidth measurements).
+            q.axnqosinfo[0].dwUpBitsPerSec = 2000000;
+            q.axnqosinfo[0].dwDnBitsPerSec = 2000000;
             *ppxnqos = &q;
             if (hEvent != 0)
                 SetEvent(hEvent);

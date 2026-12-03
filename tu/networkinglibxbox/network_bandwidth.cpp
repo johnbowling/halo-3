@@ -203,7 +203,7 @@ static __forceinline void network_bandwidth_set_estimated_bandwidth(c_network_ob
 {
   if (!observer->m_bandwidth_locked) {
     if (bandwidth == -1) {
-      observer->m_bandwidth_bps = 0x1000000; // PC broadband: 16 Mbps default (was 1 Mbps)
+      observer->m_bandwidth_bps = 0x200000; // Conservative 2 Mbps default until measured (still 16p-capable, avoids fake 16 Mbps)
       observer->m_stream_low_bandwidth = true;
     } else {
       observer->m_bandwidth_bps = MIN(MAX(bandwidth, observer->m_configuration->stream_minimum_estimated_bandwidth_bps), 0x1000000);

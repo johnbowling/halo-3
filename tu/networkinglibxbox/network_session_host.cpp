@@ -146,6 +146,14 @@ static __forceinline void network_session_host_log_score_key(const s_bandwidth_h
         total += score_key[index];
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" {
+char *getenv(const char *name);
+void port_write_error(const char *text);
+int _snprintf(char *buffer, size_t count, const char *format, ...);
+}
+#endif
+
 // @address 0x4260c8 ?find_good_peer_to_be_host@c_network_session@@QAA?AUs_network_session_find_host@@W4e_bandwidth_configuration_host_preference@@_N11JJJ1@Z
 s_network_session_find_host c_network_session::find_good_peer_to_be_host(e_bandwidth_configuration_host_preference host_preference,
     bool prefer_current_host, bool exclude_current_host, bool unused_flag, long maximum_peer_count, long excluded_peer_mask,
@@ -233,6 +241,87 @@ s_network_session_find_host c_network_session::find_good_peer_to_be_host(e_bandw
             minimum_latency = peer_latency[peer_index];
         peer_valid[peer_index] = true;
     }
+
+#if !defined(_XBOX) || defined(__clang__)
+    bool peer_clustered[16];
+    memset(peer_clustered, 0, sizeof(peer_clustered));
+    // In Xbox Live matchmaking, co-located multi-instance bot clusters (3+ peers sharing one public IP)
+    // artificially dominate average lobby RTT via 0ms loopback pings to each other while suffering heavy
+    // host badness (connection_quality). Prefer healthy non-clustered peers with full connectivity when available,
+    // falling back cleanly if none remain (e.g. second-team host check or host leaving).
+    if (m_session_class == _network_session_class_xbox_live)
+    {
+        unsigned long peer_ip[16];
+        memset(peer_ip, 0, sizeof(peer_ip));
+        for (long p = membership->get_first_peer(); p != NONE; p = membership->get_next_peer(p))
+        {
+            const unsigned char *raw = reinterpret_cast<const unsigned char *>(&membership->get_peer(p)->secure_address);
+            unsigned long online_ip = ((unsigned long)raw[4] << 24) | ((unsigned long)raw[5] << 16)
+                | ((unsigned long)raw[6] << 8) | (unsigned long)raw[7];
+            unsigned long lan_ip = ((unsigned long)raw[0] << 24) | ((unsigned long)raw[1] << 16)
+                | ((unsigned long)raw[2] << 8) | (unsigned long)raw[3];
+            peer_ip[p] = online_ip != 0 ? online_ip : lan_ip;
+        }
+        long best_conn = 0;
+        for (long p = 0; p < 16; p++)
+        {
+            if (peer_ip[p] != 0)
+            {
+                long same_ip = 0;
+                for (long q = 0; q < 16; q++)
+                {
+                    if (peer_ip[q] == peer_ip[p])
+                        same_ip++;
+                }
+                if (same_ip >= 3)
+                    peer_clustered[p] = true;
+            }
+            if (peer_valid[p])
+            {
+                long cmask = membership->get_peer(p)->properties.connectivity.peer_connectivity_mask & valid_peer_mask;
+                if (membership->host_peer_index() == p)
+                    cmask &= ~ignored_connectivity_mask;
+                long ccnt = count_bits<long>(cmask);
+                if (ccnt > best_conn)
+                    best_conn = ccnt;
+            }
+        }
+        bool has_clean_non_clustered = false;
+        bool has_non_clustered = false;
+        for (long p = 0; p < 16; p++)
+        {
+            if (!peer_valid[p] || peer_clustered[p])
+                continue;
+            long cmask = membership->get_peer(p)->properties.connectivity.peer_connectivity_mask & valid_peer_mask;
+            if (membership->host_peer_index() == p)
+                cmask &= ~ignored_connectivity_mask;
+            if (count_bits<long>(cmask) < best_conn)
+                continue;
+            has_non_clustered = true;
+            if (peer_quality[p] < 25)
+                has_clean_non_clustered = true;
+        }
+        if (has_clean_non_clustered || has_non_clustered)
+        {
+            minimum_quality = 100;
+            minimum_latency = 100;
+            for (long p = 0; p < 16; p++)
+            {
+                if (!peer_valid[p])
+                    continue;
+                if (peer_clustered[p] || (has_clean_non_clustered && peer_quality[p] >= 25))
+                {
+                    peer_valid[p] = false;
+                    continue;
+                }
+                if ((long)peer_quality[p] < minimum_quality)
+                    minimum_quality = (long)peer_quality[p];
+                if ((long)peer_latency[p] < minimum_latency)
+                    minimum_latency = (long)peer_latency[p];
+            }
+        }
+    }
+#endif
 
     for (long tier = 7; tier > 0; tier--)
     {
@@ -366,6 +455,57 @@ s_network_session_find_host c_network_session::find_good_peer_to_be_host(e_bandw
 
     if (unused_flag2)
         network_session_host_log_score_key(&configuration->host_preference_weights[host_preference], peer_scores);
+
+#if !defined(_XBOX) || defined(__clang__)
+    {
+        static int s_net_log = -1;
+        if (s_net_log < 0)
+        {
+            const char *v = getenv("HALO3_NET_LOG");
+            s_net_log = (v != 0 && v[0] != 0 && v[0] != '0') ? 1 : 0;
+        }
+        if (s_net_log)
+        {
+            char line[384];
+            _snprintf(line, sizeof(line) - 1,
+                "net-host: pref=%d prefer_cur=%d cur=%ld local=%ld chosen=%ld second=%ld all_conn=%d host_full=%d max_peers=%ld\n",
+                (int)host_preference, prefer_current_host ? 1 : 0, membership->host_peer_index(),
+                membership->local_peer_index(), host_peer_index, second_host_peer_index,
+                all_peers_connected ? 1 : 0, host_fully_connected ? 1 : 0, maximum_peer_count);
+            line[sizeof(line) - 1] = 0;
+            port_write_error(line);
+            for (long p = membership->get_first_peer(); p != NONE; p = membership->get_next_peer(p))
+            {
+                const s_network_session_peer *peer = membership->get_peer(p);
+                const s_network_session_peer_properties *props = &peer->properties;
+                char name[20];
+                int ni = 0;
+                for (; ni < 15 && props->name[ni] != 0; ni++)
+                    name[ni] = (props->name[ni] >= 32 && props->name[ni] < 127) ? (char)props->name[ni] : '?';
+                name[ni] = 0;
+                unsigned long pflags = 0;
+                for (long pi = 0; pi < 4; pi++)
+                {
+                    const s_network_session_player *pl = membership->get_player_from_peer(p, pi);
+                    if (pl)
+                        pflags |= pl->configuration.client.player_flags;
+                }
+                _snprintf(line, sizeof(line) - 1,
+                    "net-host:   peer=%ld%s%s name=\"%s\" valid=%d clust=%d st=%d pl=%ld nat=%ld up=%ld dn=%ld flg=%d rtt=%ldms q=%lu bad=%ld pflg=0x%lx ccnt=%u qt=%u lt=%u score=0x%lx\n",
+                    p, (p == membership->local_peer_index() ? "[L]" : ""),
+                    (p == membership->host_peer_index() ? "[H]" : ""),
+                    name, peer_valid[p] ? 1 : 0, peer_clustered[p] ? 1 : 0, (int)peer->connection_state, peer->player_count,
+                    props->nat_type, props->upstream_bandwidth, props->downstream_bandwidth,
+                    props->is_peer_flagged ? 1 : 0, props->connectivity.latency_average_msec,
+                    props->connection_quality, props->connectivity_badness, pflags,
+                    (unsigned)peer_connection_count[p], (unsigned)peer_quality_tier[p],
+                    (unsigned)peer_latency_tier[p], peer_scores[p]);
+                line[sizeof(line) - 1] = 0;
+                port_write_error(line);
+            }
+        }
+    }
+#endif
 
     result.host_peer_index = host_peer_index;
     result.second_host_peer_index = second_host_peer_index;
