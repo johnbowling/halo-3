@@ -207,6 +207,11 @@ void c_life_cycle_state_handler_matchmaking_assemble_match::handle_missing_requi
         this->disband_group_session();
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" int port_config_bot_backfill(void);
+extern "C" bool network_session_group_has_bot_cluster_peers(const c_network_session *session);
+#endif
+
 // @address 0x3e7218 ?ready_to_lockdown@c_life_cycle_state_handler_matchmaking_assemble_match@@AAA_NXZ
 bool c_life_cycle_state_handler_matchmaking_assemble_match::ready_to_lockdown()
 {
@@ -220,6 +225,13 @@ bool c_life_cycle_state_handler_matchmaking_assemble_match::ready_to_lockdown()
         result = true;
     if (!result)
     {
+#if !defined(_XBOX) || defined(__clang__)
+        // In Delay 45s mode, hold open human-reserved slots for 45s when bots are in the lobby
+        // so other humans searching the playlist have a real window to find and join before lockdown.
+        if (port_config_bot_backfill() == 1 && network_session_group_has_bot_cluster_peers(group) &&
+            network_time_since(m_start_time) < 45000)
+            return false;
+#endif
         long start_early_seconds = hopper->get_gather_start_game_early_seconds();
         long give_up_seconds = hopper->get_gather_give_up_seconds();
         long start_early_countdown = assemble_match_maximum(0, start_early_seconds -

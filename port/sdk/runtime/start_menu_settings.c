@@ -49,6 +49,9 @@ static const port_setting_descriptor k_audio_network_rows[] = {
       { "off", "default" }, { "Off", "System Default" } },
     { PORT_SETTING_LAN, "System Link (LAN)", "System Link games with other PCs on this network.",
       { "1", "0" }, { "On", "Off" } },
+    { PORT_SETTING_BOT_BACKFILL, "Bot Backfill",
+      "Normal: allow bots right away. Delay 45s: hold open slots for humans first. Humans Only: block bot clusters.",
+      { "normal", "delay", "off" }, { "Normal", "Delay 45s", "Humans Only" } },
 };
 
 // The Keyboard & Mouse page's settings ([input]): what the mouse does, the crouch key's mode and the preset the

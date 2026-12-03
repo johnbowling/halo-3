@@ -55,6 +55,7 @@ enum port_setting {
     PORT_SETTING_LAN_PEER,      // [network] lan_peer       HALO3_LAN_PEER       ip[:port],...
     PORT_SETTING_LIVE_SERVER,   // [network] live_server    HALO3_LIVE_SERVER    http://host:port
     PORT_SETTING_COOP_4P,       // [network] coop_4p        HALO3_COOP_4P        1 | 0                            (live)
+    PORT_SETTING_BOT_BACKFILL,  // [network] bot_backfill   HALO3_BOT_BACKFILL   normal | delay | off             (live)
     PORT_SETTING_MAPS_DIR,      // [paths]   maps_dir       HALO3_DISC           the maps' folder, or the game folder
     PORT_SETTING_SHADERS_PACK,  // [paths]   shaders_pack   HALO3_SHADER_PACK    the shader pack file
     PORT_SETTING_SHADERS_PACK_DXIL, // [paths] shaders_pack_dxil HALO3_SHADER_PACK_DXIL the Direct3D 12 renderer's pack
@@ -134,6 +135,7 @@ PORT_MS_ABI unsigned int port_config_shadow_resolution(void); // 512 original, 1
 PORT_MS_ABI int port_config_splitscreen_full_quality(void); // 0 original console reductions, 1 full quality
 PORT_MS_ABI int port_config_splitscreen_symmetric_hud(void); // 0 retail TV overscan, 1 symmetric per viewport
 PORT_MS_ABI int port_config_coop_4p(void);     // 1 on, 0 off
+PORT_MS_ABI int port_config_bot_backfill(void); // 0 normal, 1 delay 45s, 2 off (humans only)
 // [audio] microphone: "off", "default", or a host capture device ID (live). Returns its length.
 PORT_MS_ABI unsigned int port_config_mic_device(char *out, unsigned int capacity);
 // [input]: the keyboard and mouse (port/sdk/input/port_input.h). Any thread.

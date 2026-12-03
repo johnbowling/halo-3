@@ -88,6 +88,10 @@ static __forceinline void logic_matchmaking_seeker_get_skill_limits_for_preferen
     network_matchmaking_build_allowed_skill_range(session_properties, g_network_configuration.strict_skill_range_end, minimum_skill_level, maximum_skill_level);
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" bool user_interface_matchmaking_get_cached_hopper_population(unsigned short hopper_id, long *out_population);
+#endif
+
 // @address 0x43ee28 ?search_begin@c_matchmaking_seeker@@QAAXPBUs_matchmaking_seeker_search_start_parameters@@PBUs_matchmaking_session_properties@@PAVc_matchmaking_quality@@@Z
 void c_matchmaking_seeker::search_begin(const s_matchmaking_seeker_search_start_parameters *search_start_parameters,
     const s_matchmaking_session_properties *session_properties, c_matchmaking_quality *matchmaking_quality)
@@ -122,6 +126,24 @@ void c_matchmaking_seeker::search_begin(const s_matchmaking_seeker_search_start_
         m_search_state = 2;
         m_search_state_timeout = g_network_configuration.matchmaking_search_state_timeout;
     }
+#if !defined(_XBOX) || defined(__clang__)
+    else if (m_search_preference != 1 /* Best Skill */)
+    {
+        // In low-population playlists (<= 100 reported players, accounting for bot-inflated counts),
+        // skip ~15 slow narrow strict-skill/region queries and jump straight to wide/any search so
+        // real humans find each other immediately.
+        long hopper_pop = -1;
+        bool have_pop = user_interface_matchmaking_get_cached_hopper_population(
+            (unsigned short)m_session_properties.hopper_identifier, &hopper_pop);
+        if (!have_pop || hopper_pop <= 100)
+        {
+            m_search_state = 2;
+            m_search_state_timeout = g_network_configuration.matchmaking_search_state_timeout > 0
+                ? g_network_configuration.matchmaking_search_state_timeout - 1
+                : 0;
+        }
+    }
+#endif
     if (search_start_parameters->flag_2_enabled)
         m_flags.m_storage |= 2;
     else

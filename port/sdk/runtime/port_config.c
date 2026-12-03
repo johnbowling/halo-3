@@ -59,6 +59,7 @@ static const char *const k_renderers[] = { "auto", "vulkan", "d3d12", 0 };
 static const char *const k_draw_distances[] = { "1", "2", "4", 0 };
 static const char *const k_anisotropies[] = { "0", "4", "8", "16", 0 };
 static const char *const k_shadow_resolutions[] = { "512", "1024", "2048", 0 };
+static const char *const k_bot_backfill_modes[] = { "normal", "delay", "off", 0 };
 static const char *const k_kbm_presets[] = { "modern", "classic", 0 }; // port_kbm_preset's order
 
 typedef struct {
@@ -111,6 +112,8 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "a Live server (https://host or http://host:port); empty: Live is off" },
     { k_section_network, "coop_4p", "HALO3_COOP_4P", k_kind_flag, 1, 0, 0, 0, "1",
       "4-player local and System Link campaign co-op: 1 on, 0 off" },
+    { k_section_network, "bot_backfill", "HALO3_BOT_BACKFILL", k_kind_choice, 1, 0, 0, k_bot_backfill_modes, "normal",
+      "matchmaking bot backfill when gathering: normal, delay (hold slots for humans 45s), or off (humans only)" },
     { k_section_paths, "maps_dir", "HALO3_DISC", k_kind_path, 0, 0, 0, 0, "",
       "the game folder (with maps/ and bink/ in it), or its maps folder" },
     { k_section_paths, "shaders_pack", "HALO3_SHADER_PACK", k_kind_path, 0, 0, 0, 0, "",
@@ -157,7 +160,8 @@ static int exported(int setting)
     return k_settings[setting].section < k_section_input && setting != PORT_SETTING_HD_TEXT &&
            setting != PORT_SETTING_DRAW_DISTANCE && setting != PORT_SETTING_ANISOTROPY &&
            setting != PORT_SETTING_SHADOW_RES && setting != PORT_SETTING_SPLITSCREEN_QUALITY &&
-           setting != PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD && setting != PORT_SETTING_MIC_DEVICE && setting != PORT_SETTING_COOP_4P;
+           setting != PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD && setting != PORT_SETTING_MIC_DEVICE &&
+           setting != PORT_SETTING_COOP_4P && setting != PORT_SETTING_BOT_BACKFILL;
 }
 
 static const char k_file_comment[] =
@@ -1414,6 +1418,19 @@ PORT_MS_ABI int port_config_splitscreen_full_quality(void) { return flag_now(POR
 PORT_MS_ABI int port_config_splitscreen_symmetric_hud(void) { return flag_now(PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD, 1); }
 
 PORT_MS_ABI int port_config_coop_4p(void) { return flag_now(PORT_SETTING_COOP_4P, 1); }
+
+PORT_MS_ABI int port_config_bot_backfill(void)
+{
+    char value[PORT_CONFIG_VALUE];
+    config_lock();
+    current(PORT_SETTING_BOT_BACKFILL, value);
+    config_unlock();
+    if (same(value, "delay"))
+        return 1;
+    if (same(value, "off"))
+        return 2;
+    return 0;
+}
 
 PORT_MS_ABI unsigned int port_config_mic_device(char *out, unsigned int capacity)
 {

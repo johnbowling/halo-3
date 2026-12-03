@@ -3833,6 +3833,15 @@ PORT_MS_ABI int port_live_session_search(u32 proc_index, u32 max_results, u32 nu
         }
     }
     lan_host_pages_free(resp, LIVE_RESP_BUF_SIZE);
+    if (g_live.log_enabled) {
+        char line[96];
+        sbuf l;
+        sb_init(&l, line, sizeof(line));
+        sb_str(&l, "live: sessions/search returned ");
+        sb_u64(&l, count);
+        sb_str(&l, " session(s)");
+        lan_host_log(line);
+    }
     *count_out = count;
     return 0;
 }

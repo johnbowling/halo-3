@@ -334,7 +334,11 @@ void user_interface_matchmaking_update_hopper_statistics_for_screen(
     url.name[0] = 0;
     url.service_type = 0;
     url.cache_mode = 0;
+#if !defined(_XBOX) || defined(__clang__)
+    url.lifetime_seconds = 30;
+#else
     url.lifetime_seconds = 600;
+#endif
     url.queue_type = 0;
     online_url_set_base_path((c_online_url_string *)&url);
     ((c_static_string<256> *)url.name)->append_print("dynamic_hopper_statistics.bin");
@@ -356,8 +360,23 @@ void user_interface_matchmaking_update_hopper_statistics_for_screen(
     const s_dynamic_matchmaking_hopper_statistics *hopper_statistics = downloader->m_data;
     if (hopper_statistics != 0)
       user_interface_matchmaking_cache_hopper_populations(hopper_statistics);
+#if !defined(_XBOX) || defined(__clang__)
+    if (hopper_statistics == 0 || hopper == 0xffff)
+      return;
+    long new_total = network_blf_payload_long(hopper_statistics->total_population);
+    long new_hopper = -1;
+    for (long idx = 0; idx < 32; idx++) {
+      if (network_blf_payload_long(hopper_statistics->hoppers[idx].hopper_id) == hopper) {
+        new_hopper = network_blf_payload_long(hopper_statistics->hoppers[idx].hopper_population);
+        break;
+      }
+    }
+    if (*last_hopper == hopper && statistics->total_population == new_total && statistics->hopper_population == new_hopper)
+      return;
+#else
     if (hopper_statistics == 0 || hopper == 0xffff || *last_hopper == hopper)
       return;
+#endif
     statistics->total_population = network_blf_payload_long(hopper_statistics->total_population);
     statistics->hopper_population = -1;
     long index = 0;

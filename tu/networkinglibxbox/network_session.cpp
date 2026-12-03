@@ -80,6 +80,108 @@ extern "C" {
 char *getenv(const char *name);
 void port_write_error(const char *text);
 int _snprintf(char *buffer, size_t count, const char *format, ...);
+int port_config_bot_backfill(void);
+}
+
+namespace {
+struct s_seen_peer_endpoint {
+    unsigned long ip;
+    unsigned char mac[6];
+    unsigned long seen_ms;
+    bool used;
+};
+
+static s_seen_peer_endpoint g_seen_peer_endpoints[32];
+static unsigned long g_bot_cluster_ips[8];
+static long g_bot_cluster_ip_count = 0;
+static unsigned long g_gather_window_start_ms = 0;
+static bool g_gather_window_active = false;
+
+static unsigned long extract_peer_ip(const s_transport_secure_address *addr)
+{
+    const unsigned char *raw = reinterpret_cast<const unsigned char *>(addr);
+    unsigned long online_ip = ((unsigned long)raw[4] << 24) | ((unsigned long)raw[5] << 16)
+        | ((unsigned long)raw[6] << 8) | (unsigned long)raw[7];
+    if (online_ip != 0)
+        return online_ip;
+    return ((unsigned long)raw[0] << 24) | ((unsigned long)raw[1] << 16)
+        | ((unsigned long)raw[2] << 8) | (unsigned long)raw[3];
+}
+
+static bool is_known_bot_cluster_ip(unsigned long ip)
+{
+    if (ip == 0)
+        return false;
+    for (long i = 0; i < g_bot_cluster_ip_count; i++) {
+        if (g_bot_cluster_ips[i] == ip)
+            return true;
+    }
+    return false;
+}
+
+static void record_peer_endpoint(const s_transport_secure_address *addr, unsigned long now_ms)
+{
+    unsigned long ip = extract_peer_ip(addr);
+    if (ip == 0)
+        return;
+    const unsigned char *mac = reinterpret_cast<const unsigned char *>(addr) + 10;
+    long free_slot = -1;
+    long oldest_slot = 0;
+    unsigned long oldest_age = 0;
+    bool found = false;
+    for (long i = 0; i < 32; i++) {
+        if (g_seen_peer_endpoints[i].used && (now_ms - g_seen_peer_endpoints[i].seen_ms) > 180000ul)
+            g_seen_peer_endpoints[i].used = false;
+        if (g_seen_peer_endpoints[i].used && g_seen_peer_endpoints[i].ip == ip &&
+            memcmp(g_seen_peer_endpoints[i].mac, mac, 6) == 0) {
+            g_seen_peer_endpoints[i].seen_ms = now_ms;
+            found = true;
+            break;
+        }
+        if (!g_seen_peer_endpoints[i].used && free_slot == -1)
+            free_slot = i;
+        else if (g_seen_peer_endpoints[i].used) {
+            unsigned long age = now_ms - g_seen_peer_endpoints[i].seen_ms;
+            if (age >= oldest_age) {
+                oldest_age = age;
+                oldest_slot = i;
+            }
+        }
+    }
+    if (!found) {
+        long slot = free_slot != -1 ? free_slot : oldest_slot;
+        g_seen_peer_endpoints[slot].ip = ip;
+        memcpy(g_seen_peer_endpoints[slot].mac, mac, 6);
+        g_seen_peer_endpoints[slot].seen_ms = now_ms;
+        g_seen_peer_endpoints[slot].used = true;
+    }
+    if (!is_known_bot_cluster_ip(ip)) {
+        long distinct_macs = 0;
+        for (long i = 0; i < 32; i++) {
+            if (g_seen_peer_endpoints[i].used && g_seen_peer_endpoints[i].ip == ip)
+                distinct_macs++;
+        }
+        if (distinct_macs >= 3 && g_bot_cluster_ip_count < 8)
+            g_bot_cluster_ips[g_bot_cluster_ip_count++] = ip;
+    }
+}
+} // namespace
+
+extern "C" bool network_session_group_has_bot_cluster_peers(const c_network_session *session)
+{
+    if (!session || session->m_session_class != _network_session_class_xbox_live)
+        return false;
+    const c_network_session_membership *membership = session->get_session_membership();
+    if (!membership || !membership->has_membership())
+        return false;
+    for (long p = membership->get_first_peer(); p != -1; p = membership->get_next_peer(p)) {
+        if (p == membership->local_peer_index())
+            continue;
+        unsigned long ip = extract_peer_ip(&membership->get_peer(p)->secure_address);
+        if (is_known_bot_cluster_ip(ip))
+            return true;
+    }
+    return false;
 }
 #endif
 
@@ -1670,6 +1772,47 @@ e_network_join_refuse_reason c_network_session::can_accept_join_request(const s_
         }
         if (result == 0 && session_is_full(peer_count, player_count))
             result = _network_join_refuse_reason_squad_full;
+#if !defined(_XBOX) || defined(__clang__)
+        // Bot backfill control (Start Menu > Settings > Audio & Network > Bot Backfill):
+        //   0 (normal): allow bot clusters right away
+        //   1 (delay):  during the first 45s of gathering, keep 2 open slots (1 in <=4p playlists) for humans
+        //   2 (off):    reject joins from detected >=3-peer same-IP bot clusters
+        if (result == 0 && m_session_class == _network_session_class_xbox_live &&
+            m_session_type == _network_session_type_group && m_session_parameters != 0 &&
+            (*(const c_network_session_parameters *)m_session_parameters).m_parameters.session_mode.get() ==
+                _network_session_mode_matchmaking_gathering) {
+            unsigned long now_ms = network_time_get();
+            for (long p = m_session_membership.get_first_peer(); p != -1; p = m_session_membership.get_next_peer(p)) {
+                if (p != m_session_membership.local_peer_index())
+                    record_peer_endpoint(&m_session_membership.get_peer(p)->secure_address, now_ms);
+            }
+            bool joining_bot_cluster = false;
+            for (long j = 0; j < join_request->joining_peer_count; j++) {
+                record_peer_endpoint(&join_request->joining_peers[j].address, now_ms);
+                unsigned long ip = extract_peer_ip(&join_request->joining_peers[j].address);
+                if (is_known_bot_cluster_ip(ip))
+                    joining_bot_cluster = true;
+            }
+            if (joining_bot_cluster) {
+                int backfill = port_config_bot_backfill();
+                if (backfill == 2) {
+                    result = _network_join_refuse_reason_squad_full;
+                } else if (backfill == 1) {
+                    if (!g_gather_window_active) {
+                        g_gather_window_active = true;
+                        g_gather_window_start_ms = now_ms;
+                    }
+                    if ((now_ms - g_gather_window_start_ms) < 45000ul) {
+                        long max_players = network_session_get_maximum_player_count(this);
+                        long reserve = max_players > 4 ? 2 : 1;
+                        long cur_players = m_session_membership.get_player_count();
+                        if (cur_players + player_count > max_players - reserve)
+                            result = _network_join_refuse_reason_squad_full;
+                    }
+                }
+            }
+        }
+#endif
     }
     return (e_network_join_refuse_reason)result;
 }
@@ -2413,6 +2556,37 @@ __forceinline void c_network_session::idle()
             network_session_update_membership(this);
 
         (*(c_network_session_parameters *)m_session_parameters).update();
+
+#if !defined(_XBOX) || defined(__clang__)
+        // Track matchmaking gather window & enforce Humans Only (bot_backfill = off) for any initial bots
+        // that slipped in before the 3rd distinct MAC on their IP triggered cluster detection.
+        if (m_session_class == _network_session_class_xbox_live && m_session_type == _network_session_type_group) {
+            long cur_mode = (*(c_network_session_parameters *)m_session_parameters).m_parameters.session_mode.get();
+            if (is_host() && cur_mode == _network_session_mode_matchmaking_gathering) {
+                unsigned long now_ms = network_time_get();
+                if (!g_gather_window_active) {
+                    g_gather_window_active = true;
+                    g_gather_window_start_ms = now_ms;
+                }
+                for (long p = m_session_membership.get_first_peer(); p != -1; p = m_session_membership.get_next_peer(p)) {
+                    if (p != m_session_membership.local_peer_index())
+                        record_peer_endpoint(&m_session_membership.get_peer(p)->secure_address, now_ms);
+                }
+                if (port_config_bot_backfill() == 2) {
+                    for (long p = m_session_membership.get_first_peer(); p != -1;) {
+                        long next_p = m_session_membership.get_next_peer(p);
+                        if (p != m_session_membership.local_peer_index() &&
+                            is_known_bot_cluster_ip(extract_peer_ip(&m_session_membership.get_peer(p)->secure_address))) {
+                            boot_peer(p, _network_session_boot_reason_recreating_session);
+                        }
+                        p = next_p;
+                    }
+                }
+            } else {
+                g_gather_window_active = false;
+            }
+        }
+#endif
 
 #if !defined(_XBOX) || defined(__clang__)
         {
