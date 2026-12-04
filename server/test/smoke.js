@@ -199,7 +199,45 @@ async function main() {
     r = await rawStorage('POST /upload_server/stats.ashx HTTP/1.0\r\nContent-Length: 3\r\n\r\nabc');
     assert.ok(r.endsWith('DONE'));
 
-    // stats + delete + unsupported routes
+    // stats: every console writes every player's numbers at the start of a match and again at the end
+    const int = (id, value) => ({ id, type: 'int32', value });
+    const write = (token, xuid, exp, penalty, completed, won) => call('POST', `${T}/sessions/${sid}/stats`, { xuid,
+        flush: false, views: [
+            { viewId: 4294901760, properties: [int('1000800A', 3)], contexts: [] },
+            { viewId: 2, properties: [int('10000016', 1), int('10000003', 1), int('10000004', completed),
+                int('10000005', won)], contexts: [] },
+            { viewId: 1, properties: [int('10000006', exp), int('10000007', penalty), int('10000008', 1),
+                int('1000000C', 1), int('1000000D', completed), int('1000000E', won), int('10000012', 1700000000),
+                int('10000013', 1700000000 + exp), { id: '20000014', type: 'int64', value: 0 }], contexts: [] }] }, token);
+    const read = async (xuid) => {
+        const [status, out] = await call('POST', `${T}/stats/read`, { xuids: [xuid], specs: [
+            { viewId: 1, columnIds: [4, 5, 7, 9, 10, 11, 12, 13, 14, 6, 8] }, { viewId: 2, columnIds: [4, 1, 2, 3] },
+            { viewId: 4294901762, columnIds: [63, 64] }] }, a.token);
+        assert.strictEqual(status, 200);
+        assert.deepStrictEqual(out.views.map((v) => v.viewId), [1, 2, 4294901762]);
+        return out.views.map((v) => v.rows.length
+            ? Object.fromEntries(v.rows[0].columns.map((c) => [c.id, c.value])) : null);
+    };
+    assert.deepStrictEqual(await read(b.xuid), [null, null, null], 'nothing before the first match');
+    for (const t of [a.token, b.token])
+        [st] = await write(t, b.xuid, 0, 1, 0, 0);
+    assert.strictEqual(st, 200);
+    assert.deepStrictEqual(await read(b.xuid), [{ 4: 0, 5: 1, 7: 1, 13: 1, 12: 0, 14: 0, 6: 1700000000, 8: 1700000000 },
+        { 4: 1, 2: 1, 1: 0, 3: 0 }, null], 'a game played and the quit penalty up front');
+    for (const t of [a.token, b.token])
+        await write(t, b.xuid, 1, 0, 1, 1);
+    const won = [{ 4: 1, 5: 0, 7: 1, 13: 1, 12: 1, 14: 1, 6: 1700000000, 8: 1700000001 }, { 4: 1, 2: 1, 1: 1, 3: 1 }, null];
+    assert.deepStrictEqual(await read(b.xuid), won, 'the end of the match replaces its start');
+    await write(a.token, guest, 1, 0, 1, 1);
+    await write(a.token, '0009000000000AAA', 1, 0, 1, 1);
+    assert.deepStrictEqual(await read(guest), [null, null, null], 'guests keep nothing');
+    await write(a.token, b.xuid, 0, 1, 0, 0); // the next match in the same session, which b quits
+    assert.deepStrictEqual((await read(b.xuid))[0], { ...won[0], 5: 1, 13: 2, 8: 1700000000 });
+    [st, body] = await call('POST', '/xlive/v1/accounts', { gamertag: 'Charlie Three' });
+    [st] = await write(body.token, b.xuid, 9, 0, 1, 1);
+    assert.strictEqual(st, 403, 'not in the session');
+
+    // delete + unsupported routes
     [st, body] = await call('POST', `${T}/stats/read`, { xuids: [a.xuid], specs: [] }, a.token);
     assert.deepStrictEqual([st, body], [200, { views: [] }]);
     [st] = await call('GET', '/xlive/v1/friends', undefined, a.token);

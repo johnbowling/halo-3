@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Halo 3 PC port: a self-hosted online server (accounts, matchmaking sessions, the H3RL UDP relay and the title
-// storage that holds the matchmaking playlists). No dependencies beyond Node.js 18+.
+// Halo 3 PC port: a self-hosted online server (accounts, matchmaking sessions, player statistics, the H3RL UDP relay
+// and the title storage that holds the matchmaking playlists). No dependencies beyond Node.js 18+.
 //
 // The contract it implements is the one the game's client code expects (port/sdk/online/live.c and lan.c). Three
 // listeners:
@@ -12,7 +12,7 @@
 // Environment:
 //   PUBLIC_IP     the server's public IPv4, given to the game as the title-storage address (default: resolved from
 //                 the Host the game used)
-//   DATA_DIR      where accounts and the ticket key are kept (default ./data)
+//   DATA_DIR      where accounts, player statistics (EXP) and the ticket key are kept (default ./data)
 //   STORAGE_DIR   title storage root (default ./title_storage)
 //   API_HOST      address the API listens on (default 127.0.0.1: behind the HTTPS proxy)
 //   MONTHLY_MB    outgoing data allowed a calendar month (0 = no limit). Past it the relay stops carrying game
@@ -91,6 +91,29 @@ function saveAccounts() {
         fs.writeFileSync(tmp, JSON.stringify([...accounts.values()], null, 1), { mode: 0o600 });
         fs.renameSync(tmp, ACCOUNTS_FILE);
     }, 200);
+}
+
+// Player statistics (EXP, games played, games won): xuid -> { view id -> { column id -> number } }, the leaderboard
+// rows Live used to keep. The game writes them during a match and reads them back to work out a player's rank.
+const STATS_FILE = path.join(DATA_DIR, 'stats.json');
+const stats = new Map();
+try {
+    for (const [xuid, views] of Object.entries(JSON.parse(fs.readFileSync(STATS_FILE, 'utf8'))))
+        stats.set(xuid, views);
+} catch (e) {
+    if (e.code !== 'ENOENT')
+        throw e;
+}
+let statsTimer = null;
+function saveStats() {
+    if (statsTimer)
+        return;
+    statsTimer = setTimeout(() => {
+        statsTimer = null;
+        const tmp = STATS_FILE + '.tmp';
+        fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(stats)), { mode: 0o600 });
+        fs.renameSync(tmp, STATS_FILE);
+    }, 1000);
 }
 
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
@@ -348,6 +371,8 @@ function routeCreate(req, body) {
         privateSlots: Math.min(32, Math.max(0, +body.privateSlots || 0)),
         members: new Map(), properties: propsMap(body.properties), contexts: propsMap(body.contexts),
         qosEnabled: false, state: 'lobby', created: now(),
+        played: new Set(), // everyone who joined, also after they left: their match results may still come in
+        matchStats: new Map(), // xuid -> { before: their statistics before the match being played, closed: time }
     };
     hostFields(s, body);
     sessions.set(sid, s); // a session with this id from an earlier run is replaced
@@ -366,6 +391,121 @@ function sessionFor(sid) {
 function requireHost(account, s) {
     if (account.xuid !== s.hostXuid && account.xuid !== s.ownerXuid && !s.members.has(account.xuid))
         throw new HttpError(403, 'forbidden', 'Not your session.');
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// statistics: the property the game writes -> [the column it reads back, how a match's value joins the stored one,
+// lowest and highest value accepted]. From the game's own tables (network_leaderboard.cpp, online_statistics_xenon.cpp).
+const GLOBAL_STATS = {
+    '10000006': [4, 'sum', 0, 10], // EXP earned
+    '10000007': [5, 'sum', 0, 10], // EXP lost for quitting
+    '10000008': [7, 'max', 1, 50], // highest skill
+    '10000009': [10, 'sum', 0, 1], // ranked games: played, completed, won
+    '1000000A': [9, 'sum', 0, 1],
+    '1000000B': [11, 'sum', 0, 1],
+    '1000000C': [13, 'sum', 0, 1], // social games: played, completed, won
+    '1000000D': [12, 'sum', 0, 1],
+    '1000000E': [14, 'sum', 0, 1],
+    '10000012': [6, 'first', 1, 0xffffffff], // date of the first and of the latest game
+    '10000013': [8, 'last', 1, 0xffffffff],
+};
+const CUSTOM_STATS = { '10000010': [1, 'sum', 0, 1], '10000011': [3, 'sum', 0, 1] }; // custom games: completed, won
+const PLAYLIST_STATS = { // one view per playlist: skill, then games played, completed, won
+    '10000016': [4, 'last', 1, 50], '10000003': [2, 'sum', 0, 1], '10000004': [1, 'sum', 0, 1], '10000005': [3, 'sum', 0, 1],
+};
+const STATS_REPEAT_MS = 60000;
+
+function statRules(viewId) {
+    if (viewId === 1)
+        return GLOBAL_STATS;
+    if (viewId === 3)
+        return CUSTOM_STATS;
+    if (viewId >= 2 && viewId <= 0x22)
+        return PLAYLIST_STATS;
+    return null; // 0xFFFExxxx / 0xFFFFxxxx hold the TrueSkill numbers Live worked out itself: not kept
+}
+
+function statView(v) {
+    const viewId = v ? Number(v.viewId) : NaN;
+    const properties = new Map();
+    for (const p of (v && Array.isArray(v.properties) ? v.properties : []).slice(0, 64))
+        if (p && typeof p.value === 'number' && Number.isFinite(p.value))
+            properties.set(upper(p.id), Math.trunc(p.value));
+    return { viewId, properties };
+}
+
+// Every machine in a match writes every player's numbers, twice: at the start (a game played, and the quit penalty
+// up front) and at the end for those who stayed (a game completed, EXP for the winners, no penalty). So a write
+// replaces what the same match wrote for that player before; only what was there before the match is added to.
+function writeStats(s, xuid, body) {
+    const views = (Array.isArray(body.views) ? body.views : []).slice(0, 16).map(statView)
+        .filter((v) => statRules(v.viewId));
+    if (!views.length)
+        return;
+    const global = views.find((v) => v.viewId === 1);
+    const opening = !!global && !(global.properties.get('1000000A') > 0) && !(global.properties.get('1000000D') > 0);
+    const t = now();
+    let match = s.matchStats.get(xuid);
+    if (!match || (match.closed && (opening || t - match.closed > STATS_REPEAT_MS))) {
+        match = { before: {}, closed: 0 }; // the next match played in this session
+        s.matchStats.set(xuid, match);
+    }
+    if (!opening && !match.closed)
+        match.closed = t;
+    let mine = stats.get(xuid);
+    if (!mine)
+        stats.set(xuid, mine = {});
+    for (const v of views) {
+        if (!(v.viewId in match.before))
+            match.before[v.viewId] = { ...mine[v.viewId] };
+        const columns = { ...match.before[v.viewId] };
+        for (const [id, value] of v.properties) {
+            const rule = statRules(v.viewId)[id];
+            if (!rule)
+                continue;
+            const [column, how, lowest, highest] = rule;
+            const old = columns[column];
+            if (how === 'sum')
+                columns[column] = (old || 0) + Math.min(highest, Math.max(lowest, value));
+            else if (value < lowest || value > highest)
+                continue;
+            else if (how === 'max')
+                columns[column] = Math.max(old || 0, value);
+            else if (how === 'last' || !old)
+                columns[column] = value;
+        }
+        mine[v.viewId] = columns;
+    }
+    saveStats();
+    if (VERBOSE)
+        log('stats', xuid, opening ? 'start of match' : 'end of match', 'exp', (mine[1] || {})[4] || 0, '-',
+            (mine[1] || {})[5] || 0);
+}
+
+function routeStatsRead(body) {
+    const xuids = (Array.isArray(body.xuids) ? body.xuids : [])
+        .filter((x) => typeof x === 'string' && HEX16.test(x)).slice(0, 16).map(upper);
+    const views = [];
+    for (const spec of (Array.isArray(body.specs) ? body.specs : []).slice(0, 8)) {
+        const viewId = spec ? Number(spec.viewId) : NaN;
+        if (!Number.isInteger(viewId) || viewId < 0 || viewId > 0xffffffff)
+            continue;
+        const wanted = (Array.isArray(spec.columnIds) ? spec.columnIds : []).slice(0, 64).map(Number);
+        const rows = [];
+        for (const xuid of xuids) {
+            const account = accounts.get(xuid);
+            const columns = account && stats.has(xuid) ? stats.get(xuid)[viewId] : null;
+            if (!columns)
+                continue; // nothing kept: the game starts the player from zero
+            rows.push({
+                xuid, rank: 1, rating: 0, gamertag: account.gamertag,
+                columns: wanted.filter((id) => typeof columns[id] === 'number')
+                    .map((id) => ({ id, type: 2, value: columns[id] })), // 2 = a 64-bit integer
+            });
+        }
+        views.push({ viewId, rows });
+    }
+    return [200, { views }];
 }
 
 function routeSession(req, sid, action, body) {
@@ -405,9 +545,11 @@ function routeSession(req, sid, action, body) {
         }
         if (pub > s.publicSlots || priv > s.privateSlots)
             throw new HttpError(409, 'full', 'The session is full.');
-        for (const p of incoming)
+        for (const p of incoming) {
             if (!s.members.has(upper(p.xuid)))
                 s.members.set(upper(p.xuid), !!p.private);
+            s.played.add(upper(p.xuid));
+        }
         return [200, {}];
     }
     case 'leave': {
@@ -449,8 +591,16 @@ function routeSession(req, sid, action, body) {
         const out = [...machines].slice(0, 16).map(([machineId, list]) => ({ machineId, players: list }));
         return [200, { totalPlayers: out.reduce((n, m) => n + m.players.length, 0), machines: out }];
     }
-    case 'stats':
+    case 'stats': {
+        const s = sessionFor(sid);
+        if (account.xuid !== s.hostXuid && account.xuid !== s.ownerXuid && !s.played.has(account.xuid))
+            throw new HttpError(403, 'forbidden', 'Not your session.');
+        // only people with an account here who were in this session: not guests, not the host's bots
+        const xuid = upper(body.xuid || '');
+        if (accounts.has(xuid) && (s.played.has(xuid) || xuid === s.hostXuid))
+            writeStats(s, xuid, body);
         return [200, {}];
+    }
     default:
         throw new HttpError(404, 'not_found', 'No such route.');
     }
@@ -555,7 +705,7 @@ async function handleApi(req, res, raw) {
         return routeSearch(req, body);
     if (m === 'POST' && P === `${T}/STATS/READ`.toUpperCase()) {
         authAccount(req);
-        return [200, { views: [] }];
+        return routeStatsRead(body);
     }
     const sm = new RegExp(`^${T}/sessions/([0-9A-Fa-f]{16})(?:/([a-z]+))?$`, 'i').exec(p);
     if (sm) {

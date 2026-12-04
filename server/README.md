@@ -6,7 +6,7 @@ One file (`server.js`), no dependencies beyond Node.js 18+.
 
 | Listener | Port | Purpose |
 |---|---|---|
-| API (HTTP, behind HTTPS) | 8080 local, 443 public via Caddy | `/xlive/v1/...` accounts, sessions, search |
+| API (HTTP, behind HTTPS) | 8080 local, 443 public via Caddy | `/xlive/v1/...` accounts, sessions, search, statistics |
 | Relay | UDP 3075 | public-address discovery, hole-punch introductions, relayed game traffic |
 | Title storage | TCP 8000 | playlists (`title_storage/default_hoppers/...`), served to the game's own HTTP/1.0 client |
 
@@ -21,7 +21,7 @@ LOG=1 PUBLIC_IP=203.0.113.7 node server.js
 ```
 
 Environment: `API_PORT`, `API_HOST`, `RELAY_PORT`, `STORAGE_PORT`, `PUBLIC_IP` (address handed to the game for title
-storage), `DATA_DIR` (accounts, ticket key), `STORAGE_DIR` (default `./title_storage`), `TLS_CERT`/`TLS_KEY` (serve
+storage), `DATA_DIR` (accounts, statistics, ticket key), `STORAGE_DIR` (default `./title_storage`), `TLS_CERT`/`TLS_KEY` (serve
 HTTPS directly, for testing), `LOG=1`.
 
 `GET /status` shows players online, sessions and relay registrations.
@@ -33,6 +33,13 @@ HTTPS directly, for testing), `LOG=1`.
    Without a domain it uses `<ip-with-dashes>.sslip.io`. Caddy fetches the HTTPS certificate itself.
 3. Players set **Live server** to the `https://` address it prints (`halo3.ini` `[network] live_server = ...`, or
    `--live <url>`).
+
+## Statistics (EXP and rank)
+
+The game writes each player's numbers during a Matchmaking match (a game played and the quit penalty at the start;
+a game completed and the EXP for winning at the end) and reads them back to show EXP and rank. They are kept in
+`DATA_DIR/stats.json`, one entry per account: back it up with `accounts.json`. Guests and the host's bots keep nothing.
+Skill (the 1-50 number) is not worked out yet: Live did that itself, so everyone stays at 1.
 
 ## Title storage
 
