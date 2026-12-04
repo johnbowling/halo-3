@@ -412,6 +412,10 @@ static __forceinline void player_flag_set(unsigned short &flags, long bit, bool 
         flags &= ~(1 << bit);
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" bool port_is_virtual_bot_xuid(unsigned __int64 xuid);
+#endif
+
 // @address 0x3fdbd8 ?managed_session_synchronize_to_player_list@@YA_NJPAVc_network_session_membership@@@Z
 bool managed_session_synchronize_to_player_list(long index, c_network_session_membership *membership)
 {
@@ -427,6 +431,10 @@ bool managed_session_synchronize_to_player_list(long index, c_network_session_me
         unsigned __int64 xuid = player->configuration.client.xuid;
         if (xuid == 0)
             continue;
+#if !defined(_XBOX) || defined(__clang__)
+        if (port_is_virtual_bot_xuid(xuid))
+            continue;
+#endif
         long duplicate = 0;
         if (count > 0)
         {

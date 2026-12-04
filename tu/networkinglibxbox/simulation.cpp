@@ -167,6 +167,13 @@ bool simulation_in_progress(void)
 // @address 0x94e3ac g_saved_film_playback_tick
 
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" bool port_is_virtual_bot_player_id(const void *player_identifier);
+extern "C" bool port_is_virtual_bot_machine_id(const void *machine_identifier);
+extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *out_player_action);
+extern "C" bool port_bot_sim_enabled(void);
+#endif
+
 // @address 0xa5240 simulation_build_player_and_actor_update
 extern "C" void simulation_build_player_and_actor_update(c_simulation_world *world, simulation_update *update)
 {
@@ -179,6 +186,24 @@ extern "C" void simulation_build_player_and_actor_update(c_simulation_world *wor
         if (world->m_players[player_index].exists())
         {
             unsigned long action_flags = 0;
+#if !defined(_XBOX) || defined(__clang__)
+            // In a bot simulation run (HALO3_BOT_SIM, port/tools/botsim) the bot AI plays for the host too, so a
+            // match runs with nobody at the controls.
+            bool bot_driven = world->is_authority() &&
+                port_is_virtual_bot_player_id(&world->m_players[player_index].m_identifier);
+            bool sim_driven = !bot_driven && world->is_authority() && port_bot_sim_enabled();
+            if (bot_driven || sim_driven)
+            {
+                if (port_bot_ai_generate_action(player_index, &update->actions[player_index]))
+                    update->player_valid_mask |= 1 << player_index;
+                else if (sim_driven && world->m_players[player_index].generate_action(&update->actions[player_index], &action_flags))
+                {
+                    update->player_valid_mask |= 1 << player_index;
+                    update->action_test_flags |= action_flags;
+                }
+            }
+            else
+#endif
             if (world->m_players[player_index].generate_action(&update->actions[player_index], &action_flags))
             {
                 update->player_valid_mask |= 1 << player_index;
@@ -672,7 +697,11 @@ extern "C" bool simulation_get_machine_bandwidth_events(const s_machine_identifi
         if (world->exists()) {
             s_machine_identifier local_machine;
             world->get_machine_identifier(&local_machine);
-            if (memcmp(machine, &local_machine, sizeof(local_machine)) == 0)
+            if (memcmp(machine, &local_machine, sizeof(local_machine)) == 0
+#if !defined(_XBOX) || defined(__clang__)
+                || (world->is_authority() && port_is_virtual_bot_machine_id(machine))
+#endif
+                )
                 active = true;
             else {
                 c_simulation_view *client = ((c_simulation_world *)g_simulation_globals.world)->get_client_view_by_machine_identifier(machine);

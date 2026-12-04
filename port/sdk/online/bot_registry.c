@@ -1,11 +1,8 @@
-// port/sdk/online (host code, both hosts): the gamertags of known matchmaking bots, so the game can mark them "[bot]"
-// and leave them out of host selection and the Bot Backfill setting even when one plays alone from its own address.
+// port/sdk/online (host code, both hosts): bot gamertag identification and "[BOT] " prefixing.
 //
-// The Live server does not say which players are bots. This list starts with the bot names seen so far, learns every
-// gamertag that arrives from a bot server (3+ consoles behind one public address on consecutive game ports: one machine
-// running many game instances; see network_session.cpp), and is saved as known_bots.txt in the port's data directory
-// (one gamertag a line, '#' comments) where a player can add or remove names. Gamertags are unique on a Live server, so
-// a name identifies an account. Names compare ignoring ASCII case.
+// Native Halo 3 Online bots already carry the "[BOT] " prefix in their gamertag directly. This registry also tracks
+// any external bots (from known_bots.txt or multi-console bot servers) and ensures every bot displays with the
+// "[BOT] " prefix everywhere: lobby roster, scoreboard, kill feed, overhead tags, and post-game report.
 //
 // Called from the game's thread and the UI; a spin lock keeps the table consistent.
 #include "../runtime/port_abi.h"
@@ -23,8 +20,11 @@ static const char *const k_seed[] = {
     "LegitMLG", "Victory X", "Clutch07", "ScottyGee", "ElamiteH3", "SovietMLG", "Ghostayame",
 };
 
-static const u16 k_suffix[] = { '[', 'b', 'o', 't', ']' };
-#define SUFFIX_LENGTH 5
+static const u16 k_prefix[] = { '[', 'B', 'O', 'T', ']', ' ' };
+#define PREFIX_LENGTH 6
+
+static const u16 k_legacy_suffix[] = { '[', 'b', 'o', 't', ']' };
+#define LEGACY_SUFFIX_LENGTH 5
 
 static struct {
     int lock, loaded;
@@ -42,6 +42,34 @@ static void lock(void)
 static void unlock(void) { __atomic_store_n(&g_bots.lock, 0, __ATOMIC_RELEASE); }
 
 static char lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c; }
+
+static int has_bot_prefix_u16(const u16 *s)
+{
+    if (s == 0)
+        return 0;
+    for (int i = 0; i < PREFIX_LENGTH; i++) {
+        if (s[i] == 0)
+            return 0;
+        u16 c = s[i];
+        u16 want = k_prefix[i];
+        if (c >= 'a' && c <= 'z')
+            c = (u16)(c - 'a' + 'A');
+        if (c != want)
+            return 0;
+    }
+    return 1;
+}
+
+static int has_bot_prefix_ascii(const char *s)
+{
+    for (int i = 0; i < PREFIX_LENGTH; i++) {
+        if (s[i] == 0)
+            return 0;
+        if (lower(s[i]) != lower((char)k_prefix[i]))
+            return 0;
+    }
+    return 1;
+}
 
 static int same_name(const char *a, const char *b)
 {
@@ -77,25 +105,26 @@ static int add(const char *name)
     return 1;
 }
 
-// A game gamertag (UTF-16, without any "[bot]" this file added) as ASCII; 0 when it is empty or not plain ASCII.
+// A game gamertag (UTF-16, stripped of any "[BOT] " prefix or legacy "[bot]" suffix) as ASCII; 0 when empty/non-ASCII.
 static int to_ascii(const u16 *gamertag, char out[BOT_NAME_CHARS])
 {
+    int start = has_bot_prefix_u16(gamertag) ? PREFIX_LENGTH : 0;
     int n = 0;
-    while (n < BOT_NAME_CHARS - 1 && gamertag[n] != 0) {
-        if (gamertag[n] < 32 || gamertag[n] > 126)
+    while (n < BOT_NAME_CHARS - 1 && gamertag[start + n] != 0) {
+        u16 ch = gamertag[start + n];
+        if (ch < 32 || ch > 126)
             return 0;
-        out[n] = (char)gamertag[n];
+        out[n] = (char)ch;
         n++;
     }
     out[n] = 0;
-    // a name already marked here: compare without the mark
-    if (n > SUFFIX_LENGTH) {
+    if (n > LEGACY_SUFFIX_LENGTH) {
         int marked = 1;
-        for (int i = 0; i < SUFFIX_LENGTH; i++)
-            if ((u16)out[n - SUFFIX_LENGTH + i] != k_suffix[i])
+        for (int i = 0; i < LEGACY_SUFFIX_LENGTH; i++)
+            if (lower(out[n - LEGACY_SUFFIX_LENGTH + i]) != lower((char)k_legacy_suffix[i]))
                 marked = 0;
         if (marked)
-            out[n - SUFFIX_LENGTH] = 0;
+            out[n - LEGACY_SUFFIX_LENGTH] = 0;
     }
     return out[0] != 0;
 }
@@ -105,9 +134,9 @@ static void save(void)
     static char text[BOT_FILE_LIMIT];
     unsigned int n = 0;
     static const char header[] =
-        "# Matchmaking bots: one gamertag a line. The game shows these players as \"name[bot]\", never picks them to\n"
-        "# host over a human, and Bot Backfill treats them as bots. It adds names it sees arriving from a bot server;\n"
-        "# add or remove names by hand (with the game closed).\n";
+        "# Matchmaking bots: one gamertag a line. The game shows these players with the \"[BOT] \" prefix, never picks\n"
+        "# them to host over a human, and Bot Backfill treats them as bots. Native Halo 3 Online bots already carry\n"
+        "# \"[BOT] \" automatically; this list also catches external bots.\n";
     for (unsigned int i = 0; header[i] != 0 && n < sizeof(text) - 1; i++)
         text[n++] = header[i];
     for (int i = 0; i < g_bots.count; i++) {
@@ -145,7 +174,10 @@ static void load(void)
                 while (a < b)
                     name[n++] = *a++;
                 name[n] = 0;
-                add(name);
+                if (has_bot_prefix_ascii(name))
+                    add(name + PREFIX_LENGTH);
+                else
+                    add(name);
             }
             p = *end != 0 ? end + 1 : end;
         }
@@ -158,8 +190,12 @@ static void load(void)
 
 PORT_MS_ABI int port_bot_is_known(const u16 *gamertag)
 {
+    if (gamertag == 0)
+        return 0;
+    if (has_bot_prefix_u16(gamertag))
+        return 1;
     char name[BOT_NAME_CHARS];
-    if (gamertag == 0 || !to_ascii(gamertag, name))
+    if (!to_ascii(gamertag, name))
         return 0;
     lock();
     load();
@@ -171,8 +207,10 @@ PORT_MS_ABI int port_bot_is_known(const u16 *gamertag)
 // 1 when the name was new (and the file was rewritten).
 PORT_MS_ABI int port_bot_learn(const u16 *gamertag)
 {
+    if (gamertag == 0 || has_bot_prefix_u16(gamertag))
+        return 0;
     char name[BOT_NAME_CHARS];
-    if (gamertag == 0 || !to_ascii(gamertag, name))
+    if (!to_ascii(gamertag, name))
         return 0;
     lock();
     load();
@@ -187,23 +225,41 @@ PORT_MS_ABI int port_bot_learn(const u16 *gamertag)
 
 PORT_MS_ABI int port_bot_generation(void) { return __atomic_load_n(&g_bots.generation, __ATOMIC_ACQUIRE); }
 
-// Appends "[bot]" to a 16-character name buffer (cutting the name to fit) unless it already ends with it.
+// Prepends "[BOT] " to a 16-character name buffer (trimming the tail to fit) unless it already starts with it.
 PORT_MS_ABI void port_bot_mark_name(u16 *name)
 {
+    if (name == 0 || name[0] == 0)
+        return;
+    if (has_bot_prefix_u16(name))
+        return;
+    u16 orig[BOT_NAME_CHARS];
     int n = 0;
-    while (n < BOT_NAME_CHARS - 1 && name[n] != 0)
+    while (n < BOT_NAME_CHARS - 1 && name[n] != 0) {
+        orig[n] = name[n];
         n++;
-    if (n >= SUFFIX_LENGTH) {
-        int marked = 1;
-        for (int i = 0; i < SUFFIX_LENGTH; i++)
-            if (name[n - SUFFIX_LENGTH + i] != k_suffix[i])
-                marked = 0;
-        if (marked)
-            return;
     }
-    if (n > BOT_NAME_CHARS - 1 - SUFFIX_LENGTH)
-        n = BOT_NAME_CHARS - 1 - SUFFIX_LENGTH;
-    for (int i = 0; i < SUFFIX_LENGTH; i++)
-        name[n + i] = k_suffix[i];
-    name[n + SUFFIX_LENGTH] = 0;
+    orig[n] = 0;
+    // Strip legacy "[bot]" suffix if present.
+    if (n > LEGACY_SUFFIX_LENGTH) {
+        int marked = 1;
+        for (int i = 0; i < LEGACY_SUFFIX_LENGTH; i++) {
+            u16 c = orig[n - LEGACY_SUFFIX_LENGTH + i];
+            if (c >= 'A' && c <= 'Z')
+                c = (u16)(c - 'A' + 'a');
+            if (c != k_legacy_suffix[i])
+                marked = 0;
+        }
+        if (marked) {
+            n -= LEGACY_SUFFIX_LENGTH;
+            orig[n] = 0;
+        }
+    }
+    int max_tail = BOT_NAME_CHARS - 1 - PREFIX_LENGTH;
+    if (n > max_tail)
+        n = max_tail;
+    for (int i = 0; i < PREFIX_LENGTH; i++)
+        name[i] = k_prefix[i];
+    for (int i = 0; i < n; i++)
+        name[PREFIX_LENGTH + i] = orig[i];
+    name[PREFIX_LENGTH + n] = 0;
 }

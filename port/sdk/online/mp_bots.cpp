@@ -1,0 +1,6694 @@
+// port/sdk/online/mp_bots.cpp: Native host-simulated Halo 3 multiplayer bots with "[BOT] " prefix.
+//
+// Runs directly inside the match host (zero external server cost/bandwidth, zero bot latency, works in every
+// Matchmaking playlist and Custom Games, and replicates cleanly to all connected human clients through Halo 3's
+// standard distributed simulation).
+//
+// Architecture:
+//   1. Virtual Bot Peers: each bot occupies 1 peer slot + 1 player slot on the host (peer_user_index = 0,
+//      controller_index = 0) with an unmistakable virtual MAC (02:B0:75:48:33:xx), player identifier
+//      (B0:75:48:33:00:00:slot:gen), and Live-format XUID (0x0009B07000000000 + id). Because every bot is its own
+//      solo party of size 1, Halo 3's team picker balances teams cleanly in every playlist.
+//   2. Matchmaking & Custom Games Lifecycle:
+//      - Matchmaking: respects Start Menu > Settings > Audio & Network > Bot Backfill (Normal / Delay 45s /
+//        Humans Only). Searches for real humans first, backfills empty slots with "[BOT] " players, automatically
+//        drops a bot whenever a real human joins, never lets a bot become host, and never lets bots block vetoes.
+//      - Custom Games: respects Start Menu > Settings > Audio & Network > Custom Game Bots (0..15) when hosting a
+//        multiplayer Custom Games lobby, automatically balancing teams.
+//   3. In-Game 3D Bot AI (30 Hz on authority):
+//      - Auto-builds a live 3D waypoint graph on any map from scenario starting locations, placed weapons/items,
+//        and live player trails. Links are one-way and tested with collision rays for walls at body width and for
+//        the floor height along the line (so a ledge can be dropped off but not walked up), then followed by BFS.
+//      - Baked-in per-bot skill profiles (no user difficulty setting): four tiers close together, all at
+//        experienced-player level (tightening further in Ranked playlists). Aim is human rather than perfect:
+//        a reaction time before responding to a new enemy, and tracking from a slightly old read of the target
+//        so strafe reversals cause misses. Plus weapon-aware shot leading, shield-break headshot shift,
+//        burst discipline, combat strafing/crouch-strafing/jump-shots, melee finishers, sword/hammer lunges, smart
+//        grenades, equipment use, reloads, weapon swaps, weapon pickups, teammate support, and full objective play
+//        (CTF, Oddball, KOTH, Territories, Assault, Infection, VIP, Juggernaut, Slayer).
+#include "mp_bots.h"
+
+#include <math.h>
+#include <string.h>
+
+#include "cseries/cseries.h"
+#include "cseries/crt_xdk.h"
+#include "math/real_math_types.h"
+#include "memory/data.h"
+#include "memory/data_absolute_index.h"
+#include "memory/tls_globals.h"
+#include "game/game_globals_storage.h"
+#include "game/game_time_access.h"
+#include "game/game_time_types.h"
+#include "game/game_types.h"
+#include "game/game_variant.h"
+#include "game/hopper_configuration.h"
+#include "game/multiplayer_game_hopper.h"
+#include "game/multiplayer_game_hopper_globals.h"
+#include "game/player_configuration.h"
+#include "game/player_identifier_types.h"
+#include "game/player_types.h"
+#include "game/players.h"
+#include "game/players_globals.h"
+#include "game/player_mapping_globals.h"
+#include "game/player_mapping_types.h"
+#include "game/game_engine_globals.h"
+#include "game/game_engine_scoring_globals.h"
+#include "game/game_engine_king_globals.h"
+#include "game/game_engine_territories_types.h"
+#include "game/game_engine_team.h"
+#include "game/game_engine.h"
+#include "tag_files/tag_groups.h"
+#include "items/projectile_definitions.h"
+#include "items/weapon_definitions.h"
+#include "game/game_state_accessors.h"
+#include "interface/user_interface_session.h"
+#include "interface/gui_pregame_setup_manager.h"
+#include "interface/gui_pregame_setup_dependencies.h"
+#include "interface/user_interface_session_game_setup.h"
+#include "game/map_variant.h"
+#include "game/game_options.h"
+#include "interface/gui_game_mode_types.h"
+#include "objects/object_datum.h"
+#include "objects/object_types.h"
+#include "objects/objects.h"
+#include "units/unit_types.h"
+#include "units/units.h"
+#include "items/equipment.h"
+#include "interface/chud/chud_scripting_globals_types.h"
+#include "motor/player_equipment_action_state.h"
+
+// The game's own motion tracker test and radar jammer fields (see the motion tracker section below).
+bool object_velocity_exceeds_threshold(long object_index);
+extern "C" long chud_find_slot_containing_point(s_equipment_slot *slots, const real_point3d *point, bool use_alternate_radius);
+extern "C" {
+extern __declspec(thread) chud_scripting_globals_tls *g_chud_scripting_globals;
+}
+#include "ai/weapon_datum_types.h"
+#include "items/weapons.h"
+#include "physics/collision_test_vector.h"
+#include "physics/collision_types.h"
+#include "scenario/scenario.h"
+#include "scenario/scenario_tag.h"
+#include "scenario/scenario_player_starting_location.h"
+#include "simulation/player_action.h"
+#include "networking/transport/transport_security.h"
+#include "networking/session/network_session_peer_state_types.h"
+#include "networking/session/network_session_membership.h"
+#include "networking/session/network_session_parameters.h"
+#include "networking/session/network_session.h"
+#include "networking/network_time_types.h"
+#include "scenario/scenario_access.h"
+#include "structures/structure_bsp_tag.h"
+#include "ai/pathfinding_data.h"
+#include "../kernel/storage.h"
+
+extern "C" {
+int port_config_bot_backfill(void);
+int port_config_custom_bots(void);
+char *getenv(const char *name);
+void port_write_error(const char *text);
+}
+
+char *csnzprintf(char *buffer, unsigned int size, const char *format, ...);
+
+// ============================================================================================================
+// Constants & Virtual Bot Identity
+// ============================================================================================================
+
+namespace {
+
+static const unsigned char k_bot_mac_magic[5] = { 0x02, 0xB0, 0x75, 0x48, 0x33 };
+static const unsigned char k_bot_pid_magic[4] = { 0xB0, 0x75, 0x48, 0x33 };
+static const unsigned __int64 k_bot_xuid_base = 0x0009B07000000000ULL;
+static const unsigned __int64 k_bot_xuid_mask = 0xFFFFFFFFFFFF0000ULL;
+
+static const float k_pi = 3.14159265358979323846f;
+static const float k_two_pi = 6.28318530717958647692f;
+static const float k_half_pi = 1.57079632679489661923f;
+
+// 32 Halo & classic MLG-inspired personas, every name <= 9 chars so "[BOT] " + name always fits in 15 chars.
+// Each persona has a baked-in skill tier (0=Casual, 1=Solid, 2=Competitive, 3=Ace) so matches feel naturally varied
+// like a real Halo 3 lobby without any user-selectable difficulty toggle.
+struct s_bot_persona {
+    const char *name;
+    const char *tag;
+    unsigned char skill_tier; // 0..3 baked-in natural skill
+    unsigned char model;      // 0 = Spartan, 1 = Elite
+    unsigned char helmet;
+    unsigned char shoulder_l;
+    unsigned char shoulder_r;
+    unsigned char chest;
+    unsigned char primary_color;
+    unsigned char secondary_color;
+    unsigned char tertiary_color;
+    unsigned char emblem_fg;
+    unsigned char emblem_bg;
+};
+
+static const s_bot_persona k_bot_personas[] = {
+    { "Chief",    "117", 3, 0, 0, 0, 0, 0,  8,  7,  2, 12,  4 },
+    { "Noble",    "B31", 2, 0, 6, 4, 4, 5,  1,  0, 14, 18,  2 },
+    { "Buck",     "OD1", 1, 0, 4, 2, 2, 3,  2, 15,  9, 25,  6 },
+    { "Kat",      "B32", 1, 0, 1, 1, 1, 2, 16, 15,  0,  7, 11 },
+    { "Emile",    "A23", 2, 0, 2, 5, 2, 4,  0, 19,  3, 33,  9 },
+    { "Jorge",    "S52", 1, 0, 3, 3, 3, 3, 19,  8, 12, 14,  1 },
+    { "Carter",   "A25", 1, 0, 6, 4, 0, 5, 14,  1,  0,  3,  5 },
+    { "Jun",      "A26", 2, 0, 7, 1, 6, 1,  9,  2,  7, 29,  3 },
+    { "Arbiter",  "ARB", 2, 1, 1, 1, 1, 1,  2, 17, 11, 41,  8 },
+    { "HalfJaw",  "SHP", 1, 1, 2, 2, 2, 2,  0, 14, 16, 42, 10 },
+    { "Johnson",  "SGT", 1, 0, 0, 2, 2, 0,  8,  9, 10, 11,  2 },
+    { "Chips",    "DUB", 0, 0, 4, 0, 0, 1, 10,  7,  4, 21,  7 },
+    { "Stacker",  "STK", 0, 0, 4, 1, 1, 0,  9, 12,  6, 19,  5 },
+    { "Kelly",    "087", 2, 0, 2, 6, 6, 6, 15,  2, 18,  9,  4 },
+    { "Linda",    "058", 2, 0, 7, 1, 1, 2,  8, 11,  3, 27, 12 },
+    { "Fred",     "104", 1, 0, 1, 4, 4, 4, 14,  2, 15, 16,  6 },
+    { "Rookie",   "ROK", 0, 0, 4, 0, 0, 2,  1,  2,  0, 31,  1 },
+    { "Dare",     "ONI", 1, 0, 6, 6, 6, 6, 17,  0, 15, 36,  9 },
+    { "Dutch",    "DTC", 0, 0, 3, 3, 3, 3, 12,  5,  1, 22,  3 },
+    { "Romeo",    "RMO", 1, 0, 7, 2, 1, 1,  3, 14,  2, 15,  7 },
+    { "Walshy",   "WLS", 3, 0, 0, 0, 0, 0, 14, 12,  0,  4,  2 },
+    { "Ogre1",    "OG1", 2, 0, 1, 1, 1, 1,  4, 12,  0,  5,  4 },
+    { "Ogre2",    "OG2", 3, 0, 1, 1, 1, 1,  5, 12,  0,  6,  4 },
+    { "Neighbor", "NBR", 2, 0, 5, 5, 5, 5, 18,  0, 11, 28,  8 },
+    { "Pistola",  "PST", 3, 0, 6, 4, 4, 6, 13, 15,  2, 34, 10 },
+    { "Roy",      "ROY", 2, 0, 2, 2, 2, 2, 19,  1, 12, 10,  3 },
+    { "Snip3dwn", "SNP", 3, 0, 7, 6, 6, 5,  3,  0, 14, 30,  6 },
+    { "Ghost",    "GST", 1, 0, 6, 6, 6, 6,  0, 15,  2, 38, 11 },
+    { "Karma",    "KRM", 2, 0, 5, 3, 3, 4, 11,  3, 19, 24,  5 },
+    { "Lunchbox", "LBX", 1, 0, 3, 4, 4, 3,  6, 14,  1, 17,  9 },
+    { "Clutch",   "CLT", 1, 0, 0, 5, 5, 2,  4,  0, 11, 20,  2 },
+    { "Usze",     "USZ", 1, 1, 0, 0, 0, 0,  4,  3, 18, 43,  7 },
+};
+static const int k_bot_persona_count = (int)(sizeof(k_bot_personas) / sizeof(k_bot_personas[0]));
+
+// Deterministic fast PRNG (xorshift32).
+static unsigned int g_bot_rng = 0x4833B075u;
+
+static unsigned int bot_rand(void)
+{
+    unsigned int x = g_bot_rng;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    g_bot_rng = x ? x : 0xA511E9B3u;
+    return g_bot_rng;
+}
+
+static float bot_rand_float(void)
+{
+    return (float)(bot_rand() & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+}
+
+static float bot_rand_signed(void)
+{
+    return bot_rand_float() * 2.0f - 1.0f;
+}
+
+static bool bot_log_enabled(void)
+{
+    static int checked = -1;
+    if (checked == -1) {
+        const char *v = getenv("HALO3_BOT_LOG");
+        const char *v2 = getenv("HALO3_NET_LOG");
+        checked = ((v && v[0] && v[0] != '0') || (v2 && v2[0] && v2[0] != '0')) ? 1 : 0;
+    }
+    return checked != 0;
+}
+
+static void bot_log(const char *msg)
+{
+    if (bot_log_enabled())
+        port_write_error(msg);
+}
+
+static unsigned long bot_time_ms(void)
+{
+    if (g_network_time_globals.enabled)
+        return g_network_time_globals.time;
+    return GetTickCount();
+}
+
+static void copy_ascii_to_wchar(wchar_t *dst, int dst_cap, const char *src)
+{
+    int i = 0;
+    while (i < dst_cap - 1 && src[i] != 0) {
+        dst[i] = (wchar_t)(unsigned char)src[i];
+        i++;
+    }
+    dst[i] = 0;
+}
+
+static void format_bot_gamertag(wchar_t out[16], const char *base_name)
+{
+    static const char prefix[] = "[BOT] ";
+    int i = 0;
+    for (int p = 0; prefix[p] != 0 && i < 15; p++)
+        out[i++] = (wchar_t)(unsigned char)prefix[p];
+    for (int c = 0; base_name[c] != 0 && i < 15; c++)
+        out[i++] = (wchar_t)(unsigned char)base_name[c];
+    out[i] = 0;
+}
+
+static bool wchar_eq_ci(const wchar_t *a, const wchar_t *b)
+{
+    for (int i = 0; i < 16; i++) {
+        wchar_t ca = a[i], cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (wchar_t)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (wchar_t)(cb - 'A' + 'a');
+        if (ca != cb)
+            return false;
+        if (ca == 0)
+            return true;
+    }
+    return true;
+}
+
+// ============================================================================================================
+// Part A: Virtual Bot Peer Management (Matchmaking & Custom Games)
+// ============================================================================================================
+
+static unsigned char g_bot_generation = 1;
+static unsigned long g_last_backfill_add_ms = 0;
+static unsigned long g_last_custom_sync_ms = 0;
+static unsigned long g_sim_lobby_seen_ms = 0;       // simulation runs: last time the Custom Games lobby was idle
+static unsigned long g_sim_lobby_full_since_ms = 0; // ... and since when it has had all of its bots
+
+static void make_virtual_bot_address(unsigned char bot_slot, s_transport_secure_address *out)
+{
+    memset(out, 0, sizeof(*out));
+    // Loopback-style IPv4 so nothing ever tries to route to a real internet IP.
+    out->ina[0] = 127;
+    out->ina[1] = 0;
+    out->ina[2] = 176;
+    out->ina[3] = bot_slot;
+    out->ina_online[0] = 127;
+    out->ina_online[1] = 0;
+    out->ina_online[2] = 176;
+    out->ina_online[3] = bot_slot;
+    unsigned short port = (unsigned short)(3100 + bot_slot);
+    out->port_online[0] = (unsigned char)(port & 0xFF);
+    out->port_online[1] = (unsigned char)((port >> 8) & 0xFF);
+    memcpy(out->identifier, k_bot_mac_magic, 5);
+    out->identifier[5] = bot_slot;
+    // Distinct online token bytes.
+    memcpy(out->ab_online, k_bot_mac_magic, 5);
+    out->ab_online[5] = bot_slot;
+    out->ab_online[6] = g_bot_generation;
+}
+
+static void make_virtual_bot_player_id(unsigned char bot_slot, unsigned char persona_index, s_player_identifier *out)
+{
+    out->data[0] = k_bot_pid_magic[0];
+    out->data[1] = k_bot_pid_magic[1];
+    out->data[2] = k_bot_pid_magic[2];
+    out->data[3] = k_bot_pid_magic[3];
+    out->data[4] = persona_index;
+    out->data[5] = 0;
+    out->data[6] = bot_slot;
+    out->data[7] = g_bot_generation;
+}
+
+static int pick_unused_persona(const c_network_session_membership *membership)
+{
+    int start = (int)(bot_rand() % (unsigned int)k_bot_persona_count);
+    for (int offset = 0; offset < k_bot_persona_count; offset++) {
+        int idx = (start + offset) % k_bot_persona_count;
+        wchar_t candidate[16];
+        format_bot_gamertag(candidate, k_bot_personas[idx].name);
+        bool used = false;
+        for (long p = membership->get_first_player(); p != -1; p = membership->get_next_player(p)) {
+            const s_network_session_player *pl = membership->get_player(p);
+            if (pl && wchar_eq_ci(pl->configuration.client.name, candidate)) {
+                used = true;
+                break;
+            }
+        }
+        if (!used)
+            return idx;
+    }
+    return start;
+}
+
+static int count_virtual_bot_peers(const c_network_session_membership *membership)
+{
+    int count = 0;
+    for (long p = membership->get_first_peer(); p != -1; p = membership->get_next_peer(p)) {
+        if (port_is_virtual_bot_address(&membership->get_peer(p)->secure_address))
+            count++;
+    }
+    return count;
+}
+
+static int count_human_players(const c_network_session_membership *membership)
+{
+    int count = 0;
+    for (long pl = membership->get_first_player(); pl != -1; pl = membership->get_next_player(pl)) {
+        const s_network_session_player *player = membership->get_player(pl);
+        if (player && !port_is_virtual_bot_player_id(&player->identifier))
+            count++;
+    }
+    return count;
+}
+
+static void sync_virtual_bot_peer_properties(c_network_session *session)
+{
+    if (!session || !session->is_host() || !session->established())
+        return;
+    c_network_session_membership *membership = session->get_session_membership_for_update();
+    if (!membership || !membership->has_membership())
+        return;
+    long host_peer_index = membership->local_peer_index();
+    if (host_peer_index < 0 || !membership->is_peer_valid(host_peer_index))
+        return;
+    const s_network_session_peer *host_peer = membership->get_peer(host_peer_index);
+    unsigned short valid_peer_mask = (unsigned short)(membership->get_peer_valid_mask() & 0xFFFFu);
+    bool any_changed = false;
+
+    for (long peer_index = membership->get_first_peer(); peer_index != -1; peer_index = membership->get_next_peer(peer_index)) {
+        s_network_session_peer *peer = membership->get_peer(peer_index);
+        if (!port_is_virtual_bot_address(&peer->secure_address))
+            continue;
+
+        s_network_session_peer_properties desired = peer->properties;
+        desired.map_content_mask = host_peer->properties.map_content_mask;
+        desired.map_id = host_peer->properties.map_id;
+        desired.map_status = host_peer->properties.map_status;
+        desired.map_progress = host_peer->properties.map_progress;
+        desired.hopper_identifier = host_peer->properties.hopper_identifier;
+        desired.hopper_error = 0;
+        desired.has_gamestate_bonus = host_peer->properties.has_gamestate_bonus;
+        desired.upstream_bandwidth = 0xA00000;
+        desired.downstream_bandwidth = 0xA00000;
+        desired.is_peer_flagged = false;
+        desired.nat_type = 1; // Open
+        desired.connection_quality = 100;
+        desired.connectivity_badness = 0;
+        desired.host_badness = 100; // Worst host badness as belt-and-suspenders
+        desired.connectivity.peer_connectivity_mask = valid_peer_mask;
+        desired.connectivity.peer_probe_mask = valid_peer_mask;
+        desired.connectivity.latency_minimum_msec = 1;
+        desired.connectivity.latency_average_msec = 1;
+        desired.connectivity.latency_maximum_msec = 1;
+        desired.language = host_peer->properties.language;
+        desired.determinism_version = host_peer->properties.determinism_version;
+        desired.determinism_compatible_version = host_peer->properties.determinism_compatible_version;
+        desired.status_flags = host_peer->properties.status_flags;
+
+        if (peer->connection_state != (e_network_session_peer_state)8) {
+            peer->connection_state = (e_network_session_peer_state)8;
+            any_changed = true;
+        }
+        if (memcmp(&peer->properties, &desired, sizeof(desired)) != 0) {
+            peer->properties = desired;
+            any_changed = true;
+        }
+    }
+
+    if (any_changed)
+        membership->increment_update();
+}
+
+static long pick_balanced_custom_team(const c_network_session_membership *membership)
+{
+    long team_counts[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    for (long pl = membership->get_first_player(); pl != -1; pl = membership->get_next_player(pl)) {
+        const s_network_session_player *player = membership->get_player(pl);
+        if (!player)
+            continue;
+        long t = player->configuration.host.team_index;
+        if (t < 0 || t >= 8)
+            t = player->configuration.client.desired_team_index;
+        if (t >= 0 && t < 8)
+            team_counts[t]++;
+    }
+    return team_counts[0] <= team_counts[1] ? 0 : 1;
+}
+
+static bool add_virtual_bot_peer(c_network_session *session, unsigned __int64 forced_party_nonce, bool assign_custom_team)
+{
+    if (!session || !session->is_host() || !session->established())
+        return false;
+    c_network_session_membership *membership = session->get_session_membership_for_update();
+    if (!membership || !membership->has_membership())
+        return false;
+    if (membership->get_peer_count() >= 16 || membership->get_player_count() >= 16)
+        return false;
+
+    // Find a free peer slot.
+    long free_peer = -1;
+    for (long i = 0; i < 16; i++) {
+        if (!membership->is_peer_valid(i)) {
+            free_peer = i;
+            break;
+        }
+    }
+    if (free_peer < 0)
+        return false;
+
+    // Pick a unique bot_slot (1..250) not currently used by any peer in this session.
+    unsigned char bot_slot = 0;
+    for (unsigned char candidate = 1; candidate <= 250; candidate++) {
+        bool in_use = false;
+        for (long p = membership->get_first_peer(); p != -1; p = membership->get_next_peer(p)) {
+            const s_transport_secure_address *addr = membership->get_peer_address(p);
+            if (port_is_virtual_bot_address(addr) && addr->identifier[5] == candidate) {
+                in_use = true;
+                break;
+            }
+        }
+        if (!in_use) {
+            bot_slot = candidate;
+            break;
+        }
+    }
+    if (bot_slot == 0)
+        return false;
+
+    s_transport_secure_address bot_addr;
+    make_virtual_bot_address(bot_slot, &bot_addr);
+
+    unsigned __int64 join_nonce = ((unsigned __int64)0xB0754833u << 32) | ((unsigned __int64)bot_slot << 16) | (unsigned __int64)(bot_rand() & 0xFFFFu);
+    unsigned __int64 party_nonce = forced_party_nonce ? forced_party_nonce : join_nonce;
+
+    long host_peer_index = membership->local_peer_index();
+    const s_network_session_peer *host_peer = (host_peer_index >= 0) ? membership->get_peer(host_peer_index) : 0;
+    long peer_version = host_peer ? host_peer->peer_version : 11855;
+
+    // Note: c_network_session_membership::add_peer takes (join_nonce, party_nonce) and stores them as
+    // peer->party_nonce = arg4, peer->join_nonce = arg5! Pass party_nonce first so peer->party_nonce matches.
+    if (!membership->add_peer(free_peer, (e_network_session_peer_state)8, peer_version, &bot_addr, party_nonce, join_nonce))
+        return false;
+
+    int persona_idx = pick_unused_persona(membership);
+    const s_bot_persona &persona = k_bot_personas[persona_idx];
+
+    s_player_identifier pid;
+    make_virtual_bot_player_id(bot_slot, (unsigned char)persona_idx, &pid);
+
+    unsigned __int64 xuid = k_bot_xuid_base | (unsigned __int64)bot_slot | ((unsigned __int64)(persona_idx & 0x3F) << 8);
+    bool is_online = (session->m_session_class == _network_session_class_xbox_live);
+    const s_network_session_player *host_player = (host_peer_index >= 0) ? membership->get_player_from_peer(host_peer_index, 0) : 0;
+
+    // Start from the host player's client configuration so all capability/permission flags match Halo 3's checks
+    // (note the decompiled field names: online=is-silver-or-gold-live, silver=is-online-enabled,
+    //  is_content_creator=controller-connected/error-62, guest=has-beta/UGC-permissions, bot=has-external-storage).
+    s_player_configuration_from_client cfg;
+    if (host_player) {
+        cfg = host_player->configuration.client;
+    } else {
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.hopper_access_flags = 0xFF;
+        cfg.global_statistics.valid = true;
+        cfg.global_statistics.highest_skill = 10;
+        cfg.hopper_statistics.valid = true;
+        cfg.hopper_statistics.old_skill = 10;
+    }
+
+    // Override bot-specific identity & safe capability flags.
+    memset(cfg.name, 0, sizeof(cfg.name));
+    format_bot_gamertag(cfg.name, persona.name);
+    cfg.xuid = xuid;
+    cfg.online = host_player ? host_player->configuration.client.online : is_online;
+    cfg.silver = host_player ? host_player->configuration.client.silver : is_online;
+    cfg.is_content_creator = true; // Must be true or pre-game thinks controller is disconnected (error 62)
+    cfg.guest = true;              // has-beta-permissions / UGC allowed (needed for custom Forge maps like New Foundry)
+    cfg.bot = true;                // has-external-storage
+    cfg.ready = false;             // desires-veto: bots never vote to veto
+    cfg.desires_rematch = false;
+    cfg.is_griefer = false;
+    cfg.cheat_flags = 0;
+    cfg.player_flags = 0;          // ban flags: never banned
+    cfg.experience_growth_banned = false;
+    cfg.repeated_play_coefficient = 0;
+    cfg.desired_team_index = -1;
+    cfg.global_statistics.valid = true;
+
+    // Appearance: varied armor, colors, emblem, service tag.
+    memset(&cfg.appearance, 0, sizeof(cfg.appearance));
+    cfg.appearance.primary_color = (signed char)persona.primary_color;
+    cfg.appearance.secondary_color = (signed char)persona.secondary_color;
+    cfg.appearance.tertiary_color = (signed char)persona.tertiary_color;
+    cfg.appearance.player_model_choice = (signed char)persona.model;
+    cfg.appearance.emblem.foreground = persona.emblem_fg;
+    cfg.appearance.emblem.background = persona.emblem_bg;
+    cfg.appearance.emblem.primary_color = (signed char)persona.primary_color;
+    cfg.appearance.emblem.secondary_color = (signed char)persona.secondary_color;
+    cfg.appearance.emblem.background_color = (signed char)persona.tertiary_color;
+    cfg.appearance.model_permutations[persona.model][0] = persona.helmet;
+    cfg.appearance.model_permutations[persona.model][1] = persona.shoulder_l;
+    cfg.appearance.model_permutations[persona.model][2] = persona.shoulder_r;
+    cfg.appearance.model_permutations[persona.model][3] = persona.chest;
+    copy_ascii_to_wchar(cfg.appearance.service_tag, 4, persona.tag);
+
+    long player_index = membership->find_or_add_player(
+        free_peer, 0, &pid, xuid, cfg.online, cfg.silver, cfg.guest, cfg.bot, false);
+    if (player_index < 0) {
+        membership->remove_peer(free_peer);
+        return false;
+    }
+
+    if (assign_custom_team) {
+        long team = pick_balanced_custom_team(membership);
+        cfg.desired_team_index = (signed char)team;
+    }
+
+    // Set peer name to bot gamertag as well.
+    s_network_session_peer *bot_peer = membership->get_peer(free_peer);
+    memcpy(bot_peer->properties.name, cfg.name, sizeof(bot_peer->properties.name));
+
+    membership->set_player_properties(player_index, 1, (e_controller_index)0, &cfg, 0);
+
+    // Also set host.name & host.team_index directly so lobby UI and scoreboard show "[BOT] Name" immediately.
+    s_network_session_player *player = membership->get_player(player_index);
+    if (player) {
+        memcpy(player->configuration.host.name, cfg.name, sizeof(player->configuration.host.name));
+        if (assign_custom_team) {
+            player->configuration.host.team_index = cfg.desired_team_index;
+            player->configuration.host.user_team_index = cfg.desired_team_index;
+        }
+    }
+
+    sync_virtual_bot_peer_properties(session);
+
+    if (bot_log_enabled()) {
+        char line[128];
+        csnzprintf(line, sizeof(line), "mp-bots: added [BOT] %s (peer=%ld player=%ld total=%ld)\n",
+            persona.name, free_peer, player_index, membership->get_player_count());
+        bot_log(line);
+    }
+    return true;
+}
+
+static bool remove_one_virtual_bot_peer(c_network_session *session)
+{
+    if (!session || !session->is_host() || !session->established())
+        return false;
+    c_network_session_membership *membership = session->get_session_membership_for_update();
+    if (!membership || !membership->has_membership())
+        return false;
+
+    // Remove the highest-indexed virtual bot peer first (LIFO feels cleanest in lobby UI).
+    long target_peer = -1;
+    for (long p = membership->get_first_peer(); p != -1; p = membership->get_next_peer(p)) {
+        if (port_is_virtual_bot_address(&membership->get_peer(p)->secure_address))
+            target_peer = p;
+    }
+    if (target_peer < 0)
+        return false;
+
+    membership->remove_peer(target_peer);
+    sync_virtual_bot_peer_properties(session);
+
+    if (bot_log_enabled()) {
+        char line[96];
+        csnzprintf(line, sizeof(line), "mp-bots: removed bot peer=%ld (remaining=%ld)\n",
+            target_peer, membership->get_player_count());
+        bot_log(line);
+    }
+    return true;
+}
+
+static void remove_all_virtual_bot_peers(c_network_session *session)
+{
+    while (remove_one_virtual_bot_peer(session)) {
+    }
+}
+
+// Compute the desired total player count for a matchmaking hopper when backfilling with bots.
+static long compute_matchmaking_target_players(const c_hopper_configuration *hopper, long human_count)
+{
+    if (!hopper)
+        return human_count;
+    long min_p = hopper->get_minimum_player_count();
+    long max_p = hopper->get_maximum_player_count();
+    if (min_p < 2)
+        min_p = 2;
+    if (max_p < min_p)
+        max_p = min_p;
+    if (max_p > 16)
+        max_p = 16;
+
+    // Fill to max_players for small/standard playlists (<= 8 players: Lone Wolves 6, Team Slayer 8, Doubles 4)
+    // and to at least min_players (capped at 12 for smooth CPU performance on large BTB maps, or max if humans push it higher).
+    long target = max_p;
+    if (target > 12)
+        target = (min_p > 12) ? min_p : 12;
+    if (target < min_p)
+        target = min_p;
+    if (target < human_count)
+        target = human_count;
+
+    // Keep team counts even in team-based playlists so team picker always succeeds cleanly.
+    if (hopper->is_team_based()) {
+        long team_count = hopper->get_team_count();
+        if (team_count >= 2 && team_count <= 8) {
+            long rem = target % team_count;
+            if (rem != 0) {
+                if (target + (team_count - rem) <= max_p)
+                    target += (team_count - rem);
+                else if (target - rem >= min_p && target - rem >= human_count)
+                    target -= rem;
+            }
+        }
+    }
+    return target;
+}
+
+// ============================================================================================================
+// Part B: In-Game 3D Native Halo 3 Bot AI
+// ============================================================================================================
+
+struct s_bot_skill_profile {
+    float aim_gain;             // 1/sec: how fast the crosshair closes on where the bot believes the target is
+    float aim_turn_rate;        // radians/sec cap on turning speed
+    float aim_jitter;           // radians of slow hand drift around the aim point
+    float lead_accuracy;        // 0..1 how much of the weapon's projectile flight time the bot leads by
+    int reaction_ticks;         // ticks between first seeing an enemy and turning/firing on them
+    int track_delay_ticks;      // how old the bot's read of a moving target is: a strafe reversal fools it this long
+    float strafe_chance;        // 0..1 likelihood of combat strafing
+    float crouch_strafe_chance; // 0..1 likelihood of crouch-strafing
+    float jump_combat_chance;   // 0..1 likelihood of combat jump-shots
+    float grenade_chance;       // 0..1 grenade usage aggressiveness
+    float melee_range;          // world units threshold for melee finish
+    float headshot_skill;       // 0..1 how accurately bot shifts to head when shields drop
+    float pickup_desire;        // 0..1 likelihood to route for power/fresh weapons
+};
+
+// Four tiers kept close together and all at experienced-player level: the weakest bot is a solid regular, the best
+// is a very good player. None of them is superhuman. They only react to what is inside their view and line of
+// sight, they take a human reaction time to notice an enemy (0.17..0.27s), and they aim at where the target was a
+// moment ago carried forward along its movement (track_delay_ticks), so they land nearly every shot on someone
+// running in a straight line and miss for a beat whenever the target reverses a strafe, the way a person does.
+static const s_bot_skill_profile k_skill_profiles[4] = {
+    //  gain   turn   jitter  lead  react track strafe crouch jump  nade  melee  head  pickup
+    {   9.0f, 6.0f, 0.016f, 0.85f, 8,    5,   0.88f, 0.30f, 0.38f, 0.65f, 1.15f, 0.82f, 0.65f },
+    {  10.5f, 6.8f, 0.013f, 0.90f, 7,    4,   0.94f, 0.44f, 0.46f, 0.76f, 1.25f, 0.89f, 0.78f },
+    {  12.0f, 7.6f, 0.010f, 0.95f, 6,    4,   0.98f, 0.58f, 0.54f, 0.86f, 1.32f, 0.94f, 0.88f },
+    {  13.5f, 8.5f, 0.008f, 1.00f, 5,    3,   1.00f, 0.70f, 0.62f, 0.95f, 1.38f, 0.98f, 0.95f },
+};
+
+// Map waypoint graph, built automatically at the start of each match: seeded from spawn points and items, then
+// grown outward over every piece of ground a player can walk, hop or drop to from there (a waypoint every couple
+// of world units), plus the odd spot a live player reaches that the growing missed.
+#define BOT_MAX_WAYPOINTS 4096
+#define BOT_MAX_NEIGHBORS 14
+#define BOT_TRACK_HISTORY 8
+
+// Edges are one-way: neighbors[] lists the nodes a player can travel to from this one. A ledge you can drop off
+// but not climb back up gets an edge in the downward direction only.
+struct s_bot_waypoint {
+    real_point3d pos;
+    short neighbors[BOT_MAX_NEIGHBORS];
+    unsigned char neighbor_count;
+    unsigned char kind; // 0 = spawn, 1 = item/weapon, 2 = objective, 3 = live trail, 4 = grown from another waypoint
+    short sight;        // 0..100: how much of the rest of the map can be seen from here (a good place to watch from)
+    float vantage;      // how good a position this is to hold: height over its surroundings plus sightlines
+};
+
+struct s_bot_nav_graph {
+    long built_for_scenario; // pointer tag / game time check
+    long last_trail_tick;
+    long last_connect_tick;
+    int connect_cursor;      // seeded nodes below this index have had their edges tested
+    int seeded_count;        // nodes present when the graph was seeded (connected a few per tick)
+    int flood_cursor;        // next waypoint to grow new waypoints from
+    bool flood_done;
+    float min_x, max_x, min_y, max_y, min_z, max_z; // the graph stays inside this box around the seeds
+    int vantage_cursor;      // next waypoint to score as a position
+    bool vantage_ready;      // sight and vantage are filled in
+    short strike_from[12], strike_to[12]; // links a bot recently got stuck on (twice and the link is dropped)
+    int strike_next;
+    // Where a bot walked off and fell to its death this match, and which way it was going: the others do not
+    // follow it (as players learn a map's bad edges by falling off them once).
+    real_point3d fall_pos[16];
+    float fall_dx[16], fall_dy[16];
+    int fall_count;
+    float bottom_z;          // nothing lower than this is ground (see nav_floor_bottom)
+    int bottom_count;        // waypoint count when that was worked out
+    float vantage_good;      // a vantage score in the top quarter of this map's waypoints
+    float step;              // how far apart the graph is grown: 1.25 (small, tight maps) to 2.5 world units (big ones)
+    int pruned_count;        // waypoint count when dead ends were last looked for
+    int count;
+    s_bot_waypoint nodes[BOT_MAX_WAYPOINTS];
+};
+
+static s_bot_nav_graph g_nav;
+
+// Map memory. A player learns a map once and knows it from then on; so do the bots. The first time a layout is
+// played the graph is built as described above and written to a file in the data folder (bot_maps/). Every later
+// match on that layout reads the file and the bots know the map from the first tick. What they find out while
+// playing is kept too: places the graph had missed that a player turned out to stand on, edges bots fell off, and
+// links and waypoints they gave up on.
+//
+// A layout is the map plus everything placed on it: a Forge variant is a different layout from the map it was made
+// on, and so is the same variant under another game type (which decides what is put down).
+static const unsigned long k_bot_map_file_magic = 0x50414D42ul; // "BMAP"
+static const long k_bot_map_file_version = 2;
+// BUMP THIS whenever the way the graph is built changes (what counts as ground, a wall, a link, how positions are
+// scored). Every remembered map is then learned afresh instead of being used as the old rules left it.
+// 2: waypoints stand a body's width clear of walls. 3: no links down through a floor to the storey below.
+static const long k_bot_map_builder_version = 3;
+#define BOT_MAP_MAX_DOUBTS 256
+
+// Something bots gave up on: a link they kept getting stuck on, or a waypoint they could not reach. One match of
+// that may be bad luck (a vehicle parked across it). It is only left out of the remembered map for good when it
+// has happened in two different matches.
+struct s_bot_map_doubt {
+    short from, to;   // the link from -> to; with to == -1, the waypoint `from` itself
+    short matches;    // matches before this one in which it was given up on
+    short this_match; // and whether it has been in this one
+};
+
+struct s_bot_map_file_header {
+    unsigned long magic;
+    long file_version;
+    long builder_version;
+    long waypoint_size, max_neighbors;
+    long map_id;
+    unsigned long layout;
+    long engine;
+    long matches; // how many matches have been played on it
+    long count, seeded_count;
+    float step;
+    float min_x, max_x, min_y, max_y, min_z, max_z;
+    float vantage_good;
+    long fall_count;
+    real_point3d fall_pos[16];
+    float fall_dx[16], fall_dy[16];
+    long doubt_count;
+    s_bot_map_doubt doubts[BOT_MAP_MAX_DOUBTS];
+};
+
+struct s_bot_map_memory {
+    bool active;     // there is a file name for the layout being played
+    bool from_file;  // the graph in use was read from it, not built this match
+    bool saved;      // it has been written at least once (this match or before)
+    bool dirty;      // something has been learned since
+    long map_id;
+    unsigned long layout;
+    long engine;
+    long matches;
+    long saved_tick;
+    int shadow_count;
+    int doubt_count;
+    s_bot_map_doubt doubts[BOT_MAP_MAX_DOUBTS];
+    char name[64];
+};
+
+static s_bot_map_memory g_map_memory;
+// The waypoints as the file has them: what the graph was before anything bots gave up on in this match.
+static s_bot_waypoint g_map_shadow[BOT_MAX_WAYPOINTS];
+
+// Training. The bots are taught how a map is played by watching one player play it: the one at this machine, and
+// only on a machine marked as the trainer's (the file bot_maps/trainer.txt in the data folder, or HALO3_BOT_TRAINER=1).
+// Nobody else's play is recorded anywhere. What is watched, kept with the map:
+//   - the links the player travels, waypoint to waypoint, and how often. Bots' routes prefer them; one the graph did
+//     not have is added to it (a way the map's builder could not see that a player demonstrably takes); one walked
+//     more than once is never struck out because a bot got stuck on it.
+//   - whether the player was in the air on the way (a jump).
+//   - how often each waypoint is passed, and how long the player stands at it.
+#define BOT_TRAIN_MAX_LINKS 6000
+enum {
+    _bot_train_link_jumped = 1,      // the player was off the ground on the way
+    _bot_train_link_added = 2,       // the graph did not have it: it is there because the player went that way
+    _bot_train_link_bots_cannot = 4, // bots gave up on it in two matches: not put back however often it is shown
+};
+struct s_bot_train_link {
+    short from, to;
+    unsigned short uses;
+    unsigned char flags;
+    unsigned char unused;
+};
+struct s_bot_training {
+    long seconds; // how long the player has been watched on this layout
+    long link_count;
+    s_bot_train_link links[BOT_TRAIN_MAX_LINKS];
+    unsigned short visits[BOT_MAX_WAYPOINTS];
+    unsigned short dwell[BOT_MAX_WAYPOINTS]; // seconds stood still there
+};
+static s_bot_training g_training;
+// How often the player has used each link of the graph, laid out like neighbors[] for the route planner (worked out
+// again from g_training whenever the graph's links change).
+static unsigned char g_train_use[BOT_MAX_WAYPOINTS][BOT_MAX_NEIGHBORS];
+static bool g_train_use_valid = false;
+struct s_bot_trainer_state {
+    int node;         // the waypoint the player was last at
+    long node_tick;   // and when
+    int air_ticks;    // ticks in a row off the ground
+    bool jumped;      // off the ground for a while since leaving it
+    int still_ticks;
+    int ticks;
+    long last_tick;
+    real_point3d last_pos;
+};
+static s_bot_trainer_state g_trainer;
+
+static unsigned char g_map_file_buffer[sizeof(s_bot_map_file_header) + sizeof(g_map_shadow) + sizeof(s_bot_training)];
+
+// What the player showed on a layout whose graph has to be built again (the rules for building it changed). It is
+// kept by position, and put onto the new graph once that is built (bot_train_carry_apply).
+struct s_bot_train_carry {
+    bool pending;
+    int count;
+    real_point3d pos[BOT_MAX_WAYPOINTS];
+    unsigned char kind[BOT_MAX_WAYPOINTS];
+    s_bot_training training;
+};
+static s_bot_train_carry g_train_carry;
+
+// A rise greater than this between two waypoints is more than one jump: the player got up there in two hops, or
+// was carried. It is remembered as a way the player went, and not given to the bots as a link.
+static const float k_bot_train_jump_rise = 1.0f;
+
+static s_bot_train_link *bot_train_find_link(int from, int to)
+{
+    for (long i = 0; i < g_training.link_count; i++) {
+        if (g_training.links[i].from == from && g_training.links[i].to == to)
+            return &g_training.links[i];
+    }
+    return 0;
+}
+
+static void bot_map_note_given_up(int from, int to)
+{
+    if (!g_map_memory.active)
+        return;
+    g_map_memory.dirty = true;
+    for (int i = 0; i < g_map_memory.doubt_count; i++) {
+        s_bot_map_doubt &d = g_map_memory.doubts[i];
+        if (d.from == from && d.to == to) {
+            d.this_match = 1;
+            return;
+        }
+    }
+    if (g_map_memory.doubt_count < BOT_MAP_MAX_DOUBTS) {
+        s_bot_map_doubt &d = g_map_memory.doubts[g_map_memory.doubt_count++];
+        d.from = (short)from;
+        d.to = (short)to;
+        d.matches = 0;
+        d.this_match = 1;
+    }
+}
+
+// Shared live gunfire / combat sound awareness (fair audible/radar cues so bots converge on fights).
+#define BOT_MAX_ACTION_SPOTS 12
+struct s_bot_action_spot {
+    real_point3d pos;
+    long tick;
+    long source_player_abs;
+};
+static s_bot_action_spot g_action_spots[BOT_MAX_ACTION_SPOTS];
+static long g_action_scan_tick = -1;
+
+// Per-player (0..15) runtime AI brain state.
+struct s_bot_brain {
+    long last_unit_index;
+    long last_tick;
+    int skill_tier; // 0..3
+
+    // Smooth steady look state (no rapid sinusoidal wobble)
+    float yaw;
+    float pitch;
+    bool angles_initialized;
+    float aim_drift_yaw;
+    float aim_drift_pitch;
+    float aim_drift_goal_yaw;
+    float aim_drift_goal_pitch;
+    long aim_drift_next_tick;
+
+    // Combat target & memory
+    long target_player_index;
+    long recent_target_player_index; // last player this bot had in sight (kept after losing them)
+    long target_spotted_tick;
+    long target_lost_tick;           // last tick any enemy was in sight
+    // What the bot has seen of its target over the last few ticks (newest at track_head). Aim works from a
+    // slightly old sample so the bot reacts to direction changes late, like a person.
+    real_point3d track_pos[BOT_TRACK_HISTORY];
+    real_vector3d track_vel[BOT_TRACK_HISTORY];
+    int track_head;
+    int track_count;
+    real_point3d last_known_enemy_pos;
+    bool has_last_known_enemy;
+    bool flushed_last_known;
+    float last_shield;
+    float last_body;
+    long hurt_turn_until_tick;
+    float hurt_yaw;
+
+    // Movement & navigation
+    int goal_node;
+    int next_node;
+    long path_recalc_tick;
+    int route_step_node;  // waypoint currently being walked toward on the way to a destination out of reach (-1: none)
+    int route_from_node;  // the waypoint that leg of the route starts from
+    // The route being followed: the next dozen waypoints of it, which one the bot is walking to, and where the
+    // route was planned to. Kept from tick to tick, so the bot commits to a way instead of thinking again every
+    // third of a second (which had it running back and forth between two waypoints).
+    short route_nodes[12];
+    int route_len;
+    int route_idx;
+    int route_goal_node;
+    // Simulation runs: where the bot last had ground under it and what it was doing, to explain deaths by falling.
+    real_point3d last_pos;
+    real_point3d ground_pos;
+    long ground_tick;
+    int ground_branch;
+    int last_jump_reason;
+    long last_jump_tick;
+    long edge_stop_tick;  // when the bot last pulled up short of walking off the map
+    real_point3d stuck_last_pos; // where the bot last got stuck, and how many times running it has been there
+    long stuck_last_tick;
+    int stuck_streak;
+    long approach_route_until_tick;   // the straight way at the enemy was off a ledge: go round by the graph till then
+    long approach_blocked_until_tick; // no way round either: do not look for one again till then
+    long approach_check_tick;         // when the bot last noted how far off the enemy it is closing on was
+    long no_route_until_tick;         // gunfire it was drawn to turned out to be somewhere with no way to it
+    int cover_repicks;                // cover spots tried and found wanting in this retreat
+    short cover_tried[4];             // which they were (waypoint + 1; 0 = none)
+    long no_cut_until_tick;           // just got stuck: keep to the links of the graph till then, no short cuts
+    int cliff_held_ticks;             // how long the bot has been kept back from a drop its way leads over
+    long cliff_held_tick;             // and when it last was
+    int steer_side;                   // which way round the last obstacle the bot went (+1 left, -1 right)
+    int slow_ticks;                   // ticks running that it has been walking somewhere and hardly moving
+    long still_tick;                  // when it last stood still on purpose (just spawned, pulled up at an edge)
+    bool jump_air;                    // in the air (or about to be) from a jump of its own
+    bool launched;                    // in the air because something threw it (a man cannon, a lift, a blast)
+    bool jump_dir_valid;              // that jump was a running one
+    float jump_dir_yaw;               // and this is the way it was going
+    long ledge_try_tick;              // when it last jumped for a ledge, and how high up it was standing then
+    float ledge_try_z;
+    long ledge_retry_tick;            // that did not get it up: no more jumping at ledges till then
+    long slow_tick;
+    short dbg_ground_drop, dbg_ground_known; // simulation log: the drop ahead when last on the ground
+    // Simulation log: where the bot was, where it was heading and which way it pushed, each of the last 26 ticks.
+    short dbg_tr_x[26], dbg_tr_y[26], dbg_tr_tx[26], dbg_tr_ty[26], dbg_tr_step[26];
+    signed char dbg_tr_mx[26], dbg_tr_my[26];
+    unsigned char dbg_tr_br[26];
+    long steer_side_until_tick;       // and until when it keeps to that side
+    // Simulation runs: what steered the bot since the last stuck check (ticks of each), to explain stuck events.
+    unsigned char dbg_cliff, dbg_whisker, dbg_vault, dbg_edge, dbg_replan, dbg_retarget, dbg_scrape;
+    int dbg_last_step;
+    float approach_check_dist;
+    long route_tick;      // when route_step_node was last worked out
+    real_point3d stuck_check_pos;
+    int stuck_travel_ticks;  // ticks spent trying to walk somewhere since the last stuck check
+    long stuck_check_tick;
+    int stuck_escape_ticks;
+    float stuck_escape_yaw;
+
+    // Combat rhythm timers
+    int strafe_dir;
+    long strafe_switch_tick;
+    int strafe_style; // 0 = classic strafe, 1 = aggressive push-strafe, 2 = juke/crouch-strafe
+    long jump_cooldown_tick;
+    long gandhi_crouch_until_tick;
+    long grenade_cooldown_tick;
+    long melee_cooldown_tick;
+    long reload_cooldown_tick;
+    long swap_cooldown_tick;
+    long pickup_cooldown_tick;
+    int burst_tick;
+
+    // Tactics
+    bool alive;                       // had a body last tick (for noticing deaths)
+    int mode;                         // e_bot_mode, what the bot is doing this tick
+    float positional;                 // 0..1 how much this bot likes to take a good position and hold it
+    long last_damage_tick;
+    long last_attacker_abs;           // absolute player index of whoever last hurt the bot, NONE if unknown
+    long target_commit_tick;          // when the current target was chosen (no switching for a moment after)
+    real_vector3d last_known_enemy_vel;
+    bool last_known_enemy_weak;       // the enemy that got away had little or no shield left: worth hunting down
+    long chase_until_tick;
+    int chase_stage;                  // 0: go to where they were last seen, 1: carry on the way they were heading
+    real_point3d chase_pos;
+    // Falling back to recharge shields
+    long retreat_until_tick;          // retreating while now < this
+    long retreat_started_tick;
+    bool cover_nade_pending;          // owes a grenade thrown back at the pursuer on the way out
+    real_point3d threat_pos;          // where the danger is (what the cover has to block)
+    real_point3d cover_pos;
+    int cover_node;
+    bool has_cover;
+    long cover_check_tick;
+    // Holding a position
+    bool hold_on_arrival;             // the roaming destination is a spot to hold once reached
+    int hold_node;
+    long hold_until_tick;
+    float watch_yaw;
+    long watch_next_tick;
+    real_point3d hold_spot;           // where to stand around the held waypoint (shifts every few seconds)
+    int fight_spot_node;              // higher ground nearby the bot is moving to mid-fight (-1: none)
+    long overlook_check_tick;
+    long fight_spot_check_tick;
+    long fight_spot_since_tick;       // when the bot set off for the spot it is heading up to
+    float last_known_enemy_shield;    // how much shield the enemy being fought had when last seen
+    long hold_shift_tick;
+    // Grenades and other things about to explode nearby
+    long hazard_object;
+    long hazard_seen_tick;
+    // Motion tracker
+    long radar_next_read_tick;        // when the bot next glances at its motion tracker
+    long radar_player;                // whose dot the bot is minding (NONE: nobody's)
+    long radar_first_tick;            // when it first noticed that dot
+    long radar_seen_tick;             // when a glance last showed it
+    real_point3d radar_pos;           // where the dot was then (the tracker gives no height: the bot's own is used)
+    int radar_level;                  // 0: taken to be on the bot's own floor, 1: looked and nobody there, so above or below
+    int radar_clear_looks;            // glances in a row with the dot's spot in plain view and nobody on it
+    int radar_node;                   // the waypoint to go and look from (-1: none)
+    bool radar_face;                  // no wall right in front of the bot that way: worth turning to look
+    bool radar_logged;
+    bool radar_hunting;               // has set off to find whoever the dot is
+    long radar_ignore_player;         // a dot the bot went looking for and gave up on
+    long radar_ignore_until_tick;
+    // Simulation log
+    real_point3d tele_last_pos;
+    float tele_distance;
+    long tele_next_tick;
+};
+
+static s_bot_brain g_brains[16];
+
+enum e_bot_mode { _bot_mode_roam = 0, _bot_mode_engage, _bot_mode_chase, _bot_mode_retreat, _bot_mode_hold };
+static const char *const k_bot_mode_names[] = { "roam", "engage", "chase", "retreat", "hold" };
+
+// Why a bot jumped (simulation log).
+enum e_bot_jump_reason { _bot_jump_vault = 1, _bot_jump_evade, _bot_jump_grenade, _bot_jump_close_fight,
+    _bot_jump_idle, _bot_jump_unstick, _bot_jump_ledge, _bot_jump_bump };
+
+// Solid world collision flags: BSP structure + instanced geometry + Forge crates + scenery + machines + vehicles,
+// ignoring bipeds, weapons, and projectiles.
+// (What a player's feet and shoulders meet, not what a bullet meets: the game's k_collision_test_default, 0x6809,
+// leaves out surfaces that are invisible or two-sided, which bullets pass and players do not. A grating to walk
+// on, the invisible ramp over a flight of steps and the invisible wall at the edge of a map are all of that kind;
+// without them a bot sees holes in the floor and runs into walls that are not there. 0x809 is what the game tests
+// the ground under a biped with.)
+static const s_collision_test_flags k_bot_world_solid_flags = { 0x0809u, 0x2985u };
+
+// ---- 3D math helpers ----
+
+static float vec_dist_sq(const real_point3d &a, const real_point3d &b)
+{
+    float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+    return dx * dx + dy * dy + dz * dz;
+}
+
+static float vec_dist(const real_point3d &a, const real_point3d &b)
+{
+    return sqrtf(vec_dist_sq(a, b));
+}
+
+static float vec_dist_2d(const real_point3d &a, const real_point3d &b)
+{
+    float dx = b.x - a.x, dy = b.y - a.y;
+    return sqrtf(dx * dx + dy * dy);
+}
+
+static float wrap_yaw(float a)
+{
+    while (a < 0.0f) a += k_two_pi;
+    while (a >= k_two_pi) a -= k_two_pi;
+    return a;
+}
+
+static float angle_diff(float from, float to)
+{
+    float d = to - from;
+    while (d > k_pi) d -= k_two_pi;
+    while (d < -k_pi) d += k_two_pi;
+    return d;
+}
+
+static float clampf(float v, float lo, float hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static bool bot_has_los(const real_point3d &from, const real_point3d &to, long ignore_a, long ignore_b)
+{
+    real_vector3d delta;
+    delta.i = to.x - from.x;
+    delta.j = to.y - from.y;
+    delta.k = to.z - from.z;
+    collision_result hit;
+    memset(&hit, 0, sizeof(hit));
+    return !collision_test_vector(k_ai_line_of_sight_default_flags, false, &from, &delta, ignore_a, ignore_b, NONE, &hit);
+}
+
+// How level the surface a ray hit is: 1 flat, 0 a wall. Ground steeper than a player can stand on (about 45
+// degrees: the rocks and sloping rim round the outside of a map) slides them down it, and is not somewhere to walk
+// or to land. (A surface that reports no direction counts as level.)
+static const float k_bot_steep = 0.72f;
+
+static const float k_bot_slip = 0.819f; // 35 degrees, the game's own limit for those (g_default_slip_surface_maximum_angle)
+
+static float bot_hit_levelness(const collision_result &hit)
+{
+    float i = hit.plane.n.i, j = hit.plane.n.j, k = hit.plane.n.k;
+    float len2 = i * i + j * j + k * k;
+    if (len2 < 0.8f || len2 > 1.25f)
+        return 1.0f;
+    // What the level's makers marked as a surface to slide off (the game slides a player down one of those from
+    // 35 degrees) is no floor at all.
+    if ((hit.flags & (1 << 6)) != 0 && fabsf(k) < k_bot_slip)
+        return 0.0f;
+    return fabsf(k);
+}
+
+static bool bot_ray_solid(const real_point3d &from, const real_vector3d &delta, long ignore_unit, float *out_t,
+    float *out_level = 0)
+{
+    collision_result hit;
+    memset(&hit, 0, sizeof(hit));
+    if (collision_test_vector(k_bot_world_solid_flags, false, &from, &delta, ignore_unit, NONE, NONE, &hit)) {
+        if (out_t)
+            *out_t = hit.t;
+        if (out_level)
+            *out_level = bot_hit_levelness(hit);
+        return true;
+    }
+    return false;
+}
+
+// The map itself for building the waypoint graph: level geometry, Forge pieces, scenery and machines, but not
+// vehicles (they drive away, and a Warthog parked on a route at the start of a match must not close it for good).
+static const s_collision_test_flags k_bot_world_static_flags = { 0x0809u, 0x2981u };
+
+static long g_static_rays; // how many have been cast (the graph builder spends a fixed number a tick)
+
+static bool bot_ray_static(const real_point3d &from, const real_vector3d &delta, float *out_t, float *out_level = 0)
+{
+    g_static_rays++;
+    collision_result hit;
+    memset(&hit, 0, sizeof(hit));
+    if (collision_test_vector(k_bot_world_static_flags, false, &from, &delta, NONE, NONE, NONE, &hit)) {
+        if (out_t)
+            *out_t = hit.t;
+        if (out_level)
+            *out_level = bot_hit_levelness(hit);
+        return true;
+    }
+    return false;
+}
+
+static void record_action_spot(const real_point3d &pos, long tick, long source_abs)
+{
+    // Merge into an existing nearby spot if within 4.5 world units.
+    int oldest_idx = 0;
+    long oldest_tick = g_action_spots[0].tick;
+    for (int i = 0; i < BOT_MAX_ACTION_SPOTS; i++) {
+        if (g_action_spots[i].tick > 0 && tick - g_action_spots[i].tick < 180 &&
+            vec_dist_sq(g_action_spots[i].pos, pos) < 20.25f)
+        {
+            g_action_spots[i].pos = pos;
+            g_action_spots[i].tick = tick;
+            g_action_spots[i].source_player_abs = source_abs;
+            return;
+        }
+        if (g_action_spots[i].tick < oldest_tick) {
+            oldest_tick = g_action_spots[i].tick;
+            oldest_idx = i;
+        }
+    }
+    g_action_spots[oldest_idx].pos = pos;
+    g_action_spots[oldest_idx].tick = tick;
+    g_action_spots[oldest_idx].source_player_abs = source_abs;
+}
+
+static void update_live_action_spots(long now_tick)
+{
+    if (now_tick == g_action_scan_tick)
+        return;
+    if (now_tick < g_action_scan_tick)
+        memset(g_action_spots, 0, sizeof(g_action_spots));
+    g_action_scan_tick = now_tick;
+    if ((now_tick & 3) != 0) // scan at ~7.5 Hz
+        return;
+
+    s_data_array *players = tls_player_data();
+    if (!players || !players->data)
+        return;
+    c_data_iterator<player_datum> it;
+    it.begin(players);
+    while (it.next()) {
+        player_datum *pl = it.get_datum();
+        if (!pl || (pl->flags & 2) != 0 || pl->unit_index == NONE)
+            continue;
+        unit_datum *u = (unit_datum *)object_try_and_get_unsafe_and_verify_type(pl->unit_index, _object_mask_unit);
+        if (!u)
+            continue;
+        // Audible gunfire or active shield-damage firefight!
+        if (u->unit.primary_trigger > 0.15f || u->object.shield_vitality < 0.72f)
+            record_action_spot(u->object.position, now_tick, it.get_index() & 0xFFFF);
+    }
+}
+
+static bool find_nearest_action_spot(const real_point3d &my_pos, long my_abs, long now_tick, float max_dist, real_point3d *out_pos)
+{
+    float best_score = 1e30f;
+    bool found = false;
+    for (int i = 0; i < BOT_MAX_ACTION_SPOTS; i++) {
+        long age = now_tick - g_action_spots[i].tick;
+        if (g_action_spots[i].tick <= 0 || age < 0 || age > 180) // 6s decay
+            continue;
+        if (g_action_spots[i].source_player_abs == my_abs)
+            continue;
+        float d = vec_dist(my_pos, g_action_spots[i].pos);
+        if (d < 2.2f || d > max_dist)
+            continue;
+        // Prefer fresher and closer fights!
+        float score = d + (float)age * 0.08f;
+        if (score < best_score) {
+            best_score = score;
+            *out_pos = g_action_spots[i].pos;
+            found = true;
+        }
+    }
+    return found;
+}
+
+static bool bot_sim_enabled(void);
+
+static void nav_add_edge(int a, int b)
+{
+    if (a == b || a < 0 || b < 0 || a >= g_nav.count || b >= g_nav.count)
+        return;
+    s_bot_waypoint &na = g_nav.nodes[a];
+    for (int i = 0; i < na.neighbor_count; i++) {
+        if (na.neighbors[i] == b)
+            return;
+    }
+    g_train_use_valid = false;
+    if (na.neighbor_count < BOT_MAX_NEIGHBORS) {
+        na.neighbors[na.neighbor_count++] = (short)b;
+        return;
+    }
+    // Full: the new link takes the place of the longest one if it is shorter (the far end of a long link can
+    // still be reached by way of the nearer waypoints).
+    int longest = -1;
+    float longest_d2 = vec_dist_sq(na.pos, g_nav.nodes[b].pos);
+    for (int i = 0; i < na.neighbor_count; i++) {
+        float d2 = vec_dist_sq(na.pos, g_nav.nodes[na.neighbors[i]].pos);
+        if (d2 > longest_d2) {
+            longest_d2 = d2;
+            longest = i;
+        }
+    }
+    if (longest >= 0)
+        na.neighbors[longest] = (short)b;
+}
+
+// Given the floor heights read along a straight line, can a player travel it (in the given direction)? Each step
+// may rise by a walkable slope, or by a hop no higher than a jump (at most two hops per edge, counting the things
+// in the way that have to be jumped over); drops are fine up to a long fall.
+static bool nav_profile_passable(const float *floor_z, int n, bool reverse, float walk_rise, int hops)
+{
+    for (int i = 1; i < n; i++) {
+        float from = reverse ? floor_z[n - i] : floor_z[i - 1];
+        float to = reverse ? floor_z[n - 1 - i] : floor_z[i];
+        float rise = to - from;
+        if (rise < -3.5f)
+            return false;
+        if (rise > walk_rise) {
+            if (rise > 0.72f || ++hops > 2)
+                return false;
+        }
+    }
+    return hops <= 2;
+}
+
+// Why candidate waypoints and links were turned down while the graph grew (written to the log when it is done).
+static int g_nav_why[8]; // 0 outside box, 1 no ground, 2 covered, 3 no headroom, 4 wall, 5 gap in floor, 6 too steep, 7 kept
+
+// Is the way between two points clear at body width?
+static bool nav_segment_clear(const real_point3d &from, const real_point3d &to, float sx, float sy)
+{
+    real_vector3d ray = { to.x - from.x, to.y - from.y, to.z - from.z };
+    real_point3d l = { from.x + sx, from.y + sy, from.z };
+    real_point3d r = { from.x - sx, from.y - sy, from.z };
+    return !bot_ray_static(from, ray, 0) && !bot_ray_static(l, ray, 0) && !bot_ray_static(r, ray, 0);
+}
+
+// Moves a spot a player could stand on away from whatever is within a body's width of it at the waist (a wall, a
+// pillar, a railing), so that it is somewhere a player's middle can actually be: a player cannot walk with their
+// centre against a wall. Waypoints left against walls have links that look blocked (the line between two of them
+// runs inside the wall's width) where a player walks past freely. Between two walls closer together than that, the
+// spot ends up between them. False when moving it took it off the ground it was on.
+static const float k_bot_body_clear = 0.30f;
+
+static bool nav_stand_clear(real_point3d *c)
+{
+    for (int pass = 0; pass < 2; pass++) {
+        real_point3d waist = { c->x, c->y, c->z + 0.48f };
+        float px = 0.0f, py = 0.0f, deepest = 0.0f;
+        for (int d = 0; d < 8; d++) {
+            float ang = (float)d * (k_two_pi / 8.0f);
+            float cx = cosf(ang), cy = sinf(ang);
+            real_vector3d out = { cx * k_bot_body_clear, cy * k_bot_body_clear, 0.0f };
+            float t = 1.0f;
+            if (!bot_ray_static(waist, out, &t))
+                continue;
+            float push = (1.0f - t) * k_bot_body_clear + 0.02f;
+            px -= cx * push;
+            py -= cy * push;
+            if (push > deepest)
+                deepest = push;
+        }
+        if (deepest <= 0.0f)
+            return true;
+        // (Several rays find the same wall: together they may not push further than a corner would need.)
+        float len = sqrtf(px * px + py * py), most = deepest * 1.42f;
+        if (len > most) {
+            px *= most / len;
+            py *= most / len;
+        }
+        if (len < 0.01f)
+            return true; // held between two walls
+        c->x += px;
+        c->y += py;
+        real_point3d from = { c->x, c->y, c->z + 0.5f };
+        real_vector3d down = { 0.0f, 0.0f, -1.1f };
+        float hit_t = 1.0f, level = 1.0f;
+        if (!bot_ray_static(from, down, &hit_t, &level) || level < k_bot_steep)
+            return false;
+        c->z = from.z - 1.1f * hit_t;
+    }
+    return true;
+}
+
+// Why the last link tested was turned down, and how many steps along it (for the report on links a player has
+// walked that this test refuses): 0 it was not, 1 out of range, 5 no floor under it, 44 another floor between the
+// line and the far waypoint, 41 something in the way that cannot be jumped, 42 a third thing to jump, 43 no room over a step, 6 too high or too steep to climb.
+static int g_nav_edge_why;
+static int g_nav_edge_at;
+
+// Tests the straight line between two waypoints and reports, separately for each direction, whether a player can
+// travel it. The line is followed along the ground a short step at a time, as a player walking it would go: over
+// the brow of a ramp, up and down steps, off ledges. There must be floor under all of it, and each step must be
+// clear at body width, or have only something low enough to jump in the way (a railing, a kerb). The floor heights
+// then decide direction: walking off a ledge is allowed, walking up a wall too tall to jump is not.
+static void nav_test_edge(int a, int b, bool *a_to_b, bool *b_to_a)
+{
+    *a_to_b = false;
+    *b_to_a = false;
+    g_nav_edge_why = 1; // out of range, until it gets further
+    g_nav_edge_at = 0;
+    const real_point3d &na = g_nav.nodes[a].pos;
+    const real_point3d &nb = g_nav.nodes[b].pos;
+    float d2 = vec_dist_sq(na, nb);
+    // Waypoints up to 6 world units apart.
+    if (d2 > 36.0f || d2 < 0.25f || fabsf(na.z - nb.z) > 3.0f)
+        return;
+    float dx = nb.x - na.x, dy = nb.y - na.y;
+    float hlen = sqrtf(dx * dx + dy * dy);
+    if (hlen < 0.3f)
+        return; // one above the other
+    float sx = (-dy / hlen) * 0.24f;
+    float sy = (dx / hlen) * 0.24f;
+
+    int steps = (int)(hlen / 0.45f) + 1;
+    if (steps > 16) steps = 16;
+    float seg = hlen / (float)steps;
+    float walk_rise = seg * 0.75f + 0.08f;
+
+    // The floor along the line, each reading taken from a jump's height above the one before, so the line follows
+    // the surface a player would be on and not a floor above or below it.
+    float floor_z[18];
+    floor_z[0] = na.z;
+    for (int i = 1; i < steps; i++) {
+        float t = (float)i / (float)steps;
+        real_point3d from = { na.x + dx * t, na.y + dy * t, floor_z[i - 1] + 0.80f };
+        real_vector3d down = { 0.0f, 0.0f, -4.4f };
+        float hit_t = 1.0f;
+        if (!bot_ray_static(from, down, &hit_t)) {
+            g_nav_why[5]++;
+            g_nav_edge_why = 5;
+            g_nav_edge_at = i;
+            return; // no floor under the line: a pit or the edge of the map
+        }
+        floor_z[i] = from.z - 4.4f * hit_t;
+    }
+    // The far end. Coming along the line, the floor found at the far waypoint has to be the one that waypoint is
+    // on. If there is another floor above it there, the waypoint is on the storey below and the line does not lead
+    // to it: it ends on the floor above, and a link down "through" that floor is one no player can take.
+    {
+        real_point3d from = { nb.x, nb.y, floor_z[steps - 1] + 0.80f };
+        real_vector3d down = { 0.0f, 0.0f, -4.4f };
+        float hit_t = 1.0f;
+        if (bot_ray_static(from, down, &hit_t) && from.z - 4.4f * hit_t > nb.z + 0.35f) {
+            g_nav_why[5]++;
+            g_nav_edge_why = 44;
+            g_nav_edge_at = steps;
+            return;
+        }
+    }
+    floor_z[steps] = nb.z;
+
+    // Room to get through each step of it.
+    int obstacle_hops = 0;
+    for (int i = 0; i < steps; i++) {
+        float t0 = (float)i / (float)steps, t1 = (float)(i + 1) / (float)steps;
+        float z0 = floor_z[i], z1 = floor_z[i + 1];
+        real_point3d p0 = { na.x + dx * t0, na.y + dy * t0, z0 };
+        real_point3d p1 = { na.x + dx * t1, na.y + dy * t1, z1 };
+        if (fabsf(z1 - z0) <= walk_rise) {
+            // Level or sloping ground: clear at the waist and at the head.
+            real_point3d w0 = { p0.x, p0.y, z0 + 0.48f }, w1 = { p1.x, p1.y, z1 + 0.48f };
+            real_point3d h0 = { p0.x, p0.y, z0 + 0.68f };
+            real_vector3d head = { p1.x - p0.x, p1.y - p0.y, z1 - z0 };
+            if (nav_segment_clear(w0, w1, sx, sy) && !bot_ray_static(h0, head, 0))
+                continue;
+            // Something in the way. If it is clear a little higher it can be jumped.
+            real_point3d j0 = { p0.x, p0.y, z0 + 0.88f }, j1 = { p1.x, p1.y, z1 + 0.88f };
+            bool over = nav_segment_clear(j0, j1, sx, sy);
+            if (!over || ++obstacle_hops > 2) {
+                g_nav_why[4]++;
+                g_nav_edge_why = over ? 42 : 41;
+                g_nav_edge_at = i;
+                return;
+            }
+        } else {
+            // A step up or a drop: clear across the top of it.
+            float top = (z0 > z1 ? z0 : z1) + 0.48f;
+            real_point3d w0 = { p0.x, p0.y, top }, w1 = { p1.x, p1.y, top };
+            if (!nav_segment_clear(w0, w1, sx, sy)) {
+                g_nav_why[4]++;
+                g_nav_edge_why = 43;
+                g_nav_edge_at = i;
+                return;
+            }
+        }
+    }
+
+    *a_to_b = nav_profile_passable(floor_z, steps + 1, false, walk_rise, obstacle_hops);
+    *b_to_a = nav_profile_passable(floor_z, steps + 1, true, walk_rise, obstacle_hops);
+    if (!*a_to_b && !*b_to_a)
+        g_nav_why[6]++;
+    g_nav_edge_why = (*a_to_b || *b_to_a) ? 0 : 6;
+}
+
+static void nav_connect_pair(int a, int b)
+{
+    bool a_to_b = false, b_to_a = false;
+    nav_test_edge(a, b, &a_to_b, &b_to_a);
+    if (a_to_b)
+        nav_add_edge(a, b);
+    if (b_to_a)
+        nav_add_edge(b, a);
+}
+
+// Connects a waypoint added after the graph was seeded to the waypoints within `radius` of it.
+static void nav_connect_node(int idx, float radius)
+{
+    float r2 = radius * radius;
+    for (int j = 0; j < g_nav.count; j++) {
+        if (j != idx && vec_dist_sq(g_nav.nodes[idx].pos, g_nav.nodes[j].pos) <= r2)
+            nav_connect_pair(idx, j);
+    }
+}
+
+static void nav_remove_edge(int a, int b)
+{
+    if (a < 0 || b < 0 || a >= g_nav.count || b >= g_nav.count)
+        return;
+    s_bot_waypoint &na = g_nav.nodes[a];
+    for (int i = 0; i < na.neighbor_count; i++) {
+        if (na.neighbors[i] == b) {
+            g_train_use_valid = false;
+            na.neighbors[i] = na.neighbors[na.neighbor_count - 1];
+            na.neighbor_count--;
+            return;
+        }
+    }
+}
+
+// A bot got stuck walking the link a -> b. The first time may be bad luck (another player in the way). The second
+// time the link is taken out of the graph, so routes stop using a way that does not work in practice.
+static bool nav_strike_edge(int a, int b)
+{
+    if (a < 0 || b < 0 || a == b || a >= g_nav.count || b >= g_nav.count)
+        return false;
+    // (Not one the player has walked more than once: it works, and what stopped the bot was something else.)
+    const s_bot_train_link *shown = bot_train_find_link(a, b);
+    if (shown && shown->uses >= 2 && !(shown->flags & _bot_train_link_jumped))
+        return false;
+    for (int i = 0; i < 12; i++) {
+        if (g_nav.strike_from[i] == a + 1 && g_nav.strike_to[i] == b + 1) {
+            g_nav.strike_from[i] = 0;
+            nav_remove_edge(a, b);
+            bot_map_note_given_up(a, b);
+            return true;
+        }
+    }
+    g_nav.strike_from[g_nav.strike_next] = (short)(a + 1);
+    g_nav.strike_to[g_nav.strike_next] = (short)(b + 1);
+    g_nav.strike_next = (g_nav.strike_next + 1) % 12;
+    return false;
+}
+
+// Grows the graph from waypoint i: looks a couple of world units out in twelve directions for ground a player can
+// stand on, and keeps each spot that can be walked, hopped or dropped to from i and is not already covered by
+// another waypoint. Where the full step finds nothing (the edge of a narrow walkway, a wall) a shorter step is
+// tried, so the graph follows bridges and ledges narrower than its usual spacing. The new waypoints are grown from
+// in their turn, so the graph spreads over everything reachable from the seeds: up ramps and stairs, onto ledges a
+// jump high, down off drops.
+static void nav_flood_expand(int i)
+{
+    const float k_steps[2] = { g_nav.step, g_nav.step * 0.56f };
+    const float k_spacing[2] = { g_nav.step * 0.8f, g_nav.step * 0.48f };
+    const float link_radius = g_nav.step * 1.5f;
+    const real_point3d p = g_nav.nodes[i].pos;
+    for (int d = 0; d < 12; d++) {
+        float ang = (float)d * (k_two_pi / 12.0f) + 0.13f;
+        for (int pass = 0; pass < 2; pass++) {
+            if (g_nav.count >= BOT_MAX_WAYPOINTS - 24)
+                return;
+            real_point3d c = { p.x + cosf(ang) * k_steps[pass], p.y + sinf(ang) * k_steps[pass], p.z };
+            if (c.x < g_nav.min_x || c.x > g_nav.max_x || c.y < g_nav.min_y || c.y > g_nav.max_y) {
+                g_nav_why[0]++;
+                continue;
+            }
+            // Ground under the spot, from a little above waypoint height down to a storey below.
+            real_point3d from = { c.x, c.y, p.z + 1.0f };
+            real_vector3d down = { 0.0f, 0.0f, -4.2f };
+            float hit_t = 1.0f, level = 1.0f;
+            if (!bot_ray_static(from, down, &hit_t, &level)) {
+                g_nav_why[1]++;
+                continue;
+            }
+            if (level < k_bot_steep) {
+                g_nav_why[1]++;
+                continue; // too steep to stand on
+            }
+            c.z = from.z - 4.2f * hit_t;
+            if (c.z < g_nav.min_z || c.z > g_nav.max_z) {
+                g_nav_why[0]++;
+                continue;
+            }
+            bool covered = false;
+            float spacing_sq = k_spacing[pass] * k_spacing[pass];
+            for (int j = 0; j < g_nav.count && !covered; j++)
+                covered = (vec_dist_sq(g_nav.nodes[j].pos, c) < spacing_sq);
+            if (covered) {
+                g_nav_why[2]++;
+                break; // this direction is already taken care of
+            }
+            // Stood clear of the walls (which may bring it to where there is a waypoint already).
+            if (!nav_stand_clear(&c)) {
+                g_nav_why[1]++;
+                continue;
+            }
+            for (int j = 0; j < g_nav.count && !covered; j++)
+                covered = (vec_dist_sq(g_nav.nodes[j].pos, c) < spacing_sq);
+            if (covered) {
+                g_nav_why[2]++;
+                break;
+            }
+            // Room to stand.
+            real_point3d feet = { c.x, c.y, c.z + 0.12f };
+            real_vector3d up = { 0.0f, 0.0f, 0.70f };
+            if (bot_ray_static(feet, up, 0)) {
+                g_nav_why[3]++;
+                continue;
+            }
+            int idx = g_nav.count++;
+            g_nav.nodes[idx].pos = c;
+            g_nav.nodes[idx].neighbor_count = 0;
+            g_nav.nodes[idx].kind = 4;
+            g_nav.nodes[idx].sight = 0;
+            g_nav.nodes[idx].vantage = 0.0f;
+            bool out = false, back = false;
+            nav_test_edge(i, idx, &out, &back);
+            if (!out) {
+                g_nav.count--;
+                continue;
+            }
+            g_nav_why[7]++;
+            nav_add_edge(i, idx);
+            if (back)
+                nav_add_edge(idx, i);
+            for (int j = 0; j < idx; j++) {
+                if (j != i && vec_dist_sq(g_nav.nodes[j].pos, c) < link_radius * link_radius)
+                    nav_connect_pair(idx, j);
+            }
+            break;
+        }
+    }
+}
+
+// Takes one waypoint out of use: a bot keeps getting stuck trying to reach it.
+static void nav_kill_node(int idx)
+{
+    if (idx < 0 || idx >= g_nav.count)
+        return;
+    for (int i = 0; i < g_nav.count; i++)
+        nav_remove_edge(i, idx);
+    g_nav.nodes[idx].neighbor_count = 0;
+    g_nav.nodes[idx].kind = 5;
+    bot_map_note_given_up(idx, -1);
+}
+
+// Takes out of use the waypoints there is no way back from: the bottom of a pit, a ledge under the map, anywhere
+// the graph can drop to but not climb out of. Bots then never choose to go there. The body of the map is the
+// largest set of waypoints that can all reach one another, found from a few of the seeds.
+static void nav_prune_dead_ends(void)
+{
+    static int rev_start[BOT_MAX_WAYPOINTS + 1];
+    static int rev_fill[BOT_MAX_WAYPOINTS];
+    static short rev_list[BOT_MAX_WAYPOINTS * BOT_MAX_NEIGHBORS];
+    static short queue[BOT_MAX_WAYPOINTS];
+    static unsigned char fwd[BOT_MAX_WAYPOINTS], back[BOT_MAX_WAYPOINTS], can_return[BOT_MAX_WAYPOINTS];
+    int n = g_nav.count;
+    if (n < 8 || g_nav.seeded_count < 1)
+        return;
+    memset(rev_start, 0, sizeof(rev_start));
+    for (int i = 0; i < n; i++) {
+        for (int k = 0; k < g_nav.nodes[i].neighbor_count; k++)
+            rev_start[g_nav.nodes[i].neighbors[k] + 1]++;
+    }
+    for (int i = 0; i < n; i++)
+        rev_start[i + 1] += rev_start[i];
+    for (int i = 0; i < n; i++)
+        rev_fill[i] = rev_start[i];
+    for (int i = 0; i < n; i++) {
+        for (int k = 0; k < g_nav.nodes[i].neighbor_count; k++)
+            rev_list[rev_fill[g_nav.nodes[i].neighbors[k]]++] = (short)i;
+    }
+
+    int best_size = 0;
+    int stride = g_nav.seeded_count / 6;
+    if (stride < 1)
+        stride = 1;
+    for (int seed = 0; seed < g_nav.seeded_count; seed += stride) {
+        memset(fwd, 0, n);
+        memset(back, 0, n);
+        int head = 0, tail = 0;
+        fwd[seed] = 1;
+        queue[tail++] = (short)seed;
+        while (head < tail) {
+            const s_bot_waypoint &wp = g_nav.nodes[queue[head++]];
+            for (int k = 0; k < wp.neighbor_count; k++) {
+                int nb = wp.neighbors[k];
+                if (!fwd[nb]) {
+                    fwd[nb] = 1;
+                    queue[tail++] = (short)nb;
+                }
+            }
+        }
+        head = tail = 0;
+        back[seed] = 1;
+        queue[tail++] = (short)seed;
+        while (head < tail) {
+            int cur = queue[head++];
+            for (int k = rev_start[cur]; k < rev_start[cur + 1]; k++) {
+                int from = rev_list[k];
+                if (!back[from]) {
+                    back[from] = 1;
+                    queue[tail++] = (short)from;
+                }
+            }
+        }
+        int size = 0;
+        for (int i = 0; i < n; i++)
+            size += (fwd[i] && back[i]);
+        if (size > best_size) {
+            best_size = size;
+            memcpy(can_return, back, n);
+        }
+    }
+    // A graph in small pieces says nothing about which piece is the map.
+    if (best_size < n / 3)
+        return;
+    int dead = 0;
+    for (int i = 0; i < n; i++) {
+        s_bot_waypoint &wp = g_nav.nodes[i];
+        if (!can_return[i]) {
+            if (wp.kind != 5)
+                dead++;
+            wp.kind = 5;
+            wp.neighbor_count = 0;
+            continue;
+        }
+        for (int k = 0; k < wp.neighbor_count;) {
+            if (!can_return[wp.neighbors[k]]) {
+                g_train_use_valid = false;
+                wp.neighbors[k] = wp.neighbors[--wp.neighbor_count];
+            }
+            else
+                k++;
+        }
+    }
+    if (dead > 0 && bot_log_enabled()) {
+        char line[128];
+        csnzprintf(line, sizeof(line), "mp-bots: %d dead-end waypoints taken out of use (%d of %d reach one another)\n",
+            dead, best_size, n);
+        bot_log(line);
+    }
+}
+
+// Adds a waypoint unless one already exists within min_spacing (then returns that one). With snap_to_floor the
+// point is dropped onto the ground below it, and skipped (-1) when there is no ground just underneath: a weapon
+// sitting on a wall rack or floating Forge piece is not somewhere a player can stand.
+static int nav_try_add_point(const real_point3d &pos_in, unsigned char kind, float min_spacing, bool snap_to_floor)
+{
+    if (g_nav.count >= BOT_MAX_WAYPOINTS)
+        return -1;
+    real_point3d pos = pos_in;
+    if (snap_to_floor) {
+        real_point3d from = { pos.x, pos.y, pos.z + 0.35f };
+        real_vector3d down = { 0.0f, 0.0f, -1.6f };
+        float hit_t = 1.0f;
+        if (bot_ray_static(from, down, &hit_t)) {
+            pos.z = from.z - 1.6f * hit_t;
+            real_point3d clear = pos;
+            if (nav_stand_clear(&clear))
+                pos = clear;
+        }
+        else if (kind != 0)
+            return -1;
+    }
+    float min_sq = min_spacing * min_spacing;
+    for (int i = 0; i < g_nav.count; i++) {
+        if (vec_dist_sq(g_nav.nodes[i].pos, pos) < min_sq)
+            return i;
+    }
+    int idx = g_nav.count++;
+    g_nav.nodes[idx].pos = pos;
+    g_nav.nodes[idx].neighbor_count = 0;
+    g_nav.nodes[idx].kind = kind;
+    return idx;
+}
+
+// Scores waypoint i as a position to hold: how far it stands above the ground around it, and how much of the
+// rest of the map (a spread sample of the other waypoints 6..40 world units away) can be seen from it, ground
+// below it counting for more.
+static void nav_score_node(int i)
+{
+    const real_point3d &p = g_nav.nodes[i].pos;
+    float sum_z = 0.0f;
+    int n = 0;
+    for (int j = 0; j < g_nav.count; j++) {
+        if (vec_dist_2d(p, g_nav.nodes[j].pos) < 15.0f) {
+            sum_z += g_nav.nodes[j].pos.z;
+            n++;
+        }
+    }
+    float prominence = (n > 0) ? p.z - sum_z / (float)n : 0.0f;
+
+    int stride = g_nav.count / 40;
+    if (stride < 1)
+        stride = 1;
+    float seen = 0.0f, possible = 0.0f;
+    real_point3d from = { p.x, p.y, p.z + 0.6f };
+    for (int j = (i * 7) % stride; j < g_nav.count; j += stride) {
+        if (j == i)
+            continue;
+        const real_point3d &q = g_nav.nodes[j].pos;
+        float d2 = vec_dist_sq(p, q);
+        if (d2 < 36.0f || d2 > 1600.0f)
+            continue;
+        float weight = (q.z < p.z - 0.5f) ? 1.5f : 1.0f;
+        possible += weight;
+        real_vector3d ray = { q.x - from.x, q.y - from.y, q.z + 0.5f - from.z };
+        if (!bot_ray_static(from, ray, 0))
+            seen += weight;
+    }
+    float sight = (possible > 3.0f) ? seen / possible : 0.0f;
+    g_nav.nodes[i].sight = (short)(sight * 100.0f);
+    // Height over the surroundings counts most. Long sightlines add to it, but on flat open ground (a beach, a
+    // field) they are worth little: everyone can see the bot there too.
+    g_nav.nodes[i].vantage = clampf(prominence, -1.5f, 3.0f) * 1.5f +
+        sight * 3.0f * clampf(0.35f + prominence * 0.65f, 0.35f, 1.0f);
+}
+
+static void nav_finish_vantage(void)
+{
+    // The score that the best sixth or so of this map's waypoints reach (and never less than clearly raised ground).
+    float sorted[BOT_MAX_WAYPOINTS];
+    int n = g_nav.count;
+    for (int i = 0; i < n; i++) {
+        float v = g_nav.nodes[i].vantage;
+        int k = i;
+        while (k > 0 && sorted[k - 1] > v) {
+            sorted[k] = sorted[k - 1];
+            k--;
+        }
+        sorted[k] = v;
+    }
+    g_nav.vantage_good = (n > 0) ? sorted[(n * 17) / 20] : 0.0f;
+    if (g_nav.vantage_good < 1.6f)
+        g_nav.vantage_good = 1.6f;
+    if (bot_log_enabled() && !g_nav.vantage_ready) {
+        char line[128];
+        csnzprintf(line, sizeof(line), "mp-bots: positions scored: best %d/100, good from %d/100\n",
+            (int)(n > 0 ? sorted[n - 1] * 100.0f : 0.0f), (int)(g_nav.vantage_good * 100.0f));
+        bot_log(line);
+    }
+    // Simulation runs: write the whole graph out once, for port/tools/botsim/plot.py to draw.
+    if (bot_sim_enabled() && !g_nav.vantage_ready) {
+        char line[224];
+        for (int i = 0; i < g_nav.count; i++) {
+            const s_bot_waypoint &wp = g_nav.nodes[i];
+            int len = 0;
+            csnzprintf(line, sizeof(line), "botsim N i=%d x=%d y=%d z=%d k=%d v=%d s=%d to=", i, (int)(wp.pos.x * 100.0f),
+                (int)(wp.pos.y * 100.0f), (int)(wp.pos.z * 100.0f), (int)wp.kind, (int)(wp.vantage * 100.0f), (int)wp.sight);
+            while (line[len] != 0)
+                len++;
+            for (int k = 0; k < wp.neighbor_count && len < (int)sizeof(line) - 8; k++) {
+                csnzprintf(line + len, sizeof(line) - len, k ? ",%d" : "%d", (int)wp.neighbors[k]);
+                while (line[len] != 0)
+                    len++;
+            }
+            line[len++] = '\n';
+            line[len] = 0;
+            port_write_error(line);
+        }
+    }
+}
+
+static unsigned long bot_map_hash_bytes(unsigned long h, const void *data, unsigned int size)
+{
+    const unsigned char *b = (const unsigned char *)data;
+    for (unsigned int i = 0; i < size; i++)
+        h = (h ^ b[i]) * 16777619ul;
+    return h;
+}
+
+// What is placed on the map, as one number: every object of the map variant in play (what it is, where, which way
+// up, and when the game type puts it down). Two matches with the same number are played on the same layout.
+static unsigned long bot_map_layout_hash(const c_map_variant *variant)
+{
+    unsigned long h = 2166136261ul;
+    for (int i = 0; i < 640; i++) {
+        const s_variant_object_datum &o = variant->objects[i];
+        if (!o.flags.test(_variant_object_placement_occupied_slot_bit))
+            continue;
+        long definition = (o.quota_index >= 0 && o.quota_index < 256) ? variant->quotas[o.quota_index].object_definition_index : -1;
+        h = bot_map_hash_bytes(h, &definition, sizeof(definition));
+        h = bot_map_hash_bytes(h, &o.position, sizeof(o.position));
+        h = bot_map_hash_bytes(h, &o.forward, sizeof(o.forward));
+        h = bot_map_hash_bytes(h, &o.up, sizeof(o.up));
+        h = bot_map_hash_bytes(h, &o.properties, sizeof(o.properties));
+    }
+    return h;
+}
+
+// Is the graph whole (grown, pruned and scored), so that what is written is a finished map?
+static bool bot_map_graph_settled(void)
+{
+    return g_nav.flood_done && g_nav.vantage_ready && g_nav.flood_cursor >= g_nav.count &&
+        g_nav.vantage_cursor >= g_nav.count && g_nav.count >= 8;
+}
+
+static bool bot_map_has_link(const s_bot_waypoint &wp, int to)
+{
+    for (int k = 0; k < wp.neighbor_count; k++) {
+        if (wp.neighbors[k] == to)
+            return true;
+    }
+    return false;
+}
+
+static void bot_map_memory_save(long current_tick)
+{
+    if (!g_map_memory.active || !bot_map_graph_settled())
+        return;
+    s_bot_map_file_header *header = (s_bot_map_file_header *)g_map_file_buffer;
+    s_bot_waypoint *out = (s_bot_waypoint *)(g_map_file_buffer + sizeof(s_bot_map_file_header));
+    int count = g_nav.count;
+    memset(header, 0, sizeof(*header));
+    memcpy(out, g_nav.nodes, sizeof(s_bot_waypoint) * count);
+
+    // What bots gave up on in this match only goes back in as it was: it takes a second match to leave it out.
+    int kept = 0;
+    for (int i = 0; i < g_map_memory.doubt_count; i++) {
+        const s_bot_map_doubt &d = g_map_memory.doubts[i];
+        int total = d.matches + d.this_match;
+        if (total >= 2) {
+            // Left out for good. (If it was one the player showed, it is not to be put back by showing it again.)
+            s_bot_train_link *shown = (d.to >= 0) ? bot_train_find_link(d.from, d.to) : 0;
+            if (shown)
+                shown->flags |= _bot_train_link_bots_cannot;
+            continue;
+        }
+        if (d.this_match && d.from >= 0 && d.from < g_map_memory.shadow_count) {
+            if (d.to >= 0) {
+                s_bot_waypoint &wp = out[d.from];
+                if (d.to < count && bot_map_has_link(g_map_shadow[d.from], d.to) && !bot_map_has_link(wp, d.to) &&
+                    wp.kind != 5 && wp.neighbor_count < BOT_MAX_NEIGHBORS)
+                {
+                    wp.neighbors[wp.neighbor_count++] = d.to;
+                }
+            } else {
+                out[d.from] = g_map_shadow[d.from];
+                for (int j = 0; j < g_map_memory.shadow_count; j++) {
+                    s_bot_waypoint &wp = out[j];
+                    if (j != d.from && bot_map_has_link(g_map_shadow[j], d.from) && !bot_map_has_link(wp, d.from) &&
+                        wp.kind != 5 && wp.neighbor_count < BOT_MAX_NEIGHBORS)
+                    {
+                        wp.neighbors[wp.neighbor_count++] = d.from;
+                    }
+                }
+            }
+        }
+        header->doubts[kept] = d;
+        header->doubts[kept].matches = (short)total;
+        header->doubts[kept].this_match = 0;
+        kept++;
+    }
+    header->doubt_count = kept;
+    header->magic = k_bot_map_file_magic;
+    header->file_version = k_bot_map_file_version;
+    header->builder_version = k_bot_map_builder_version;
+    header->waypoint_size = sizeof(s_bot_waypoint);
+    header->max_neighbors = BOT_MAX_NEIGHBORS;
+    header->map_id = g_map_memory.map_id;
+    header->layout = g_map_memory.layout;
+    header->engine = g_map_memory.engine;
+    header->matches = g_map_memory.matches;
+    header->count = count;
+    header->seeded_count = g_nav.seeded_count;
+    header->step = g_nav.step;
+    header->min_x = g_nav.min_x; header->max_x = g_nav.max_x;
+    header->min_y = g_nav.min_y; header->max_y = g_nav.max_y;
+    header->min_z = g_nav.min_z; header->max_z = g_nav.max_z;
+    header->vantage_good = g_nav.vantage_good;
+    header->fall_count = g_nav.fall_count;
+    memcpy(header->fall_pos, g_nav.fall_pos, sizeof(header->fall_pos));
+    memcpy(header->fall_dx, g_nav.fall_dx, sizeof(header->fall_dx));
+    memcpy(header->fall_dy, g_nav.fall_dy, sizeof(header->fall_dy));
+
+    memcpy(out + count, &g_training, sizeof(g_training));
+    unsigned int size = (unsigned int)(sizeof(s_bot_map_file_header) + sizeof(s_bot_waypoint) * count + sizeof(g_training));
+    unsigned int status = port_storage_data_write(g_map_memory.name, g_map_file_buffer, size);
+    g_map_memory.saved_tick = current_tick;
+    if (status == 0) {
+        g_map_memory.dirty = false;
+        g_map_memory.saved = true;
+        memcpy(g_map_shadow, out, sizeof(s_bot_waypoint) * count);
+        g_map_memory.shadow_count = count;
+    }
+    if (bot_log_enabled()) {
+        char line[200];
+        csnzprintf(line, sizeof(line), "mp-bots: map memory: wrote %s, %d waypoints, %d falls, %d doubts, match %ld, status %u\n",
+            g_map_memory.name, count, (int)(g_nav.fall_count < 16 ? g_nav.fall_count : 16), kept, g_map_memory.matches, status);
+        bot_log(line);
+        if (g_training.link_count > 0 || g_training.seconds > 0) {
+            int added = 0, jumped = 0, cannot = 0;
+            for (long i = 0; i < g_training.link_count; i++) {
+                added += (g_training.links[i].flags & _bot_train_link_added) != 0;
+                jumped += (g_training.links[i].flags & _bot_train_link_jumped) != 0;
+                cannot += (g_training.links[i].flags & _bot_train_link_bots_cannot) != 0;
+            }
+            csnzprintf(line, sizeof(line), "mp-bots: training: player watched %ld s on this layout; %ld links travelled (%d new to the map, %d with a jump, %d bots cannot do)\n",
+                g_training.seconds, g_training.link_count, added, jumped, cannot);
+            bot_log(line);
+        }
+    }
+}
+
+// Works out which layout is being played and reads what is remembered of it. True when the graph came from the file.
+static bool bot_map_memory_begin(void)
+{
+    memset(&g_map_memory, 0, sizeof(g_map_memory));
+    memset(&g_training, 0, sizeof(g_training));
+    memset(&g_trainer, 0, sizeof(g_trainer));
+    g_trainer.node = -1;
+    g_train_use_valid = false;
+    g_train_carry.pending = false;
+    s_game_engine_globals *ge = game_engine_globals;
+    if (!ge)
+        return false;
+    const c_map_variant *variant = &ge->map_info;
+    g_map_memory.map_id = variant->map_id;
+    g_map_memory.layout = bot_map_layout_hash(variant);
+    g_map_memory.engine = ge->game_engine_index;
+    g_map_memory.matches = 1;
+    csnzprintf(g_map_memory.name, sizeof(g_map_memory.name), "bot_maps/map%ld_e%ld_%08lx.bin", g_map_memory.map_id,
+        g_map_memory.engine, g_map_memory.layout);
+    g_map_memory.active = true;
+
+    unsigned int size = 0;
+    unsigned int status = port_storage_data_read(g_map_memory.name, g_map_file_buffer, sizeof(g_map_file_buffer), &size);
+    const s_bot_map_file_header *header = (const s_bot_map_file_header *)g_map_file_buffer;
+    const s_bot_waypoint *in = (const s_bot_waypoint *)(g_map_file_buffer + sizeof(s_bot_map_file_header));
+    const char *why = 0;
+    if (status != 0)
+        why = "not played before";
+    else if (size < sizeof(s_bot_map_file_header) || header->magic != k_bot_map_file_magic ||
+        header->file_version != k_bot_map_file_version || header->waypoint_size != (long)sizeof(s_bot_waypoint) ||
+        header->max_neighbors != BOT_MAX_NEIGHBORS)
+        why = "file from another version";
+    else if (header->map_id != g_map_memory.map_id || header->layout != g_map_memory.layout ||
+        header->engine != g_map_memory.engine)
+        why = "file is for another layout";
+    else if (header->count < 8 || header->count > BOT_MAX_WAYPOINTS ||
+        size != sizeof(s_bot_map_file_header) + sizeof(s_bot_waypoint) * (unsigned int)header->count + sizeof(s_bot_training) ||
+        header->doubt_count < 0 || header->doubt_count > BOT_MAP_MAX_DOUBTS)
+        why = "file damaged";
+    if (!why) {
+        const s_bot_training *training = (const s_bot_training *)(in + header->count);
+        if (training->link_count < 0 || training->link_count > BOT_TRAIN_MAX_LINKS)
+            why = "file damaged";
+        for (long i = 0; !why && i < training->link_count; i++) {
+            if (training->links[i].from < 0 || training->links[i].from >= header->count ||
+                training->links[i].to < 0 || training->links[i].to >= header->count)
+                why = "file damaged";
+        }
+    }
+    if (!why) {
+        for (int i = 0; i < header->count && !why; i++) {
+            if (in[i].neighbor_count > BOT_MAX_NEIGHBORS)
+                why = "file damaged";
+            for (int k = 0; k < in[i].neighbor_count && !why; k++) {
+                if (in[i].neighbors[k] < 0 || in[i].neighbors[k] >= header->count)
+                    why = "file damaged";
+            }
+        }
+    }
+    if (!why && header->builder_version != k_bot_map_builder_version) {
+        // The graph is built again under the new rules. What does not depend on the graph is kept: how many matches,
+        // where bots fell, and everything the player showed (by position, until the new graph is there).
+        why = "learned under older rules; what the player showed is kept";
+        g_map_memory.matches = header->matches + 1;
+        g_nav.fall_count = header->fall_count;
+        memcpy(g_nav.fall_pos, header->fall_pos, sizeof(g_nav.fall_pos));
+        memcpy(g_nav.fall_dx, header->fall_dx, sizeof(g_nav.fall_dx));
+        memcpy(g_nav.fall_dy, header->fall_dy, sizeof(g_nav.fall_dy));
+        const s_bot_training *training = (const s_bot_training *)(in + header->count);
+        if (training->link_count > 0 || training->seconds > 0) {
+            g_train_carry.pending = true;
+            g_train_carry.count = header->count;
+            for (int i = 0; i < header->count; i++) {
+                g_train_carry.pos[i] = in[i].pos;
+                g_train_carry.kind[i] = in[i].kind;
+            }
+            memcpy(&g_train_carry.training, training, sizeof(s_bot_training));
+        }
+    }
+    if (why) {
+        if (bot_log_enabled()) {
+            char line[200];
+            csnzprintf(line, sizeof(line), "mp-bots: map memory: learning %s (%s)\n", g_map_memory.name, why);
+            bot_log(line);
+        }
+        return false;
+    }
+
+    int count = header->count;
+    memcpy(&g_training, in + count, sizeof(g_training));
+    memcpy(g_nav.nodes, in, sizeof(s_bot_waypoint) * count);
+    memcpy(g_map_shadow, in, sizeof(s_bot_waypoint) * count);
+    g_map_memory.shadow_count = count;
+    g_nav.count = count;
+    g_nav.seeded_count = header->seeded_count;
+    g_nav.connect_cursor = g_nav.seeded_count;
+    g_nav.flood_cursor = count;
+    g_nav.flood_done = true;
+    g_nav.pruned_count = count;
+    g_nav.vantage_cursor = count;
+    g_nav.vantage_ready = true;
+    g_nav.vantage_good = header->vantage_good;
+    g_nav.step = header->step;
+    g_nav.min_x = header->min_x; g_nav.max_x = header->max_x;
+    g_nav.min_y = header->min_y; g_nav.max_y = header->max_y;
+    g_nav.min_z = header->min_z; g_nav.max_z = header->max_z;
+    g_nav.fall_count = header->fall_count;
+    memcpy(g_nav.fall_pos, header->fall_pos, sizeof(g_nav.fall_pos));
+    memcpy(g_nav.fall_dx, header->fall_dx, sizeof(g_nav.fall_dx));
+    memcpy(g_nav.fall_dy, header->fall_dy, sizeof(g_nav.fall_dy));
+    g_map_memory.doubt_count = header->doubt_count;
+    memcpy(g_map_memory.doubts, header->doubts, sizeof(s_bot_map_doubt) * header->doubt_count);
+    g_map_memory.matches = header->matches + 1;
+    g_map_memory.from_file = true;
+    g_map_memory.saved = true;
+    g_map_memory.dirty = true; // the count of matches played, if nothing else
+    if (bot_log_enabled()) {
+        int edges = 0;
+        for (int i = 0; i < count; i++)
+            edges += g_nav.nodes[i].neighbor_count;
+        char line[200];
+        csnzprintf(line, sizeof(line), "mp-bots: map memory: known map %s, %d waypoints, %d links, %d falls, %d doubts, match %ld; trained %ld s, %ld links\n",
+            g_map_memory.name, count, edges, (int)(g_nav.fall_count < 16 ? g_nav.fall_count : 16),
+            g_map_memory.doubt_count, g_map_memory.matches, g_training.seconds, g_training.link_count);
+        bot_log(line);
+    }
+    return true;
+}
+
+// Is this the trainer's machine? (Decided once.)
+static bool bot_trainer_enabled(void)
+{
+    static int checked = -1;
+    if (checked == -1) {
+        checked = 0;
+        if (bot_sim_enabled()) {
+            // A simulation has no player. (HALO3_BOT_SIM_TRAINER=1 has the bot playing for the host watched in
+            // their place, to test the recording.)
+            const char *v = getenv("HALO3_BOT_SIM_TRAINER");
+            checked = (v && v[0] && v[0] != '0') ? 1 : 0;
+        } else {
+            const char *v = getenv("HALO3_BOT_TRAINER");
+            char text[8];
+            unsigned int size = 0;
+            unsigned int status = port_storage_data_read("bot_maps/trainer.txt", text, sizeof(text), &size);
+            if ((v && v[0] && v[0] != '0') || status == 0 || size > 0 || status == 122 /* there, and longer than that */)
+                checked = 1;
+        }
+        if (bot_log_enabled())
+            bot_log(checked ? "mp-bots: training: this machine's player is being watched\n" : "mp-bots: training: off\n");
+    }
+    return checked != 0;
+}
+
+// The unit of the player at this machine, or NONE.
+static long bot_trainer_unit(void)
+{
+    s_user_globals *users = player_mapping_globals;
+    if (!users)
+        return NONE;
+    for (int u = 0; u < 4; u++) {
+        if (users->player_indices[u] != NONE)
+            return users->unit_indices[u];
+    }
+    return NONE;
+}
+
+static void bot_train_use_rebuild(void)
+{
+    memset(g_train_use, 0, sizeof(g_train_use));
+    for (long i = 0; i < g_training.link_count; i++) {
+        const s_bot_train_link &l = g_training.links[i];
+        if (l.from < 0 || l.from >= g_nav.count)
+            continue;
+        const s_bot_waypoint &wp = g_nav.nodes[l.from];
+        for (int k = 0; k < wp.neighbor_count; k++) {
+            if (wp.neighbors[k] == l.to)
+                g_train_use[l.from][k] = (unsigned char)(l.uses > 255 ? 255 : l.uses);
+        }
+    }
+    g_train_use_valid = true;
+}
+
+// The shortest way from a to b by at most three links and no longer than `limit`. Fills `way` with the waypoints
+// after a, in order (b last) and returns how many; 0 when there is none.
+static int nav_short_way(int a, int b, float limit, int *way)
+{
+    int best_n = 0;
+    float best_len = limit;
+    const s_bot_waypoint &wa = g_nav.nodes[a];
+    for (int i = 0; i < wa.neighbor_count; i++) {
+        int n1 = wa.neighbors[i];
+        float d1 = vec_dist(wa.pos, g_nav.nodes[n1].pos);
+        if (d1 > best_len)
+            continue;
+        if (n1 == b) {
+            best_len = d1;
+            best_n = 1;
+            way[0] = b;
+            continue;
+        }
+        const s_bot_waypoint &w1 = g_nav.nodes[n1];
+        for (int j = 0; j < w1.neighbor_count; j++) {
+            int n2 = w1.neighbors[j];
+            if (n2 == a)
+                continue;
+            float d2 = d1 + vec_dist(w1.pos, g_nav.nodes[n2].pos);
+            if (d2 > best_len)
+                continue;
+            if (n2 == b) {
+                best_len = d2;
+                best_n = 2;
+                way[0] = n1;
+                way[1] = b;
+                continue;
+            }
+            const s_bot_waypoint &w2 = g_nav.nodes[n2];
+            for (int k = 0; k < w2.neighbor_count; k++) {
+                if (w2.neighbors[k] != b)
+                    continue;
+                float d3 = d2 + vec_dist(w2.pos, g_nav.nodes[b].pos);
+                if (d3 <= best_len) {
+                    best_len = d3;
+                    best_n = 3;
+                    way[0] = n1;
+                    way[1] = n2;
+                    way[2] = b;
+                }
+            }
+        }
+    }
+    return best_n;
+}
+
+// The record of the player using the link from -> to (made if there is none), with `uses` more uses.
+static s_bot_train_link *bot_train_count_link(int from, int to, long uses, unsigned char flags)
+{
+    s_bot_train_link *l = bot_train_find_link(from, to);
+    if (!l) {
+        if (g_training.link_count >= BOT_TRAIN_MAX_LINKS)
+            return 0;
+        l = &g_training.links[g_training.link_count++];
+        l->from = (short)from;
+        l->to = (short)to;
+        l->uses = 0;
+        l->flags = 0;
+        l->unused = 0;
+    }
+    uses += l->uses;
+    l->uses = (unsigned short)(uses > 65535 ? 65535 : uses);
+    l->flags |= flags;
+    return l;
+}
+
+// The player went from one waypoint to another that the graph has no link between. The player was not walking the
+// straight line between the two waypoints, only passing nearest each in turn: where the graph knows a short way
+// between them, that is the way the player went, and its links are the ones used. (A straight link would be one
+// the builder had turned down, as a rule for running too near a wall.) Not for a jump to another level: that is a
+// way of its own. True when the use was counted along a way the graph has.
+static bool bot_train_count_way(int from, int to, long uses, bool jumped)
+{
+    const real_point3d &a = g_nav.nodes[from].pos, &b = g_nav.nodes[to].pos;
+    if (jumped && fabsf(b.z - a.z) >= 0.4f)
+        return false;
+    int way[3];
+    int n = nav_short_way(from, to, vec_dist(a, b) * 1.7f + 0.6f, way);
+    if (n < 2)
+        return false;
+    int at = from;
+    for (int i = 0; i < n; i++) {
+        bot_train_count_link(at, way[i], uses, 0);
+        at = way[i];
+    }
+    return true;
+}
+
+// Is a way the player went one to give the bots as a link? (Not when bots have failed at it in two matches, and
+// not when it climbs more than one jump can.)
+static bool bot_train_link_for_bots(const s_bot_train_link &l)
+{
+    if (l.flags & _bot_train_link_bots_cannot)
+        return false;
+    if (g_nav.nodes[l.from].kind == 5 || g_nav.nodes[l.to].kind == 5)
+        return false;
+    return g_nav.nodes[l.to].pos.z - g_nav.nodes[l.from].pos.z <= k_bot_train_jump_rise;
+}
+
+static void nav_grow_box(const real_point3d &q)
+{
+    if (q.x - 5.0f < g_nav.min_x) g_nav.min_x = q.x - 5.0f;
+    if (q.x + 5.0f > g_nav.max_x) g_nav.max_x = q.x + 5.0f;
+    if (q.y - 5.0f < g_nav.min_y) g_nav.min_y = q.y - 5.0f;
+    if (q.y + 5.0f > g_nav.max_y) g_nav.max_y = q.y + 5.0f;
+    if (q.z - 3.0f < g_nav.min_z) g_nav.min_z = q.z - 3.0f;
+    if (q.z + 5.0f > g_nav.max_z) g_nav.max_z = q.z + 5.0f;
+}
+
+// The waypoint of the graph now in use that stands for a place in the old one: the nearest on that level within
+// `reach`, or -1.
+static int bot_train_carry_near(const real_point3d &p, float reach)
+{
+    int best = -1;
+    float best_d2 = reach * reach;
+    for (int i = 0; i < g_nav.count; i++) {
+        const s_bot_waypoint &wp = g_nav.nodes[i];
+        if (wp.kind == 5 || fabsf(wp.pos.z - p.z) > 1.0f)
+            continue;
+        float dx = wp.pos.x - p.x, dy = wp.pos.y - p.y;
+        float d2 = dx * dx + dy * dy;
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best = i;
+        }
+    }
+    return best;
+}
+
+// The same, exactly: a waypoint within half a pace of the place, added to the graph if there is none.
+static int bot_train_carry_exact(const real_point3d &p, int *added)
+{
+    int n = bot_train_carry_near(p, 0.6f);
+    if (n >= 0 && fabsf(g_nav.nodes[n].pos.z - p.z) <= 0.4f)
+        return n;
+    if (g_nav.count >= BOT_MAX_WAYPOINTS - 24)
+        return -1;
+    int prev = g_nav.count;
+    n = nav_try_add_point(p, 3, 0.6f, false);
+    if (n >= prev) {
+        nav_connect_node(n, g_nav.step * 1.8f);
+        nav_grow_box(g_nav.nodes[n].pos);
+        (*added)++;
+    }
+    return (n >= 0 && g_nav.nodes[n].kind != 5) ? n : -1;
+}
+
+// Puts what the player showed on the old graph onto the one just built. A link between two old waypoints becomes
+// the link between the new waypoints standing nearest them when the new graph has that link. When it has not (the
+// player's way is one the builder still does not find), the old waypoints themselves go into the new graph, so the
+// link is where the player walked and not somewhere near it.
+static void bot_train_carry_apply(void)
+{
+    if (!g_train_carry.pending)
+        return;
+    g_train_carry.pending = false;
+    static short near_node[BOT_MAX_WAYPOINTS];
+    const s_bot_training &old = g_train_carry.training;
+    int count = g_train_carry.count;
+    float reach = g_nav.step * 0.9f;
+    if (reach < 1.2f)
+        reach = 1.2f;
+    for (int i = 0; i < count; i++)
+        near_node[i] = (short)((g_train_carry.kind[i] != 5) ? bot_train_carry_near(g_train_carry.pos[i], reach) : -1);
+
+    g_training.seconds += old.seconds;
+    for (int i = 0; i < count; i++) {
+        int n = near_node[i];
+        if (n < 0)
+            continue;
+        long v = (long)g_training.visits[n] + old.visits[i], d = (long)g_training.dwell[n] + old.dwell[i];
+        g_training.visits[n] = (unsigned short)(v > 65535 ? 65535 : v);
+        g_training.dwell[n] = (unsigned short)(d > 65535 ? 65535 : d);
+    }
+
+    int kept = 0, by_way = 0, same = 0, lacked = 0, lost = 0, added_nodes = 0;
+    for (long i = 0; i < old.link_count; i++) {
+        const s_bot_train_link &o = old.links[i];
+        if (o.from < 0 || o.from >= count || o.to < 0 || o.to >= count ||
+            g_train_carry.kind[o.from] == 5 || g_train_carry.kind[o.to] == 5)
+        {
+            lost++;
+            continue;
+        }
+        int a = near_node[o.from], b = near_node[o.to];
+        bool jumped = (o.flags & _bot_train_link_jumped) != 0;
+        if (a >= 0 && a == b) {
+            same++; // one place, on the new graph
+            continue;
+        }
+        if (a >= 0 && b >= 0 && !bot_map_has_link(g_nav.nodes[a], b) && bot_train_count_way(a, b, o.uses, jumped)) {
+            by_way++;
+            continue;
+        }
+        if (a < 0 || b < 0 || !bot_map_has_link(g_nav.nodes[a], b)) {
+            a = bot_train_carry_exact(g_train_carry.pos[o.from], &added_nodes);
+            b = bot_train_carry_exact(g_train_carry.pos[o.to], &added_nodes);
+        }
+        if (a < 0 || b < 0 || a == b) {
+            lost++;
+            continue;
+        }
+        s_bot_train_link *l = bot_train_count_link(a, b, o.uses,
+            (unsigned char)(o.flags & (_bot_train_link_jumped | _bot_train_link_bots_cannot)));
+        if (!l) {
+            lost++;
+            continue;
+        }
+        kept++;
+        if (!bot_map_has_link(g_nav.nodes[a], b)) {
+            lacked++;
+            if (bot_train_link_for_bots(*l)) {
+                nav_add_edge(a, b);
+                if (bot_map_has_link(g_nav.nodes[a], b))
+                    l->flags |= _bot_train_link_added;
+            }
+        }
+    }
+    g_train_use_valid = false;
+    g_map_memory.dirty = true;
+    if (bot_log_enabled()) {
+        char line[240];
+        csnzprintf(line, sizeof(line), "mp-bots: training: carried onto the rebuilt map: of %ld ways the player went, %d are links of it, %d follow a short way it has, %d are one place now, %d it did not have (%d waypoints added), %d lost; %ld s\n",
+            old.link_count, kept - lacked, by_way, same, lacked, added_nodes, lost, old.seconds);
+        bot_log(line);
+    }
+}
+
+// The player went from one waypoint to another.
+static void bot_train_note_link(int from, int to, bool jumped)
+{
+    g_train_use_valid = false;
+    g_map_memory.dirty = true;
+    if (!bot_map_has_link(g_nav.nodes[from], to) && !bot_train_find_link(from, to) &&
+        bot_train_count_way(from, to, 1, jumped))
+        return;
+    s_bot_train_link *l = bot_train_count_link(from, to, 1, jumped ? _bot_train_link_jumped : 0);
+    if (!l)
+        return;
+    // A way the graph did not have: it does now.
+    if (bot_train_link_for_bots(*l) && !bot_map_has_link(g_nav.nodes[from], to)) {
+        nav_add_edge(from, to);
+        if (bot_map_has_link(g_nav.nodes[from], to)) {
+            l->flags |= _bot_train_link_added;
+            if (bot_log_enabled()) {
+                char line[160];
+                csnzprintf(line, sizeof(line), "mp-bots: training: new link %d -> %d (%d,%d,%d to %d,%d,%d)%s\n", from, to,
+                    (int)(g_nav.nodes[from].pos.x * 100.0f), (int)(g_nav.nodes[from].pos.y * 100.0f),
+                    (int)(g_nav.nodes[from].pos.z * 100.0f), (int)(g_nav.nodes[to].pos.x * 100.0f),
+                    (int)(g_nav.nodes[to].pos.y * 100.0f), (int)(g_nav.nodes[to].pos.z * 100.0f), jumped ? ", a jump" : "");
+                bot_log(line);
+            }
+        }
+    }
+    g_train_use_valid = false;
+    g_map_memory.dirty = true;
+}
+
+// Watches the player for a tick.
+static void bot_train_tick(long now_tick)
+{
+    if (!bot_trainer_enabled() || !g_map_memory.active || !bot_map_graph_settled())
+        return;
+    long unit_index = bot_trainer_unit();
+    unit_datum *unit = (unit_index != NONE)
+        ? (unit_datum *)object_try_and_get_unsafe_and_verify_type(unit_index, _object_mask_unit) : 0;
+    bool fresh = (now_tick - g_trainer.last_tick != 1);
+    g_trainer.last_tick = now_tick;
+    // Dead, or riding in something: nothing to learn about walking.
+    if (!unit || unit->object.parent_object_index != NONE) {
+        g_trainer.node = -1;
+        return;
+    }
+    const real_point3d pos = unit->object.position;
+    float moved = sqrtf(vec_dist_sq(pos, g_trainer.last_pos));
+    g_trainer.last_pos = pos;
+    if (fresh || moved > 1.2f) { // spawned, or carried somewhere by a teleporter
+        g_trainer.node = -1;
+        g_trainer.air_ticks = 0;
+        g_trainer.jumped = false;
+        return;
+    }
+    if (++g_trainer.ticks >= 30) {
+        g_trainer.ticks = 0;
+        g_training.seconds++;
+    }
+    real_point3d feet = { pos.x, pos.y, pos.z + 0.3f };
+    real_vector3d under = { 0.0f, 0.0f, -0.6f };
+    if (!bot_ray_solid(feet, under, unit_index, 0)) {
+        if (++g_trainer.air_ticks >= 6)
+            g_trainer.jumped = true;
+        return;
+    }
+    g_trainer.air_ticks = 0;
+
+    // The waypoint the player is at: the nearest one on this level, staying with the one they were at until
+    // another is clearly nearer.
+    float r = g_nav.step * 0.9f;
+    if (r < 1.2f)
+        r = 1.2f;
+    int best = -1;
+    float best_d2 = r * r, held_d2 = 1.0e30f;
+    for (int i = 0; i < g_nav.count; i++) {
+        const s_bot_waypoint &wp = g_nav.nodes[i];
+        if (wp.kind == 5 || fabsf(wp.pos.z - pos.z) > 1.0f)
+            continue;
+        float dx = wp.pos.x - pos.x, dy = wp.pos.y - pos.y;
+        float d2 = dx * dx + dy * dy;
+        if (i == g_trainer.node)
+            held_d2 = d2;
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best = i;
+        }
+    }
+    if (best >= 0 && g_trainer.node >= 0 && best != g_trainer.node && held_d2 < r * r &&
+        sqrtf(held_d2) - sqrtf(best_d2) < 0.25f)
+    {
+        best = g_trainer.node;
+    }
+    if (best < 0) {
+        // Ground the graph does not know (it is added from the player's position, below). The link from where
+        // they left it is still good for a few seconds.
+        if (g_trainer.node >= 0 && now_tick - g_trainer.node_tick > 150)
+            g_trainer.node = -1;
+        return;
+    }
+    if (best != g_trainer.node) {
+        if (g_trainer.node >= 0 && now_tick - g_trainer.node_tick <= 150) {
+            const real_point3d &a = g_nav.nodes[g_trainer.node].pos, &b = g_nav.nodes[best].pos;
+            float dx = b.x - a.x, dy = b.y - a.y;
+            float reach = g_nav.step * 2.4f;
+            // (Further apart than that and it was not one stride of a route: a man cannon, a lift.)
+            if (dx * dx + dy * dy <= reach * reach && fabsf(b.z - a.z) <= 3.2f)
+                bot_train_note_link(g_trainer.node, best, g_trainer.jumped);
+        }
+        if (g_training.visits[best] < 65535)
+            g_training.visits[best]++;
+        g_trainer.node = best;
+        g_trainer.still_ticks = 0;
+        g_map_memory.dirty = true;
+    }
+    g_trainer.node_tick = now_tick;
+    g_trainer.jumped = false;
+    if (moved < 0.01f) {
+        if (++g_trainer.still_ticks >= 30) {
+            g_trainer.still_ticks = 0;
+            if (g_training.dwell[best] < 65535)
+                g_training.dwell[best]++;
+            g_map_memory.dirty = true;
+        }
+    }
+}
+
+// In a simulation started on a map the player has been watched on: what the builder's own link test makes of each
+// way the player went, and of each link bots gave up on. ("botsim L" and "botsim Q" lines, read by linkdiag.py.)
+static void bot_train_log_links(void)
+{
+    if (!bot_sim_enabled() || !bot_log_enabled())
+        return;
+    char line[240];
+    for (long i = 0; i < g_training.link_count; i++) {
+        const s_bot_train_link &l = g_training.links[i];
+        const real_point3d &a = g_nav.nodes[l.from].pos, &b = g_nav.nodes[l.to].pos;
+        bool ab = false, ba = false;
+        nav_test_edge(l.from, l.to, &ab, &ba);
+        csnzprintf(line, sizeof(line), "botsim L %d %d %d %d %d %d %d %d uses=%d flags=%d why=%d at=%d ab=%d ba=%d nb=%d\n", l.from, l.to,
+            (int)(a.x * 100.0f), (int)(a.y * 100.0f), (int)(a.z * 100.0f), (int)(b.x * 100.0f), (int)(b.y * 100.0f),
+            (int)(b.z * 100.0f), l.uses, l.flags, g_nav_edge_why, g_nav_edge_at, ab ? 1 : 0, ba ? 1 : 0,
+            g_nav.nodes[l.from].neighbor_count);
+        bot_log(line);
+    }
+    for (int i = 0; i < g_map_memory.doubt_count; i++) {
+        const s_bot_map_doubt &d = g_map_memory.doubts[i];
+        if (d.from < 0 || d.from >= g_nav.count || d.to >= g_nav.count)
+            continue;
+        const real_point3d &a = g_nav.nodes[d.from].pos;
+        if (d.to < 0) {
+            csnzprintf(line, sizeof(line), "botsim Q %d -1 %d %d %d 0 0 0 matches=%d walked=0 why=0 at=0 ab=0 ba=0\n", d.from,
+                (int)(a.x * 100.0f), (int)(a.y * 100.0f), (int)(a.z * 100.0f), d.matches);
+        } else {
+            const real_point3d &b = g_nav.nodes[d.to].pos;
+            bool ab = false, ba = false;
+            nav_test_edge(d.from, d.to, &ab, &ba);
+            const s_bot_train_link *shown = bot_train_find_link(d.from, d.to);
+            csnzprintf(line, sizeof(line), "botsim Q %d %d %d %d %d %d %d %d matches=%d walked=%d why=%d at=%d ab=%d ba=%d\n", d.from, d.to,
+                (int)(a.x * 100.0f), (int)(a.y * 100.0f), (int)(a.z * 100.0f), (int)(b.x * 100.0f), (int)(b.y * 100.0f),
+                (int)(b.z * 100.0f), d.matches, shown ? shown->uses : 0, g_nav_edge_why, g_nav_edge_at, ab ? 1 : 0, ba ? 1 : 0);
+        }
+        bot_log(line);
+    }
+}
+
+// Does the map carry the campaign AI's own pathfinding data? (Logged once a match: the answer decides whether the
+// engine's pathfinder could be used here at all.)
+static void bot_map_log_engine_pathfinding(void)
+{
+    if (!bot_log_enabled() || !global_scenario)
+        return;
+    for (long b = 0; b < 16; b++) {
+        if (!structure_bsp_is_active(b))
+            continue;
+        const structure_bsp *bsp = global_structure_bsp_get(b);
+        if (!bsp)
+            continue;
+        long sectors = 0, links = 0, hints = 0;
+        if (bsp->pathfinding_data.count > 0 && bsp->pathfinding_data.address) {
+            const pathfinding_data *data = (const pathfinding_data *)bsp->pathfinding_data.address;
+            sectors = data->sectors.count;
+            links = data->links.count;
+            hints = data->hints.count;
+        }
+        char line[200];
+        csnzprintf(line, sizeof(line), "mp-bots: engine pathfinding: bsp %ld has %ld data block(s): %ld sectors, %ld links, %ld hints; scenario ai pathfinding blocks %ld\n",
+            b, (long)bsp->pathfinding_data.count, sectors, links, hints, (long)global_scenario->ai_pathfinding_data.count);
+        bot_log(line);
+    }
+}
+
+static void nav_ensure_built(long current_tick)
+{
+    long scenario_key = (long)(size_t)global_scenario;
+    if (scenario_key == 0)
+        return;
+    // Rebuild on new map or new match (game_time restarted).
+    if (g_nav.built_for_scenario != scenario_key || current_tick < g_nav.last_trail_tick - 60) {
+        // (What was learned in the match just left, if it never got written.)
+        if (g_map_memory.active && g_map_memory.dirty && g_map_memory.saved)
+            bot_map_memory_save(current_tick);
+        memset(&g_nav, 0, sizeof(g_nav));
+        memset(g_nav_why, 0, sizeof(g_nav_why));
+        memset(g_action_spots, 0, sizeof(g_action_spots));
+        g_action_scan_tick = -1;
+        g_nav.built_for_scenario = scenario_key;
+        g_nav.step = 2.5f;
+        g_nav.last_trail_tick = current_tick;
+        g_nav.last_connect_tick = current_tick - 1;
+        bot_map_log_engine_pathfinding();
+        // A map the bots have played before: they know it already.
+        if (bot_map_memory_begin()) {
+            bot_train_log_links();
+            return;
+        }
+
+        // 1. Seed from all player starting locations in the scenario.
+        if (global_scenario->player_starting_locations.address && global_scenario->player_starting_locations.count > 0) {
+            const s_scenario_player_starting_location *locs =
+                (const s_scenario_player_starting_location *)global_scenario->player_starting_locations.address;
+            long n = global_scenario->player_starting_locations.count;
+            for (long i = 0; i < n && g_nav.count < 150; i++)
+                nav_try_add_point(locs[i].position, 0, 2.0f, true);
+        }
+
+        // 2. Seed from loose weapons and equipment on the map (places players actually go).
+        s_data_array *objs = tls_object_header_data();
+        if (objs && objs->data) {
+            long limit = objs->first_unallocated;
+            if (limit > 2048) limit = 2048;
+            for (long i = 0; i < limit && g_nav.count < 220; i++) {
+                const s_object_header *hdr = (const s_object_header *)((const unsigned char *)objs->data + i * objs->size);
+                if (!hdr || hdr->identifier == 0 || !hdr->datum)
+                    continue;
+                if (hdr->object_type == _object_type_weapon || hdr->object_type == _object_type_equipment) {
+                    const object_datum *obj = (const object_datum *)hdr->datum;
+                    if (obj->parent_object_index == NONE)
+                        nav_try_add_point(obj->position, 1, 2.0f, true);
+                }
+            }
+        }
+        g_nav.seeded_count = g_nav.count;
+        g_nav.connect_cursor = 0;
+        // The graph grows from the seeds but stays inside a box around them: the playable part of the map.
+        if (g_nav.count > 0) {
+            g_nav.min_x = g_nav.max_x = g_nav.nodes[0].pos.x;
+            g_nav.min_y = g_nav.max_y = g_nav.nodes[0].pos.y;
+            g_nav.min_z = g_nav.max_z = g_nav.nodes[0].pos.z;
+            for (int i = 1; i < g_nav.count; i++) {
+                const real_point3d &q = g_nav.nodes[i].pos;
+                if (q.x < g_nav.min_x) g_nav.min_x = q.x;
+                if (q.x > g_nav.max_x) g_nav.max_x = q.x;
+                if (q.y < g_nav.min_y) g_nav.min_y = q.y;
+                if (q.y > g_nav.max_y) g_nav.max_y = q.y;
+                if (q.z < g_nav.min_z) g_nav.min_z = q.z;
+                if (q.z > g_nav.max_z) g_nav.max_z = q.z;
+            }
+            // A small map of walkways and rooms needs its waypoints close together to follow them; a big open one
+            // does not, and has too much ground for that.
+            float area = (g_nav.max_x - g_nav.min_x) * (g_nav.max_y - g_nav.min_y);
+            g_nav.step = clampf(sqrtf(area / 1000.0f), 1.25f, 2.5f);
+            g_nav.min_x -= 5.0f; g_nav.max_x += 5.0f;
+            g_nav.min_y -= 5.0f; g_nav.max_y += 5.0f;
+            g_nav.min_z -= 3.0f; g_nav.max_z += 5.0f;
+        }
+    }
+
+    // 3. Work out which seeded waypoints connect, a few per tick so a big map does not hitch the start of the
+    //    match (each pair costs a dozen or so collision rays). Bots walk straight at their goals until it is done,
+    //    about half a second.
+    if (g_nav.connect_cursor < g_nav.seeded_count) {
+        if (g_nav.last_connect_tick != current_tick) {
+            g_nav.last_connect_tick = current_tick;
+            for (int budget = 0; budget < 4 && g_nav.connect_cursor < g_nav.seeded_count; budget++) {
+                int idx = g_nav.connect_cursor++;
+                for (int j = idx + 1; j < g_nav.seeded_count; j++)
+                    nav_connect_pair(idx, j);
+            }
+            if (g_nav.connect_cursor >= g_nav.seeded_count && bot_log_enabled()) {
+                int edges = 0, isolated = 0;
+                for (int i = 0; i < g_nav.count; i++) {
+                    edges += g_nav.nodes[i].neighbor_count;
+                    if (g_nav.nodes[i].neighbor_count == 0)
+                        isolated++;
+                }
+                char line[128];
+                csnzprintf(line, sizeof(line), "mp-bots: nav graph ready: %d waypoints, %d one-way links, %d unconnected\n",
+                    g_nav.count, edges, isolated);
+                bot_log(line);
+            }
+        }
+        return;
+    }
+
+    // 3a. Grow the graph over the walkable ground around the seeds, two waypoints' worth per tick (a few hundred
+    //     collision rays). A large map takes ten to twenty seconds; bots use what there is so far meanwhile. Later
+    //     additions (step 4) are grown from in the same way.
+    bool worked = false;
+    long rays_before = g_static_rays;
+    while (g_nav.flood_cursor < g_nav.count && g_nav.count < BOT_MAX_WAYPOINTS - 24 &&
+        g_static_rays - rays_before < 500)
+    {
+        worked = true;
+        nav_flood_expand(g_nav.flood_cursor++);
+    }
+    if (!g_nav.flood_done) {
+        if (g_nav.flood_cursor < g_nav.count && g_nav.count < BOT_MAX_WAYPOINTS - 24)
+            return;
+        g_nav.flood_done = true;
+        if (bot_log_enabled()) {
+            int edges = 0, isolated = 0;
+            for (int i = 0; i < g_nav.count; i++) {
+                edges += g_nav.nodes[i].neighbor_count;
+                if (g_nav.nodes[i].neighbor_count == 0)
+                    isolated++;
+            }
+            char line[288];
+            csnzprintf(line, sizeof(line), "mp-bots: nav graph grown: %d waypoints (%d seeds) %d/100 apart, %d one-way links, %d unconnected, tick %ld; turned down: box %d, no ground %d, covered %d, headroom %d, wall %d, gap %d, steep %d; kept %d\n",
+                g_nav.count, g_nav.seeded_count, (int)(g_nav.step * 100.0f), edges, isolated, current_tick, g_nav_why[0], g_nav_why[1],
+                g_nav_why[2], g_nav_why[3], g_nav_why[4], g_nav_why[5], g_nav_why[6], g_nav_why[7]);
+            bot_log(line);
+        }
+    }
+
+    if (g_nav.flood_cursor >= g_nav.count && g_nav.pruned_count != g_nav.count) {
+        g_nav.pruned_count = g_nav.count;
+        nav_prune_dead_ends();
+    }
+
+    // 3b. Score each waypoint as a position to hold, a few per tick (and any added later, as they come).
+    if (!worked && g_nav.vantage_cursor < g_nav.count) {
+        worked = true;
+        while (g_nav.vantage_cursor < g_nav.count && g_static_rays - rays_before < 400)
+            nav_score_node(g_nav.vantage_cursor++);
+        if (g_nav.vantage_cursor >= g_nav.count) {
+            nav_finish_vantage();
+            g_nav.vantage_ready = true;
+            // (What the player showed on the graph this one replaces. It may add waypoints: they are grown from
+            // and scored in their turn, and this is come back to.)
+            bot_train_carry_apply();
+            // A map just learned is written down at once.
+            if (!g_map_memory.saved)
+                bot_map_memory_save(current_tick);
+        }
+    }
+    if (!g_nav.vantage_ready)
+        return;
+
+    // 4. Periodically sample live moving grounded players to enrich the graph with real corridors, doorways & ramps!
+    if (current_tick - g_nav.last_trail_tick >= 30 && g_nav.count < BOT_MAX_WAYPOINTS) {
+        g_nav.last_trail_tick = current_tick;
+        s_data_array *players = tls_player_data();
+        if (players && players->data) {
+            c_data_iterator<player_datum> it;
+            it.begin(players);
+            while (it.next() && g_nav.count < BOT_MAX_WAYPOINTS) {
+                player_datum *pl = it.get_datum();
+                if (!pl || pl->unit_index == NONE)
+                    continue;
+                // (On the trainer's machine the map is added to from the trainer's steps alone.)
+                if (bot_trainer_enabled() && pl->unit_index != bot_trainer_unit())
+                    continue;
+                object_datum *obj = (object_datum *)object_try_and_get_unsafe_and_verify_type(pl->unit_index, _object_mask_unit);
+                if (!obj || obj->parent_object_index != NONE)
+                    continue;
+                // Only add if standing on solid ground (structure or Forge crate/platform).
+                real_point3d check = obj->position;
+                check.z += 0.3f;
+                real_vector3d down = { 0.0f, 0.0f, -0.6f };
+                if (bot_ray_solid(check, down, pl->unit_index, 0)) {
+                    int prev_count = g_nav.count;
+                    int idx = nav_try_add_point(obj->position, 3, g_nav.step * 0.88f, false);
+                    if (idx >= prev_count) {
+                        // A spot a player actually stood on that the graph had missed (a spawn area with no
+                        // weapons near it, a ledge, a rooftop): link it in. The graph then grows on from it
+                        // (step 3a) and it is scored as a position (step 3b).
+                        nav_connect_node(idx, g_nav.step * 1.8f);
+                        g_map_memory.dirty = true;
+                        nav_grow_box(g_nav.nodes[idx].pos);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Is this somewhere players walk: a waypoint in use close by and on the same level? Used before stepping or jumping
+// down onto lower ground. Solid ground under a ray is not enough: the sloping outside of a map is solid too, and
+// slides a player off into the void. (While the graph is still being grown, everywhere counts.)
+static bool nav_floor_known(const real_point3d &p, float level = 1.0f)
+{
+    if (g_nav.count < 8 || g_nav.flood_cursor < g_nav.count)
+        return true;
+    float r = g_nav.step * 0.9f;
+    if (r < 1.2f)
+        r = 1.2f;
+    for (int i = 0; i < g_nav.count; i++) {
+        const s_bot_waypoint &wp = g_nav.nodes[i];
+        if (wp.kind == 5 || fabsf(wp.pos.z - p.z) > level)
+            continue;
+        float dx = wp.pos.x - p.x, dy = wp.pos.y - p.y;
+        if (dx * dx + dy * dy < r * r)
+            return true;
+    }
+    return false;
+}
+
+// The bottom of the map: a short fall below the lowest place players walk. Solid things further down (the rocks
+// under a map hung in the air, a sea bed) are below where a falling player is killed: a ray finding them has not
+// found ground. (Nothing is ruled out while the graph is still being grown.)
+static float nav_floor_bottom()
+{
+    if (g_nav.count < 8 || g_nav.flood_cursor < g_nav.count)
+        return -1.0e30f;
+    if (g_nav.bottom_count != g_nav.count) {
+        float low = 1.0e30f;
+        for (int i = 0; i < g_nav.count; i++) {
+            if (g_nav.nodes[i].kind != 5 && g_nav.nodes[i].pos.z < low)
+                low = g_nav.nodes[i].pos.z;
+        }
+        g_nav.bottom_z = low - 1.5f;
+        g_nav.bottom_count = g_nav.count;
+    }
+    return g_nav.bottom_z;
+}
+
+static int nav_find_nearest(const real_point3d &pos)
+{
+    int best = -1;
+    float best_d2 = 1e30f;
+    for (int i = 0; i < g_nav.count; i++) {
+        if (g_nav.nodes[i].kind == 5)
+            continue; // a dead end
+        float d2 = vec_dist_sq(pos, g_nav.nodes[i].pos);
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best = i;
+        }
+    }
+    return best;
+}
+
+static bool bot_ground_between(const real_point3d &a, const real_point3d &b, long ignore_unit, float max_drop = 1.7f);
+
+// The nearest waypoint the bot can walk straight to. The plain nearest one is often on the other side of a wall or
+// on the floor above, and starting a route from there walks the bot into that wall.
+static int nav_find_nearest_reachable(const real_point3d &pos, long ignore_unit)
+{
+    int best[3] = { -1, -1, -1 };
+    float best_d2[3] = { 1e30f, 1e30f, 1e30f };
+    for (int i = 0; i < g_nav.count; i++) {
+        if (g_nav.nodes[i].kind == 5)
+            continue; // a dead end
+        float d2 = vec_dist_sq(pos, g_nav.nodes[i].pos);
+        float dz = g_nav.nodes[i].pos.z - pos.z;
+        if (dz > 0.55f || dz < -1.6f)
+            d2 += 36.0f; // up on a ledge or on another level: only as a last resort
+        for (int k = 0; k < 3; k++) {
+            if (d2 < best_d2[k]) {
+                for (int m = 2; m > k; m--) {
+                    best_d2[m] = best_d2[m - 1];
+                    best[m] = best[m - 1];
+                }
+                best_d2[k] = d2;
+                best[k] = i;
+                break;
+            }
+        }
+    }
+    real_point3d from = { pos.x, pos.y, pos.z + 0.48f };
+    for (int k = 0; k < 3 && best[k] >= 0; k++) {
+        const real_point3d &np = g_nav.nodes[best[k]].pos;
+        real_vector3d ray = { np.x - from.x, np.y - from.y, np.z + 0.48f - from.z };
+        if (!bot_ray_solid(from, ray, ignore_unit, 0) && bot_ground_between(pos, np, ignore_unit))
+            return best[k];
+    }
+    // None of them: the bot is up on something the graph does not cover (thrown there, or it jumped). Look wider for
+    // a waypoint, level with it or below, that it has a clear line to with ground all the way (a hop down counts),
+    // nearest first.
+    {
+        int near_node[10];
+        float near_d2[10];
+        int near_count = 0;
+        for (int i = 0; i < g_nav.count; i++) {
+            const s_bot_waypoint &wp = g_nav.nodes[i];
+            if (wp.kind == 5 || wp.pos.z > pos.z + 0.4f || wp.pos.z < pos.z - 6.0f)
+                continue;
+            float d2 = vec_dist_sq(pos, wp.pos);
+            if (d2 > 7.0f * 7.0f || i == best[0] || i == best[1] || i == best[2])
+                continue;
+            int k = near_count < 10 ? near_count : 9;
+            if (near_count == 10 && d2 >= near_d2[9])
+                continue;
+            while (k > 0 && near_d2[k - 1] > d2) {
+                near_d2[k] = near_d2[k - 1];
+                near_node[k] = near_node[k - 1];
+                k--;
+            }
+            near_d2[k] = d2;
+            near_node[k] = i;
+            if (near_count < 10)
+                near_count++;
+        }
+        for (int k = 0; k < near_count; k++) {
+            const real_point3d &np = g_nav.nodes[near_node[k]].pos;
+            real_vector3d ray = { np.x - from.x, np.y - from.y, np.z + 0.48f - from.z };
+            if (!bot_ray_solid(from, ray, ignore_unit, 0) && bot_ground_between(pos, np, ignore_unit, 6.2f))
+                return near_node[k];
+        }
+    }
+    return best[0];
+}
+
+// Is a bot at `pos` on the leg a -> b of its route: within `beside` of the line between the two waypoints, and at
+// the height of it? A bot that has been knocked or has fallen off its route is somewhere else, and what stops it
+// there says nothing about that link.
+static bool bot_on_leg(const real_point3d &pos, int a, int b, float beside)
+{
+    if (a < 0 || b < 0 || a >= g_nav.count || b >= g_nav.count)
+        return false;
+    const real_point3d &pa = g_nav.nodes[a].pos, &pb = g_nav.nodes[b].pos;
+    float abx = pb.x - pa.x, aby = pb.y - pa.y;
+    float ab2 = abx * abx + aby * aby;
+    float t = (ab2 > 0.01f) ? ((pos.x - pa.x) * abx + (pos.y - pa.y) * aby) / ab2 : 0.0f;
+    t = clampf(t, 0.0f, 1.0f);
+    float px = pa.x + abx * t - pos.x, py = pa.y + aby * t - pos.y;
+    if (px * px + py * py > beside * beside)
+        return false;
+    float lo = (pa.z < pb.z ? pa.z : pb.z) - 0.7f, hi = (pa.z > pb.z ? pa.z : pb.z) + 0.7f;
+    return pos.z >= lo && pos.z <= hi;
+}
+
+// The shortest way along the graph from start_node to goal_node (by distance, a climb counting a little extra,
+// raised ground counting as nearer by up to height_pref): returns the first waypoint to walk to, or -1 when the
+// goal cannot be reached from here.
+// The first few waypoints of the route the last call found (the first of them is what it returned).
+static int g_route_ahead[11];
+static int g_route_ahead_count;
+
+static int nav_next_step(int start_node, int goal_node, float height_pref = 0.0f)
+{
+    g_route_ahead_count = 0;
+    if (start_node < 0 || goal_node < 0 || start_node >= g_nav.count || goal_node >= g_nav.count)
+        return -1;
+    if (start_node == goal_node)
+        return goal_node;
+
+    if (g_training.link_count > 0 && !g_train_use_valid)
+        bot_train_use_rebuild();
+    const bool trained = (g_training.link_count > 0);
+    static float dist[BOT_MAX_WAYPOINTS];
+    static short parent[BOT_MAX_WAYPOINTS];
+    struct s_entry { float d; short node; };
+    static s_entry heap[BOT_MAX_WAYPOINTS * BOT_MAX_NEIGHBORS + 1];
+    int heap_count = 0;
+    for (int i = 0; i < g_nav.count; i++) {
+        dist[i] = 1e30f;
+        parent[i] = -1;
+    }
+    dist[start_node] = 0.0f;
+    heap[heap_count].d = 0.0f;
+    heap[heap_count++].node = (short)start_node;
+
+    bool found = false;
+    while (heap_count > 0) {
+        s_entry top = heap[0];
+        // Pop the nearest.
+        s_entry last = heap[--heap_count];
+        int at = 0;
+        for (;;) {
+            int child = at * 2 + 1;
+            if (child >= heap_count)
+                break;
+            if (child + 1 < heap_count && heap[child + 1].d < heap[child].d)
+                child++;
+            if (last.d <= heap[child].d)
+                break;
+            heap[at] = heap[child];
+            at = child;
+        }
+        heap[at] = last;
+
+        int cur = top.node;
+        if (top.d > dist[cur])
+            continue; // an out-of-date entry
+        if (cur == goal_node) {
+            found = true;
+            break;
+        }
+        const s_bot_waypoint &wp = g_nav.nodes[cur];
+        for (int k = 0; k < wp.neighbor_count; k++) {
+            int nb = wp.neighbors[k];
+            if (nb < 0 || nb >= g_nav.count)
+                continue;
+            float rise = g_nav.nodes[nb].pos.z - wp.pos.z;
+            float leg = vec_dist(wp.pos, g_nav.nodes[nb].pos) + (rise > 0.3f ? rise * 0.8f : 0.0f);
+            // The ways the player goes count as shorter (up to a third, for one taken half a dozen times): given
+            // two routes of much the same length, a bot takes the one players take.
+            if (trained && g_train_use[cur][k] > 0)
+                leg *= 1.0f - 0.33f * (float)(g_train_use[cur][k] > 6 ? 6 : g_train_use[cur][k]) / 6.0f;
+            // A bot that likes high ground counts raised waypoints as closer, so its routes run along the upper
+            // levels when that is not much of a detour.
+            if (height_pref > 0.0f && g_nav.vantage_ready && g_nav.vantage_good > 0.1f)
+                leg *= 1.0f - height_pref * clampf(g_nav.nodes[nb].vantage / g_nav.vantage_good, 0.0f, 1.0f);
+            float nd = top.d + leg;
+            if (nd < dist[nb]) {
+                dist[nb] = nd;
+                parent[nb] = (short)cur;
+                // Push.
+                int slot = heap_count++;
+                while (slot > 0) {
+                    int up = (slot - 1) / 2;
+                    if (heap[up].d <= nd)
+                        break;
+                    heap[slot] = heap[up];
+                    slot = up;
+                }
+                heap[slot].d = nd;
+                heap[slot].node = (short)nb;
+            }
+        }
+    }
+    if (!found)
+        return -1;
+
+    int step = goal_node;
+    int guard = 0;
+    int ring[16];
+    ring[0] = goal_node;
+    int walked = 0;
+    while (parent[step] != start_node && parent[step] >= 0 && guard++ < BOT_MAX_WAYPOINTS) {
+        step = parent[step];
+        ring[++walked & 15] = step;
+    }
+    g_route_ahead_count = (walked + 1 < 11) ? walked + 1 : 11;
+    for (int k = 0; k < g_route_ahead_count; k++)
+        g_route_ahead[k] = ring[(walked - k) & 15];
+    return step;
+}
+
+static int resolve_bot_skill_tier(long player_abs_index, const s_player_identifier &pid)
+{
+    // Baked-in per-bot skill from its persona (0=Casual, 1=Solid, 2=Competitive, 3=Ace).
+    int persona_idx = (int)pid.data[4];
+    int tier = (persona_idx >= 0 && persona_idx < k_bot_persona_count)
+        ? (int)k_bot_personas[persona_idx].skill_tier
+        : (int)((player_abs_index + 1) & 3);
+
+    // Ranked playlists naturally raise the skill floor so bots stay competitive.
+    const c_hopper_configuration *hopper = multiplayer_game_hoppers_get_current_hopper_configuration();
+    if (hopper && hopper->is_ranked() && tier < 1)
+        tier = 1;
+
+    if (tier < 0) tier = 0;
+    if (tier > 3) tier = 3;
+    return tier;
+}
+
+// ---- Motion tracker ----
+// A bot reads the same motion tracker a player has on screen, by the game's own rules for what shows on it
+// (c_chud_motion_sensor, tu/interfacelibxbox/chud_motion_sensor.cpp): an enemy within the tracker's range, measured
+// flat (it shows people on the floors above and below just the same, and not which), who is moving faster than a
+// crouch-walk, firing, or in the middle of some action. Standing still or creeping about crouched keeps them off
+// it. Walls make no difference to it. Whether there is a tracker at all, and how far it reaches, comes from the
+// game type, as it does for a player.
+
+static const long k_bot_radar_memory = 90; // ticks a dot that has gone out is still kept in mind
+
+// The tracker's range in world units: 0 when the game type gives no tracker, or one that shows no enemies.
+static float bot_radar_range(const player_datum *me, bool *always)
+{
+    long setting = me->traits.m_sensor_traits.m_motion_tracker;
+    long range_setting = me->traits.m_sensor_traits.m_motion_tracker_range;
+    if (setting == 0)
+        setting = 3;
+    *always = (setting == 4); // "enhanced": everyone in range shows, moving or not
+    if (setting != 3 && setting != 4)
+        return 0.0f; // off, or allies only
+    float meters = range_setting == 0 ? 25.0f : me->traits.m_sensor_traits.get_motion_tracker_range();
+    return meters * 0.328084f;
+}
+
+// Standing inside a radar jammer's field the tracker fills with false dots: nothing on it can be trusted.
+static bool bot_radar_jammed(const real_point3d &head)
+{
+    if (!g_chud_scripting_globals)
+        return false;
+    return chud_find_slot_containing_point(g_chud_scripting_globals->equipment_slots, &head, false) != -1;
+}
+
+// Does this enemy show as a dot on a tracker of that range held at my_pos, and where (flat position only)?
+static bool bot_radar_shows(long unit_index, const real_point3d &my_pos, float range, bool always, real_point3d *out_pos)
+{
+    object_datum *unit = (object_datum *)object_try_and_get_unsafe_and_verify_type(unit_index, _object_mask_unit);
+    if (!unit)
+        return false;
+    real_point3d at;
+    object_get_origin(unit_index, &at);
+    float dx = at.x - my_pos.x, dy = at.y - my_pos.y;
+    if (dx * dx + dy * dy >= range * range)
+        return false;
+    if ((unit->flags & 1) != 0 || (unit->damage_flags & (1 << 2)) != 0)
+        return false; // hidden, or dead
+    *out_pos = at;
+    if (always)
+        return true;
+    const unit_datum *u = (const unit_datum *)unit;
+    if (u->unit.dual_error_ticks[0] || u->unit.dual_error_ticks[1])
+        return true; // fired in the last third of a second
+    const s_player_equipment_action_state *act = (u->unit.action.offset > 0 &&
+        u->unit.action.size >= (short)sizeof(s_player_equipment_action_state))
+        ? (const s_player_equipment_action_state *)((const char *)unit + u->unit.action.offset) : 0;
+    if (act && act->active != 0 && act->active != 3)
+        return true; // in the middle of an action
+    if (object_velocity_exceeds_threshold(unit_index))
+        return true;
+    // Riding in something: what it is riding in is the dot.
+    long root = object_get_ultimate_parent(unit_index);
+    if (root != NONE && root != unit_index && object_try_and_get_unsafe_and_verify_type(root, 0xFFFFFFFFul) &&
+        object_velocity_exceeds_threshold(root))
+    {
+        return true;
+    }
+    return false;
+}
+
+// Where to go to look for whoever a dot is. The tracker says where on the plan, not which floor: the waypoint
+// nearest the dot is taken, on the bot's own floor if there is one there (a player's first guess), and once the bot
+// has looked and seen nobody (level 1), on the nearest floor above or below instead.
+static int bot_radar_node(const real_point3d &dot, float my_z, int level)
+{
+    int best = -1;
+    float best_score = 1e30f;
+    for (int i = 0; i < g_nav.count; i++) {
+        if (g_nav.nodes[i].kind == 5)
+            continue;
+        const real_point3d &p = g_nav.nodes[i].pos;
+        float dx = p.x - dot.x, dy = p.y - dot.y;
+        float d2 = dx * dx + dy * dy;
+        if (d2 > 2.5f * 2.5f)
+            continue;
+        float dz = fabsf(p.z - my_z);
+        if (level != 0 && dz < 1.2f)
+            continue;
+        float score = dz * 2.0f + sqrtf(d2);
+        if (score < best_score) {
+            best_score = score;
+            best = i;
+        }
+    }
+    return best;
+}
+
+static bool is_enemy_player(const player_datum *me, const player_datum *other, bool team_game)
+{
+    if (!me || !other || me == other)
+        return false;
+    if ((other->flags & 2) != 0) // left game
+        return false;
+    if (other->unit_index == NONE)
+        return false;
+    if (team_game)
+        return me->configuration.host.team_index != other->configuration.host.team_index;
+    return true;
+}
+
+// Find current mode's high-priority objective point (CTF flag, KOTH hill, Oddball skull, Territories, etc.).
+static bool find_objective_point(long my_player_index, const player_datum *me, const real_point3d &my_pos,
+    real_point3d *out_pos, bool *out_high_priority)
+{
+    *out_high_priority = false;
+    s_game_engine_globals *ge = game_engine_globals;
+    if (!ge)
+        return false;
+
+    long engine_type = ge->game_engine_index;
+    long my_team = me->configuration.host.team_index;
+
+    // King of the Hill: head straight to the active hill!
+    if (engine_type == _game_engine_king) {
+        s_king_globals &kg = ge->king();
+        long n = kg.areas.m_area_count;
+        if (n > 10) n = 10;
+        for (long i = 0; i < n; i++) {
+            if (kg.areas.m_areas[i].is_selected()) {
+                kg.areas.m_areas[i].get_center(out_pos);
+                *out_high_priority = true;
+                return true;
+            }
+        }
+    }
+
+    // Territories: move toward the closest territory not owned by our team!
+    if (engine_type == _game_engine_territories) {
+        s_territories_globals &tg = ge->territories();
+        long n = tg.count;
+        if (n > 8) n = 8;
+        float best_d2 = 1e30f;
+        bool found = false;
+        for (long i = 0; i < n; i++) {
+            if (tg.areas[i].team_designator == my_team)
+                continue;
+            real_point3d c;
+            tg.areas[i].get_center(&c);
+            float d2 = vec_dist_sq(my_pos, c);
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                *out_pos = c;
+                found = true;
+            }
+        }
+        if (found) {
+            *out_high_priority = true;
+            return true;
+        }
+    }
+
+    // CTF / Oddball / Assault: track active multiplayer objective weapons (flags, skulls, bombs)!
+    if (engine_type == _game_engine_ctf || engine_type == _game_engine_oddball || engine_type == _game_engine_assault) {
+        long count = ge->multiplayer_weapon_count;
+        if (count > 8) count = 8;
+        float best_score = 1e30f;
+        bool found = false;
+        bool i_am_carrier = false;
+        for (long i = 0; i < count; i++) {
+            const s_multiplayer_weapon_tracker &tr = ge->multiplayer_weapons[i];
+            if (tr.weapon_index == NONE)
+                continue;
+            if (tr.carrier_player_index == my_player_index) {
+                i_am_carrier = true;
+                continue;
+            }
+            object_datum *obj = (object_datum *)object_try_and_get_unsafe_and_verify_type(tr.weapon_index, _object_mask_all);
+            if (!obj)
+                continue;
+            real_point3d obj_pos = obj->position;
+            if (tr.carrier_unit_index != NONE) {
+                object_datum *cu = (object_datum *)object_try_and_get_unsafe_and_verify_type(tr.carrier_unit_index, _object_mask_unit);
+                if (cu)
+                    obj_pos = cu->position;
+            }
+            float d = vec_dist(my_pos, obj_pos);
+            // In CTF, prioritize enemy flag or dropped friendly flag; if carrying flag, run toward our own flag base!
+            if (engine_type == _game_engine_ctf && obj->owner_team_index == my_team && tr.carrier_unit_index == NONE) {
+                // Friendly flag at home: only go there if WE are carrying the enemy flag!
+                if (!i_am_carrier)
+                    continue;
+                d *= 0.25f;
+            }
+            if (d < best_score) {
+                best_score = d;
+                *out_pos = obj_pos;
+                found = true;
+            }
+        }
+        if (found) {
+            *out_high_priority = true;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// Find a nearby loose weapon on the ground worth picking up when out of ammo or seeking power weapons.
+static bool find_nearby_weapon_pickup(const real_point3d &my_pos, float max_dist, real_point3d *out_pos)
+{
+    s_data_array *objs = tls_object_header_data();
+    if (!objs || !objs->data)
+        return false;
+    float best_d2 = max_dist * max_dist;
+    bool found = false;
+    long limit = objs->first_unallocated;
+    if (limit > 2048) limit = 2048;
+    for (long i = 0; i < limit; i++) {
+        const s_object_header *hdr = (const s_object_header *)((const unsigned char *)objs->data + i * objs->size);
+        if (!hdr || hdr->identifier == 0 || !hdr->datum || hdr->object_type != _object_type_weapon)
+            continue;
+        const weapon_datum *w = (const weapon_datum *)hdr->datum;
+        if (w->item.object.parent_object_index != NONE)
+            continue;
+        // Skip completely empty weapons.
+        bool has_ammo = (w->magazines[0].rounds_loaded > 0 || w->magazines[0].rounds_inventory > 0 || w->age < 0.85f);
+        if (!has_ammo)
+            continue;
+        float d2 = vec_dist_sq(my_pos, w->item.object.position);
+        float dz = fabsf(w->item.object.position.z - my_pos.z);
+        if (d2 < best_d2 && dz < 1.2f) {
+            best_d2 = d2;
+            *out_pos = w->item.object.position;
+            found = true;
+        }
+    }
+    return found;
+}
+
+// ---- Simulation mode and its log ----
+//
+// HALO3_BOT_SIM=1 (set by port/tools/botsim, never by a player's launch) makes the bot AI drive every player in
+// the match, the host's own included, so a match can run with nobody at the controls, and writes what the bots do
+// to the error stream as "botsim ..." lines for port/tools/botsim/analyze.py to turn into numbers.
+
+static bool bot_sim_enabled(void)
+{
+    static int checked = -1;
+    if (checked == -1) {
+        const char *v = getenv("HALO3_BOT_SIM");
+        checked = (v && v[0] && v[0] != '0') ? 1 : 0;
+    }
+    return checked != 0;
+}
+
+// Experiments. HALO3_BOT_SIM_AB=<sum of the numbers below> turns those behaviours off for the odd-numbered
+// players of a simulation run, so the two halves of one match can be compared (analyze.py prints both halves'
+// kills and deaths). Never set outside simulation runs.
+enum {
+    _bot_ab_retreat = 1,      // falling back to cover when losing a fight
+    _bot_ab_dodge = 2,        // getting away from grenades
+    _bot_ab_evade_jump = 4,   // jumping when under fire
+    _bot_ab_high_ground = 8,  // stepping up to higher ground, overlooking fights, preferring raised routes
+    _bot_ab_pursuit = 16,     // staying on an enemy who slips out of view
+    _bot_ab_radar = 32,       // turning to and going after dots on the motion tracker
+};
+
+static int bot_sim_ab_mask(void)
+{
+    static int mask = -1;
+    if (mask == -1) {
+        mask = 0;
+        const char *v = bot_sim_enabled() ? getenv("HALO3_BOT_SIM_AB") : 0;
+        for (; v && *v >= '0' && *v <= '9'; v++)
+            mask = mask * 10 + (*v - '0');
+    }
+    return mask;
+}
+
+static bool bot_ab_off(long player_abs, int feature)
+{
+    return (player_abs & 1) != 0 && (bot_sim_ab_mask() & feature) != 0;
+}
+
+// One thing a bot did: "botsim E t=<tick> p=<player> ev=<what> a=<n> b=<n>".
+static void tele_event(long tick, long player_abs, const char *what, long a, long b)
+{
+    if (!bot_sim_enabled())
+        return;
+    char line[160];
+    csnzprintf(line, sizeof(line), "botsim E t=%ld p=%ld ev=%s a=%ld b=%ld\n", tick, player_abs, what, a, b);
+    port_write_error(line);
+}
+
+// ---- Grenades and other things about to explode ----
+
+#define BOT_MAX_HAZARDS 12
+struct s_bot_hazard {
+    real_point3d pos;      // where it will be in about a third of a second
+    float radius;          // how far to get from it
+    long object_index;
+};
+static s_bot_hazard g_hazards[BOT_MAX_HAZARDS];
+static int g_hazard_count;
+static long g_hazard_tick = -1;
+
+// Finds the live explosives on the map, once per tick for all bots: projectiles that are slow enough to get away
+// from (a thrown or resting grenade, not a rocket in flight) and whose tag gives them a danger radius, which is
+// what the game's own AI flees from.
+static void update_hazards(long now_tick)
+{
+    if (now_tick == g_hazard_tick)
+        return;
+    g_hazard_tick = now_tick;
+    g_hazard_count = 0;
+    s_data_array *objs = tls_object_header_data();
+    if (!objs || !objs->data)
+        return;
+    long limit = objs->first_unallocated;
+    if (limit > 2048) limit = 2048;
+    for (long i = 0; i < limit && g_hazard_count < BOT_MAX_HAZARDS; i++) {
+        const s_object_header *hdr = (const s_object_header *)((const unsigned char *)objs->data + i * objs->size);
+        if (!hdr || hdr->identifier == 0 || !hdr->datum || hdr->object_type != _object_type_projectile)
+            continue;
+        const object_datum *obj = (const object_datum *)hdr->datum;
+        const real_vector3d &v = obj->linear_velocity;
+        if (v.i * v.i + v.j * v.j + v.k * v.k > 16.0f * 16.0f)
+            continue;
+        if (obj->definition_index == NONE)
+            continue;
+        const projectile_definition *def = (const projectile_definition *)tag_get(0, obj->definition_index);
+        if (!def || def->ai_radius < 0.9f || def->ai_radius > 12.0f)
+            continue;
+        real_point3d pos = obj->position;
+        if (obj->parent_object_index != NONE) {
+            // Stuck to someone or something: it is wherever that is.
+            const object_datum *parent =
+                (const object_datum *)object_try_and_get_unsafe_and_verify_type(obj->parent_object_index, _object_mask_all);
+            if (!parent)
+                continue;
+            pos = parent->position;
+        } else {
+            pos.x += v.i * 0.33f;
+            pos.y += v.j * 0.33f;
+        }
+        s_bot_hazard &h = g_hazards[g_hazard_count++];
+        h.pos = pos;
+        h.radius = clampf(def->ai_radius, 1.6f, 3.2f);
+        h.object_index = ((long)(unsigned short)hdr->identifier << 16) | (i & 0xFFFF);
+    }
+}
+
+// The explosive this bot most needs to get away from, if any.
+static const s_bot_hazard *find_threatening_hazard(const real_point3d &my_pos)
+{
+    const s_bot_hazard *worst = 0;
+    float worst_margin = 0.0f;
+    for (int i = 0; i < g_hazard_count; i++) {
+        if (fabsf(g_hazards[i].pos.z - my_pos.z) > 1.6f)
+            continue;
+        float margin = g_hazards[i].radius - vec_dist_2d(my_pos, g_hazards[i].pos);
+        if (margin > worst_margin) {
+            worst_margin = margin;
+            worst = &g_hazards[i];
+        }
+    }
+    return worst;
+}
+
+// ---- Cover ----
+
+// A nearby waypoint the threat cannot see, to fall back to when hurt: close, not on the far side of the threat,
+// and a few steps along the waypoint graph from where the bot is (so it is somewhere it can actually get to).
+static bool find_cover_position(const real_point3d &my_pos, const real_point3d &threat_pos, int from_node,
+    int exclude_node, real_point3d *out_pos, int *out_node, const short *tried = 0)
+{
+    // Waypoints within five steps of from_node.
+    signed char steps[BOT_MAX_WAYPOINTS];
+    memset(steps, -1, sizeof(steps));
+    if (from_node >= 0 && from_node < g_nav.count) {
+        short queue[BOT_MAX_WAYPOINTS];
+        int head = 0, tail = 0;
+        steps[from_node] = 0;
+        queue[tail++] = (short)from_node;
+        while (head < tail) {
+            int cur = queue[head++];
+            if (steps[cur] >= (int)(12.5f / g_nav.step + 0.5f)) // about 12 world units of route
+                continue;
+            const s_bot_waypoint &wp = g_nav.nodes[cur];
+            for (int k = 0; k < wp.neighbor_count; k++) {
+                int nb = wp.neighbors[k];
+                if (nb >= 0 && nb < g_nav.count && steps[nb] < 0) {
+                    steps[nb] = (signed char)(steps[cur] + 1);
+                    queue[tail++] = (short)nb;
+                }
+            }
+        }
+    }
+
+    real_point3d threat_eye = { threat_pos.x, threat_pos.y, threat_pos.z + 0.55f };
+    float tx = threat_pos.x - my_pos.x, ty = threat_pos.y - my_pos.y;
+    float tlen = sqrtf(tx * tx + ty * ty);
+    if (tlen > 0.01f) {
+        tx /= tlen;
+        ty /= tlen;
+    }
+    // Where the threat will be looking from in a moment: a few steps nearer, or a couple of steps to either side.
+    // Cover that is only cover from where they stand now stops being cover as soon as they move.
+    float adv = (tlen > 6.0f) ? 3.0f : tlen * 0.5f;
+    const real_point3d peek[3] = {
+        { threat_eye.x - tx * adv, threat_eye.y - ty * adv, threat_eye.z },
+        { threat_eye.x - ty * 2.5f, threat_eye.y + tx * 2.5f, threat_eye.z },
+        { threat_eye.x + ty * 2.5f, threat_eye.y - tx * 2.5f, threat_eye.z },
+    };
+    bool peek_ok[3];
+    for (int k = 0; k < 3; k++) {
+        // (Only places the threat can actually step to: not through the wall beside them.)
+        real_vector3d to_peek = { peek[k].x - threat_eye.x, peek[k].y - threat_eye.y, 0.0f };
+        peek_ok[k] = !bot_ray_static(threat_eye, to_peek, 0);
+    }
+    float best = 1e30f;
+    bool found = false;
+    for (int i = 0; i < g_nav.count; i++) {
+        if (i == exclude_node)
+            continue;
+        if (tried && (tried[0] == i + 1 || tried[1] == i + 1 || tried[2] == i + 1 || tried[3] == i + 1))
+            continue;
+        if (from_node >= 0 && steps[i] < 0)
+            continue;
+        const real_point3d &np = g_nav.nodes[i].pos;
+        float d = vec_dist_2d(my_pos, np);
+        if (d > 9.0f || d < 0.8f || fabsf(np.z - my_pos.z) > 2.4f)
+            continue;
+        float d_threat = vec_dist_2d(threat_pos, np);
+        if (d_threat < 2.5f)
+            continue;
+        // Running at the threat to reach cover is rarely survivable.
+        float toward = (np.x - my_pos.x) * tx + (np.y - my_pos.y) * ty;
+        float score = d + (toward > 0.0f ? toward * 1.6f : 0.0f) - (d_threat > 12.0f ? 12.0f : d_threat) * 0.15f;
+        if (score >= best)
+            continue;
+        real_vector3d low = { np.x - threat_eye.x, np.y - threat_eye.y, np.z + 0.30f - threat_eye.z };
+        real_vector3d high = { np.x - threat_eye.x, np.y - threat_eye.y, np.z + 0.62f - threat_eye.z };
+        if (!bot_ray_static(threat_eye, low, 0) || !bot_ray_static(threat_eye, high, 0))
+            continue;
+        for (int k = 0; k < 3 && score < best; k++) {
+            if (!peek_ok[k])
+                continue;
+            real_vector3d see = { np.x - peek[k].x, np.y - peek[k].y, np.z + 0.62f - peek[k].z };
+            if (!bot_ray_static(peek[k], see, 0))
+                score += 2.2f; // in plain view from there: worth a longer run to somewhere better
+        }
+        if (score >= best)
+            continue;
+        best = score;
+        *out_pos = np;
+        *out_node = i;
+        found = true;
+    }
+    return found;
+}
+
+// ---- Overlooking a fight ----
+
+// A raised waypoint with a clear view down onto `target` (where the shooting is), not too far for the bot to get
+// to: somewhere to go and shoot from instead of running in at ground level. -1 when there is none.
+static int find_overlook(const real_point3d &my_pos, const real_point3d &target, long self_abs, long now_tick)
+{
+    if (!g_nav.vantage_ready)
+        return -1;
+    real_point3d chest = { target.x, target.y, target.z + 0.5f };
+    int best = -1;
+    float best_score = -1e9f;
+    for (int i = 0; i < g_nav.count; i++) {
+        const s_bot_waypoint &wp = g_nav.nodes[i];
+        if (wp.neighbor_count == 0 || wp.vantage < g_nav.vantage_good * 0.75f || wp.pos.z < target.z + 0.7f)
+            continue;
+        float to_target = vec_dist_2d(wp.pos, target);
+        if (to_target < 5.0f || to_target > 17.0f)
+            continue;
+        float to_me = vec_dist(wp.pos, my_pos);
+        if (to_me > 24.0f)
+            continue;
+        float score = wp.vantage - to_me * 0.14f - fabsf(to_target - 9.0f) * 0.12f;
+        if (score <= best_score)
+            continue;
+        bool taken = false;
+        for (int b = 0; b < 16 && !taken; b++) {
+            if (b == self_abs || !g_brains[b].alive)
+                continue;
+            taken = (g_brains[b].goal_node == i || g_brains[b].fight_spot_node == i ||
+                (g_brains[b].hold_node == i && now_tick < g_brains[b].hold_until_tick));
+        }
+        if (taken)
+            continue;
+        real_point3d eye = { wp.pos.x, wp.pos.y, wp.pos.z + 0.6f };
+        real_vector3d ray = { chest.x - eye.x, chest.y - eye.y, chest.z - eye.z };
+        if (bot_ray_static(eye, ray, 0))
+            continue;
+        best_score = score;
+        best = i;
+    }
+    return best;
+}
+
+// ---- Higher ground mid-fight ----
+
+// A waypoint a few steps away along the graph that is clearly higher than both the bot and its enemy and has a
+// clear view of the enemy: somewhere worth stepping up to and shooting from. -1 when there is nothing better
+// than where the bot stands.
+static int find_fight_spot(const real_point3d &my_pos, const real_point3d &enemy_pos, int from_node, long self_abs,
+    long now_tick)
+{
+    if (from_node < 0 || from_node >= g_nav.count)
+        return -1;
+    static signed char steps[BOT_MAX_WAYPOINTS];
+    static short queue[BOT_MAX_WAYPOINTS];
+    memset(steps, -1, sizeof(steps));
+    int head = 0, tail = 0;
+    steps[from_node] = 0;
+    queue[tail++] = (short)from_node;
+    float enemy_dist = vec_dist_2d(my_pos, enemy_pos);
+    real_point3d enemy_chest = { enemy_pos.x, enemy_pos.y, enemy_pos.z + 0.5f };
+    int best = -1;
+    float best_score = 0.6f;
+    while (head < tail) {
+        int cur = queue[head++];
+        const s_bot_waypoint &wp = g_nav.nodes[cur];
+        if (steps[cur] > 0) {
+            float rise = wp.pos.z - my_pos.z;
+            float over_enemy = wp.pos.z - enemy_pos.z;
+            float d_enemy = vec_dist_2d(wp.pos, enemy_pos);
+            if (rise >= 0.40f && over_enemy >= 0.5f && d_enemy >= 3.5f && d_enemy <= enemy_dist + 4.0f) {
+                float score = clampf(rise, 0.0f, 2.5f) * 2.0f + clampf(wp.vantage, -1.0f, 5.0f) * 0.4f -
+                    (float)steps[cur] * 0.22f * g_nav.step;
+                if (score > best_score) {
+                    bool taken = false;
+                    for (int b = 0; b < 16 && !taken; b++) {
+                        if (b == self_abs || !g_brains[b].alive)
+                            continue;
+                        taken = (g_brains[b].fight_spot_node == cur ||
+                            (g_brains[b].hold_node == cur && now_tick < g_brains[b].hold_until_tick));
+                    }
+                    real_point3d eye = { wp.pos.x, wp.pos.y, wp.pos.z + 0.6f };
+                    real_vector3d ray = { enemy_chest.x - eye.x, enemy_chest.y - eye.y, enemy_chest.z - eye.z };
+                    if (!taken && !bot_ray_static(eye, ray, 0)) {
+                        best_score = score;
+                        best = cur;
+                    }
+                }
+            }
+        }
+        if (steps[cur] >= (int)(10.0f / g_nav.step + 0.5f)) // about 10 world units of route
+            continue;
+        for (int k = 0; k < wp.neighbor_count; k++) {
+            int nb = wp.neighbors[k];
+            if (nb >= 0 && nb < g_nav.count && steps[nb] < 0) {
+                steps[nb] = (signed char)(steps[cur] + 1);
+                queue[tail++] = (short)nb;
+            }
+        }
+    }
+    return best;
+}
+
+// Is there ground all the way along a straight line between two points? (A clear line of sight across a gap is
+// not a way across it.)
+static bool bot_ground_between(const real_point3d &a, const real_point3d &b, long ignore_unit, float max_drop)
+{
+    float dx = b.x - a.x, dy = b.y - a.y;
+    int n = (int)(sqrtf(dx * dx + dy * dy) / 0.6f);
+    for (int i = 1; i <= n; i++) {
+        float t = (float)i / (float)(n + 1);
+        real_point3d from = { a.x + dx * t, a.y + dy * t, a.z + (b.z - a.z) * t + 0.5f };
+        real_vector3d down = { 0.0f, 0.0f, -(max_drop + 0.5f) };
+        if (!bot_ray_solid(from, down, ignore_unit, 0))
+            return false;
+    }
+    return true;
+}
+
+} // namespace
+
+// ============================================================================================================
+// Exported C Interface
+// ============================================================================================================
+
+extern "C" bool port_is_virtual_bot_address(const void *secure_address)
+{
+    if (!secure_address)
+        return false;
+    const s_transport_secure_address *addr = (const s_transport_secure_address *)secure_address;
+    return memcmp(addr->identifier, k_bot_mac_magic, 5) == 0 && addr->identifier[5] != 0;
+}
+
+extern "C" bool port_is_virtual_bot_machine_id(const void *machine_identifier)
+{
+    if (!machine_identifier)
+        return false;
+    const unsigned char *bytes = (const unsigned char *)machine_identifier;
+    return memcmp(bytes, k_bot_mac_magic, 5) == 0 && bytes[5] != 0;
+}
+
+extern "C" bool port_is_virtual_bot_player_id(const void *player_identifier)
+{
+    if (!player_identifier)
+        return false;
+    const unsigned char *bytes = (const unsigned char *)player_identifier;
+    return memcmp(bytes, k_bot_pid_magic, 4) == 0;
+}
+
+extern "C" bool port_is_virtual_bot_xuid(unsigned __int64 xuid)
+{
+    return (xuid & k_bot_xuid_mask) == k_bot_xuid_base && (xuid & 0xFFFFULL) != 0;
+}
+
+extern "C" bool port_session_has_virtual_bots(const void *network_session)
+{
+    if (!network_session)
+        return false;
+    const c_network_session *session = (const c_network_session *)network_session;
+    const c_network_session_membership *membership = session->get_session_membership();
+    if (!membership || !membership->has_membership())
+        return false;
+    return count_virtual_bot_peers(membership) > 0;
+}
+
+extern "C" void port_bots_make_room_for_join(void *network_session, long incoming_players)
+{
+    if (!network_session || incoming_players <= 0)
+        return;
+    c_network_session *session = (c_network_session *)network_session;
+    if (!session->is_host() || !session->established())
+        return;
+    const c_network_session_membership *membership = session->get_session_membership();
+    if (!membership || !membership->has_membership())
+        return;
+
+    long max_players = 16;
+    if (session->m_session_type == _network_session_type_group) {
+        const c_hopper_configuration *hopper = multiplayer_game_hoppers_get_current_hopper_configuration();
+        if (hopper)
+            max_players = hopper->get_maximum_player_count();
+    } else {
+        long pub_priv = membership->m_current_membership.public_slot_count + membership->m_current_membership.private_slot_count;
+        if (pub_priv > 0 && pub_priv <= 16)
+            max_players = pub_priv;
+    }
+
+    // Drop virtual bots until the incoming human party fits cleanly (and always leave room for humans over bots).
+    while ((membership->get_player_count() + incoming_players > max_players ||
+            membership->get_peer_count() + 1 > 16) &&
+           count_virtual_bot_peers(membership) > 0)
+    {
+        if (!remove_one_virtual_bot_peer(session))
+            break;
+    }
+}
+
+extern "C" void port_bots_session_idle(void *network_session)
+{
+    if (!network_session)
+        return;
+    c_network_session *session = (c_network_session *)network_session;
+    if (!session->is_host() || !session->established())
+        return;
+
+    // 1. Always keep virtual bot peer properties (map status, connectivity, arbitration flags) synced to host.
+    sync_virtual_bot_peer_properties(session);
+
+    // 2. Matchmaking group session: if player switched Bot Backfill to Humans Only while gathering, drop bots.
+    if (session->m_session_type == _network_session_type_group) {
+        c_network_session_parameters *params = session->get_session_parameters();
+        if (params && params->m_parameters.session_mode.get() == _network_session_mode_matchmaking_gathering) {
+            if (port_config_bot_backfill() == 2)
+                remove_all_virtual_bot_peers(session);
+        }
+        return;
+    }
+
+    // 3. Squad session: manage Custom Games bots (Start Menu > Settings > Audio & Network > Custom Game Bots).
+    if (session->m_session_type == _network_session_type_squad) {
+        c_network_session_parameters *params = session->get_session_parameters();
+        if (!params)
+            return;
+        long mode = params->m_parameters.session_mode.get();
+        // Only modify roster while sitting idle in pre-game lobby (mode == 1).
+        if (mode != _network_session_mode_idle)
+            return;
+
+        unsigned long now_ms = bot_time_ms();
+        if (now_ms - g_last_custom_sync_ms < 250)
+            return;
+        g_last_custom_sync_ms = now_ms;
+
+        bool in_custom_games = false;
+        if (params->m_parameters.ui_game_mode.get_allowed()) {
+            const e_gui_game_mode *ui_mode = params->m_parameters.ui_game_mode.get();
+            if (ui_mode && *ui_mode == _gui_game_mode_multiplayer)
+                in_custom_games = true;
+        }
+
+        const c_network_session_membership *membership = session->get_session_membership();
+        int cur_bots = count_virtual_bot_peers(membership);
+
+        if (!in_custom_games) {
+            // Left Custom Games (e.g. switched to Matchmaking, Campaign, Forge, or Theater): remove Custom Games bots!
+            if (cur_bots > 0)
+                remove_all_virtual_bot_peers(session);
+            return;
+        }
+
+        int desired_bots = port_config_custom_bots();
+        int humans = count_human_players(membership);
+        int max_bots = 16 - humans;
+        if (max_bots < 0)
+            max_bots = 0;
+        if (desired_bots > max_bots)
+            desired_bots = max_bots;
+
+        if (cur_bots < desired_bots)
+            add_virtual_bot_peer(session, 0, true);
+        else if (cur_bots > desired_bots)
+            remove_one_virtual_bot_peer(session);
+
+        // For the simulation director: when the Custom Games lobby was last seen, and since when it has had all
+        // of its bots.
+        unsigned long wall_ms = GetTickCount() | 1;
+        g_sim_lobby_seen_ms = wall_ms;
+        if (cur_bots != desired_bots || g_sim_lobby_full_since_ms == 0)
+            g_sim_lobby_full_since_ms = wall_ms;
+    }
+}
+
+extern "C" void port_bots_matchmaking_find_update(void *group_session, void *squad_session, long elapsed_ms)
+{
+    if (!group_session || !squad_session)
+        return;
+    int backfill = port_config_bot_backfill();
+    if (backfill == 2) // Humans Only
+        return;
+
+    c_network_session *group = (c_network_session *)group_session;
+    c_network_session *squad = (c_network_session *)squad_session;
+    if (!group->is_host() || !group->established() || !squad->is_host())
+        return;
+
+    // Wait for real humans first: 8 seconds in Normal mode, 45 seconds in Delay 45s mode.
+    long wait_ms = (backfill == 1) ? 45000 : 8000;
+    if (elapsed_ms < wait_ms)
+        return;
+
+    const c_hopper_configuration *hopper = multiplayer_game_hoppers_get_current_hopper_configuration();
+    if (!hopper)
+        return;
+
+    const c_network_session_membership *membership = group->get_session_membership();
+    if (!membership || !membership->has_membership() || !membership->all_peers_established())
+        return;
+
+    long humans = count_human_players(membership);
+    long target = compute_matchmaking_target_players(hopper, humans);
+    if (membership->get_player_count() >= target)
+        return;
+
+    unsigned long now_ms = bot_time_ms();
+    if (now_ms - g_last_backfill_add_ms < 600)
+        return;
+    g_last_backfill_add_ms = now_ms;
+
+    // Bump generation when starting a fresh matchmaking lobby so bot IDs are fresh.
+    if (count_virtual_bot_peers(membership) == 0)
+        g_bot_generation = (unsigned char)((g_bot_generation % 250) + 1);
+
+    // Add first bot(s) to move the group session into Assemble Match cleanly.
+    add_virtual_bot_peer(group, 0, false);
+}
+
+extern "C" void port_bots_matchmaking_assemble_update(void *group_session, long elapsed_ms)
+{
+    if (!group_session)
+        return;
+    int backfill = port_config_bot_backfill();
+    c_network_session *group = (c_network_session *)group_session;
+    if (!group->is_host() || !group->established())
+        return;
+
+    if (backfill == 2) {
+        remove_all_virtual_bot_peers(group);
+        return;
+    }
+
+    const c_hopper_configuration *hopper = multiplayer_game_hoppers_get_current_hopper_configuration();
+    if (!hopper)
+        return;
+
+    const c_network_session_membership *membership = group->get_session_membership();
+    if (!membership || !membership->has_membership() || !membership->all_peers_established())
+        return;
+
+    // In Delay 45s mode, hold open slots for humans for 45 seconds before adding more bots.
+    if (backfill == 1 && elapsed_ms < 45000)
+        return;
+
+    // In Normal mode, wait 3 seconds in Assemble Match before topping up so any humans joining together arrive first.
+    if (backfill == 0 && count_virtual_bot_peers(membership) == 0 && elapsed_ms < 3000)
+        return;
+
+    long humans = count_human_players(membership);
+    long target = compute_matchmaking_target_players(hopper, humans);
+
+    if (membership->get_player_count() >= target)
+        return;
+
+    unsigned long now_ms = bot_time_ms();
+    if (now_ms - g_last_backfill_add_ms < 750)
+        return;
+    g_last_backfill_add_ms = now_ms;
+
+    // Handle ranked big-party matching: if a human party meets big_squad_size_threshold, group matching bots
+    // under one party_nonce so logic_matchmaking_composition's big-squad check succeeds cleanly.
+    unsigned __int64 forced_party = 0;
+    if (hopper->get_hopper_type() == 3) {
+        long threshold = hopper->m_configuration.team_configuration.configuration.ranked.big_squad_size_threshold;
+        if (threshold > 1 && threshold < 16 && humans >= threshold) {
+            int bots_so_far = count_virtual_bot_peers(membership);
+            if (bots_so_far < humans)
+                forced_party = 0xB07548330000BEEFULL;
+        }
+    }
+
+    add_virtual_bot_peer(group, forced_party, false);
+}
+
+// ============================================================================================================
+// Part C: In-Game 30 Hz Bot AI Action Generation
+// ============================================================================================================
+
+extern "C" bool port_bot_sim_enabled(void)
+{
+    return bot_sim_enabled();
+}
+
+// The simulation director. From the main menu it opens the Custom Games lobby (the same call the menu entry
+// makes); once the lobby has had its bots for a few seconds it starts the countdown (the same call Start Game
+// makes). After a match the game returns to the lobby and the next match starts the same way.
+extern "C" void port_bot_sim_director_tick(void)
+{
+    if (!bot_sim_enabled())
+        return;
+    static unsigned long first_ms = 0;
+    static unsigned long last_ms = 0;
+    static unsigned long last_open_ms = 0;
+    unsigned long now_ms = GetTickCount() | 1;
+    if (first_ms == 0)
+        first_ms = now_ms;
+    if (now_ms - last_ms < 1000)
+        return;
+    last_ms = now_ms;
+    static bool setup_applied = false;
+    static int match_number = 0;
+    if (game_in_progress() && !game_is_ui_shell()) {
+        if (setup_applied)
+            match_number++;
+        setup_applied = false; // in a match: the next visit to the lobby sets up the next one
+    }
+    if (!game_in_progress() || !game_is_ui_shell() || now_ms - first_ms < 6000)
+        return; // loading, in a match, or the menus are not up yet
+
+    bool in_lobby = (g_sim_lobby_seen_ms != 0 && now_ms - g_sim_lobby_seen_ms < 3000);
+    if (!in_lobby) {
+        g_sim_lobby_full_since_ms = 0;
+        if (last_open_ms == 0 || now_ms - last_open_ms > 8000) {
+            last_open_ms = now_ms;
+            bool ok = gui_pregame_setup_manager_initialize_squad_for_mode(_gui_game_mode_multiplayer);
+            port_write_error(ok ? "botsim D ev=open_lobby ok=1\n" : "botsim D ev=open_lobby ok=0\n");
+        }
+        return;
+    }
+    // Before the first countdown of each visit to the lobby: the game type and map this run asked for.
+    //   HALO3_BOT_SIM_TEAMS=1        team game (the lobby's game type with teams switched on)
+    //   HALO3_BOT_SIM_MAPS=30,320    map ids, one per match in turn (30 Last Resort, 300 Construct, 310 High
+    //                                Ground, 320 Guardian, 330 Isolation, 340 Valhalla, 350 Epitaph, 360 Snowbound,
+    //                                380 Narrows, 390 The Pit, 400 Sandtrap, 410 Standoff)
+    if (!setup_applied && g_sim_lobby_full_since_ms != 0 && now_ms - g_sim_lobby_full_since_ms > 3000) {
+        setup_applied = true;
+        char line[128];
+        const char *teams = getenv("HALO3_BOT_SIM_TEAMS");
+        const c_game_variant *current = user_interface_game_settings_get_game_variant();
+        if (teams && teams[0] && current) {
+            static c_game_variant variant;
+            game_variant_set_from(&variant, current);
+            bool want_teams = (teams[0] != '0');
+            if (variant.has_teams() != want_teams) {
+                variant.m_variant_storage[0x100 + sizeof(void *) - 4] ^= 1;
+                bool ok = user_interface_squad_set_game_variant_with_verify(&variant);
+                csnzprintf(line, sizeof(line), "botsim D ev=set_teams teams=%d ok=%d\n", want_teams ? 1 : 0, ok ? 1 : 0);
+                port_write_error(line);
+            }
+        }
+        const char *maps = getenv("HALO3_BOT_SIM_MAPS");
+        if (maps && maps[0]) {
+            int ids[16];
+            int count = 0;
+            for (const char *c = maps; *c && count < 16;) {
+                int id = 0;
+                while (*c >= '0' && *c <= '9')
+                    id = id * 10 + (*c++ - '0');
+                if (id > 0)
+                    ids[count++] = id;
+                while (*c && (*c < '0' || *c > '9'))
+                    c++;
+            }
+            if (count > 0) {
+                int id = ids[match_number % count];
+                static c_map_variant map_variant;
+                map_variant.create_default((e_map_id)id);
+                bool ok = user_interface_squad_set_map_variant_with_verify(
+                    (s_user_interface_session_privacy_request *)&map_variant);
+                csnzprintf(line, sizeof(line), "botsim D ev=set_map map=%d ok=%d\n", id, ok ? 1 : 0);
+                port_write_error(line);
+            }
+        }
+        g_sim_lobby_full_since_ms = now_ms; // time for the map to load before the countdown
+        return;
+    }
+    if (setup_applied && g_sim_lobby_full_since_ms != 0 && now_ms - g_sim_lobby_full_since_ms > 7000) {
+        if (user_interface_squad_start_countdown_timer(_controller_index0, 6, 4))
+            port_write_error("botsim D ev=countdown\n");
+    }
+}
+
+namespace {
+
+static long g_shared_tick = -1;
+static bool g_sim_round_seen = false;
+static bool g_sim_round_over_logged = false;
+
+// Work shared by every bot, done once per tick by whichever bot runs first: the waypoint graph, where the
+// fighting is, live explosives, and the simulation log's match-level lines.
+static void bots_shared_tick(long now_tick, s_data_array *players)
+{
+    if (now_tick == g_shared_tick)
+        return;
+    bool restarted = (now_tick < g_shared_tick);
+    g_shared_tick = now_tick;
+    nav_ensure_built(now_tick);
+    bot_train_tick(now_tick);
+    update_live_action_spots(now_tick);
+    update_hazards(now_tick);
+    {
+        static bool round_seen = false;
+        bool playing = game_engine_in_round();
+        if (restarted)
+            round_seen = false;
+        if (playing)
+            round_seen = true;
+        if (g_map_memory.active && g_map_memory.saved && g_map_memory.dirty &&
+            ((!playing && round_seen) || (bot_sim_enabled() && now_tick - g_map_memory.saved_tick >= 1800)))
+        {
+            bot_map_memory_save(now_tick);
+        }
+    }
+
+    if (!bot_sim_enabled())
+        return;
+    if (restarted) {
+        g_sim_round_seen = false;
+        g_sim_round_over_logged = false;
+    }
+    char line[192];
+    bool in_round = game_engine_in_round();
+    if (in_round && !g_sim_round_seen) {
+        g_sim_round_seen = true;
+        csnzprintf(line, sizeof(line), "botsim M t=%ld ev=start teams=%d ab=%d\n", now_tick,
+            game_engine_has_teams() ? 1 : 0, bot_sim_ab_mask());
+        port_write_error(line);
+    }
+    if (!in_round && g_sim_round_seen && !g_sim_round_over_logged) {
+        g_sim_round_over_logged = true;
+        csnzprintf(line, sizeof(line), "botsim M t=%ld ev=end\n", now_tick);
+        port_write_error(line);
+    }
+    if ((now_tick % 300) == 0 || (!in_round && g_sim_round_over_logged && (now_tick % 30) == 0)) {
+        c_data_iterator<player_datum> it;
+        it.begin(players);
+        while (it.next()) {
+            player_datum *pl = it.get_datum();
+            if (!pl || (pl->flags & 2) != 0)
+                continue;
+            long abs_index = it.get_index() & 0xFFFF;
+            if (abs_index < 0 || abs_index >= 16)
+                continue;
+            csnzprintf(line, sizeof(line), "botsim K t=%ld p=%ld kills=%ld team=%ld tier=%d pos=%d nodes=%d\n",
+                now_tick, abs_index, game_engine_get_player_kills(it.get_index()),
+                (long)pl->configuration.host.team_index, g_brains[abs_index].skill_tier,
+                (int)(g_brains[abs_index].positional * 100.0f), g_nav.count);
+            port_write_error(line);
+        }
+    }
+}
+
+} // namespace
+
+extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *out_player_action)
+{
+    if (player_absolute_index < 0 || player_absolute_index >= 16 || !out_player_action)
+        return false;
+
+    player_action *action = (player_action *)out_player_action;
+    player_action_clear(action);
+    if (game_is_ui_shell())
+        return false; // the main menu's backdrop is a map with a player in it too: nothing to play there
+
+    s_data_array *players = tls_player_data();
+    if (!players || !players->data)
+        return false;
+    player_datum *me = (player_datum *)datum_try_and_get_absolute(players, player_absolute_index);
+    if (!me || (me->flags & 2) != 0)
+        return false;
+
+    // Build full datum handle for engine APIs.
+    long my_player_index = ((long)(unsigned short)me->identifier << 16) | (player_absolute_index & 0xFFFF);
+
+    long now_tick = game_time_get();
+    s_bot_brain &brain = g_brains[player_absolute_index];
+    bots_shared_tick(now_tick, players);
+
+    unit_datum *my_unit = (me->unit_index != NONE)
+        ? (unit_datum *)object_try_and_get_unsafe_and_verify_type(me->unit_index, _object_mask_unit)
+        : 0;
+    if (!my_unit) {
+        if (brain.alive) {
+            brain.alive = false;
+            long killer = (now_tick - brain.last_damage_tick <= 90) ? brain.last_attacker_abs : NONE;
+            tele_event(now_tick, player_absolute_index, "death", killer, brain.mode);
+            // Nobody killed it and it had been in the air a second or more, well below where it left the ground:
+            // it fell. Remember the place.
+            if (killer == NONE && now_tick - brain.ground_tick > 30 && now_tick - brain.ground_tick < 300 &&
+                brain.ground_pos.z - brain.last_pos.z > 2.5f)
+            {
+                float fx = brain.last_pos.x - brain.ground_pos.x, fy = brain.last_pos.y - brain.ground_pos.y;
+                float fl = sqrtf(fx * fx + fy * fy);
+                if (fl > 0.3f) {
+                    int slot = g_nav.fall_count % 16;
+                    g_nav.fall_pos[slot] = brain.ground_pos;
+                    g_nav.fall_dx[slot] = fx / fl;
+                    g_nav.fall_dy[slot] = fy / fl;
+                    g_nav.fall_count++;
+                    g_map_memory.dirty = true;
+                }
+            }
+            if (bot_sim_enabled()) {
+                char line[224];
+                csnzprintf(line, sizeof(line), "botsim F t=%ld p=%ld x=%d y=%d z=%d gx=%d gy=%d gz=%d air=%ld br=%d jr=%d jt=%ld k=%ld dr=%d nk=%d\n",
+                    now_tick, player_absolute_index, (int)(brain.last_pos.x * 100.0f), (int)(brain.last_pos.y * 100.0f),
+                    (int)(brain.last_pos.z * 100.0f), (int)(brain.ground_pos.x * 100.0f),
+                    (int)(brain.ground_pos.y * 100.0f), (int)(brain.ground_pos.z * 100.0f),
+                    now_tick - brain.ground_tick, brain.ground_branch, brain.last_jump_reason,
+                    now_tick - brain.last_jump_tick, killer, (int)brain.dbg_ground_drop, (int)brain.dbg_ground_known);
+                port_write_error(line);
+            }
+        }
+        return false;
+    }
+
+    float dt = game_time_globals ? game_time_globals->tick_length : (1.0f / 30.0f);
+    if (dt <= 0.001f || dt > 0.25f)
+        dt = 1.0f / 30.0f;
+
+    if (!brain.alive || brain.last_unit_index != me->unit_index || now_tick < brain.last_tick) {
+        memset(&brain, 0, sizeof(brain));
+        brain.alive = true;
+        brain.last_unit_index = me->unit_index;
+        brain.target_player_index = NONE;
+        brain.recent_target_player_index = NONE;
+        brain.last_attacker_abs = NONE;
+        brain.hazard_object = NONE;
+        brain.radar_player = NONE;
+        brain.radar_ignore_player = NONE;
+        brain.radar_node = -1;
+        brain.goal_node = -1;
+        brain.next_node = -1;
+        brain.route_step_node = -1;
+        brain.route_from_node = -1;
+        brain.cover_node = -1;
+        brain.hold_node = -1;
+        brain.fight_spot_node = -1;
+        brain.last_damage_tick = now_tick - 100000;
+        brain.retreat_started_tick = now_tick - 100000;
+        brain.strafe_dir = (bot_rand() & 1) ? 1 : -1;
+        brain.strafe_style = (int)(bot_rand() % 3u);
+        brain.stuck_check_pos = my_unit->object.position;
+        brain.stuck_check_tick = now_tick;
+        brain.tele_last_pos = my_unit->object.position;
+        brain.last_shield = my_unit->object.shield_vitality;
+        brain.last_body = my_unit->object.body_vitality;
+        // Each bot keeps its own taste for taking and holding positions (0.25 roamer .. 0.9 position player).
+        long style_seed = port_is_virtual_bot_player_id(&me->player_identifier)
+            ? (long)me->player_identifier.data[4] : player_absolute_index;
+        brain.positional = 0.25f + 0.65f * (float)((style_seed * 37 + 11) % 100) / 100.0f;
+        // Initialize facing from current unit aiming vector.
+        float fx = my_unit->unit.aiming_vector.i;
+        float fy = my_unit->unit.aiming_vector.j;
+        float fz = my_unit->unit.aiming_vector.k;
+        float horiz = sqrtf(fx * fx + fy * fy);
+        brain.yaw = (horiz > 0.001f) ? wrap_yaw(atan2f(fy, fx)) : 0.0f;
+        brain.pitch = clampf(atan2f(fz, horiz > 0.001f ? horiz : 1.0f), -1.35f, 1.35f);
+        brain.angles_initialized = true;
+        if (bot_log_enabled()) {
+            char line[128];
+            csnzprintf(line, sizeof(line), "mp-bots: spawned slot=%ld unit=0x%08lx nav=%d\n",
+                player_absolute_index, (unsigned long)me->unit_index, g_nav.count);
+            bot_log(line);
+        }
+        tele_event(now_tick, player_absolute_index, "spawn", 0, 0);
+        brain.still_tick = now_tick;
+    }
+    brain.last_tick = now_tick;
+    brain.skill_tier = resolve_bot_skill_tier(player_absolute_index, me->player_identifier);
+    const s_bot_skill_profile &skill = k_skill_profiles[brain.skill_tier];
+
+    real_point3d my_pos = my_unit->object.position;
+    bool in_vehicle = (my_unit->object.parent_object_index != NONE && my_unit->unit.parent_seat_index != NONE);
+    // (Riding in something, the unit's own position is measured from the seat: where it is in the world is asked for.)
+    if (my_unit->object.parent_object_index != NONE)
+        object_get_origin(me->unit_index, &my_pos);
+    real_point3d my_eye = my_pos;
+    my_eye.z += 0.52f; // Spartan eye height (~5.2 ft = 0.52 world units)
+
+    // Inspect held primary weapon.
+    long primary_weapon_index = NONE;
+    signed char cur_wslot = my_unit->unit.current_weapon_set.weapon_indices[0];
+    if (cur_wslot >= 0 && cur_wslot < 4)
+        primary_weapon_index = my_unit->unit.weapon_object_indices[cur_wslot];
+    weapon_datum *primary_weapon = (primary_weapon_index != NONE)
+        ? (weapon_datum *)object_try_and_get_unsafe_and_verify_type(primary_weapon_index, _object_mask_weapon)
+        : 0;
+    bool holding_melee_only = (primary_weapon_index != NONE && weapon_is_melee_only(primary_weapon_index));
+    short mag_loaded = primary_weapon ? primary_weapon->magazines[0].rounds_loaded : 1;
+    short mag_reserve = primary_weapon ? primary_weapon->magazines[0].rounds_inventory : 0;
+    float weapon_age = primary_weapon ? primary_weapon->age : 0.0f;
+    float weapon_heat = primary_weapon ? primary_weapon->heat : 0.0f;
+    bool primary_empty = (primary_weapon && !holding_melee_only && mag_loaded <= 0 && mag_reserve <= 0 && weapon_age >= 0.99f);
+    bool needs_reload = (primary_weapon && !holding_melee_only && mag_loaded <= 0 && mag_reserve > 0);
+    bool low_mag = (primary_weapon && !holding_melee_only && mag_loaded > 0 && mag_loaded <= 4 && mag_reserve > 0);
+    bool can_zoom_wep = unit_can_zoom(me->unit_index);
+    long primary_def_index = primary_weapon ? ((const object_datum *)primary_weapon)->definition_index : NONE;
+    // What the weapon in hand is good for, from its own tag. (unit_can_zoom is no guide: a Spartan can zoom with
+    // anything, through the binoculars.) A scoped weapon (battle rifle, carbine, sniper) fights from range; anything
+    // else has to get in close, how close depending on where its aim assist gives out (assault rifle 7.5 world
+    // units, SMG 6, shotgun less).
+    bool scoped_wep = false;
+    float wep_reach = 9.0f;  // within this, a good position is worth holding rather than walking down from
+    float wep_ideal = 3.4f;  // the distance to fight at
+    if (primary_def_index != NONE && !holding_melee_only) {
+        const weapon_definition *wd = (const weapon_definition *)tag_get(0, primary_def_index);
+        if (wd) {
+            float falloff = clampf(wd->autoaim_falloff_range, 1.5f, 40.0f);
+            scoped_wep = (wd->zoom_level_count >= 1);
+            if (scoped_wep) {
+                wep_reach = clampf(wd->autoaim_range, 18.0f, 40.0f);
+                wep_ideal = 6.5f;
+            } else {
+                wep_reach = falloff + 1.5f;
+                wep_ideal = clampf(falloff * 0.45f, 1.5f, 3.4f);
+            }
+        }
+    }
+    if (holding_melee_only)
+        wep_ideal = 0.25f;
+    if (bot_sim_enabled() && primary_def_index != NONE) {
+        static long logged[48];
+        static int logged_count;
+        long def_index = primary_def_index;
+        bool seen = false;
+        for (int i = 0; i < logged_count && !seen; i++)
+            seen = (logged[i] == def_index);
+        if (!seen && logged_count < 48) {
+            logged[logged_count++] = def_index;
+            const weapon_definition *wd = (const weapon_definition *)tag_get(0, def_index);
+            if (wd) {
+                char line[224];
+                csnzprintf(line, sizeof(line), "botsim W def=%ld zooms=%d mag=%d..%d aa_angle=%d aa_range=%d aa_fall=%d mg_range=%d dev=%d melee=%d\n",
+                    def_index & 0xFFFF, (int)wd->zoom_level_count, (int)(wd->zoom_magnification_minimum * 100.0f),
+                    (int)(wd->zoom_magnification_maximum * 100.0f), (int)(wd->autoaim_angle * 10000.0f),
+                    (int)(wd->autoaim_range * 100.0f), (int)(wd->autoaim_falloff_range * 100.0f),
+                    (int)(wd->magnetism_range * 100.0f), (int)(wd->deviation_angle * 10000.0f), holding_melee_only ? 1 : 0);
+                port_write_error(line);
+            }
+        }
+    }
+
+    // Incoming damage: remember when and from whom, and turn toward them.
+    float cur_shield = my_unit->object.shield_vitality;
+    float cur_body = my_unit->object.body_vitality;
+    bool took_damage = (cur_shield < brain.last_shield - 0.02f || cur_body < brain.last_body - 0.02f);
+    brain.last_shield = cur_shield;
+    brain.last_body = cur_body;
+    if (took_damage) {
+        brain.last_damage_tick = now_tick;
+        long attacker_abs = NONE;
+        if (my_unit->object.damage_owner.player_index != NONE) {
+            long owner_abs = my_unit->object.damage_owner.player_index & 0xFFFF;
+            player_datum *attacker = (player_datum *)datum_try_and_get_absolute(players, owner_abs);
+            if (attacker && attacker != me) {
+                attacker_abs = owner_abs;
+                object_datum *au = (attacker->unit_index != NONE)
+                    ? (object_datum *)object_try_and_get_unsafe_and_verify_type(attacker->unit_index, _object_mask_unit)
+                    : 0;
+                if (au) {
+                    brain.hurt_yaw = wrap_yaw(atan2f(au->position.y - my_pos.y, au->position.x - my_pos.x));
+                    brain.hurt_turn_until_tick = now_tick + 28;
+                    brain.threat_pos = au->position;
+                    if (brain.target_player_index == NONE) {
+                        // Shot by someone out of view: go by where the shots came from.
+                        brain.last_known_enemy_pos = au->position;
+                        brain.chase_pos = au->position;
+                        brain.chase_stage = 0;
+                        brain.has_last_known_enemy = true;
+                        brain.flushed_last_known = false;
+                        brain.last_known_enemy_weak = false;
+                        brain.target_lost_tick = now_tick;
+                        brain.chase_until_tick = now_tick + 150;
+                    }
+                }
+            }
+        }
+        brain.last_attacker_abs = attacker_abs;
+    }
+    bool recently_hit = (now_tick - brain.last_damage_tick) <= 45;
+
+    // ---- 1. Target Acquisition & Teammate Awareness ----
+    bool team_game = game_engine_has_teams();
+    long best_enemy_handle = NONE;
+    long best_enemy_unit_index = NONE;
+    unit_datum *best_enemy_unit = 0;
+    float best_enemy_score = 1e30f;
+    float best_enemy_dist = 1e30f;
+    // The target the bot already has, if still in view this tick (to hold onto it rather than flit between enemies).
+    long cur_target_unit_index = NONE;
+    unit_datum *cur_target_unit = 0;
+    float cur_target_dist = 1e30f;
+    int enemies_visible_count = 0;
+    bool has_ally_fight = false;
+    real_point3d ally_fight_pos = my_pos;
+    float best_ally_fight_dist = 20.0f;
+    // Rough whereabouts of the closest living enemy, seen or not. Only ever used to choose which part of the map
+    // to roam toward when nothing is happening; aiming and shooting still need the enemy in view.
+    bool has_enemy_area = false;
+    real_point3d enemy_area_pos = my_pos;
+    float enemy_area_dist = 1e30f;
+    // The motion tracker. Nobody watches theirs all the time: the bot glances at it a few times a second, less
+    // often in the middle of a fight, and goes by what it showed then.
+    bool radar_always = false;
+    float radar_range = bot_ab_off(player_absolute_index, _bot_ab_radar) ? 0.0f : bot_radar_range(me, &radar_always);
+    bool radar_read = (radar_range > 0.0f && now_tick >= brain.radar_next_read_tick);
+    if (radar_read && bot_radar_jammed(my_eye)) {
+        radar_read = false;
+        brain.radar_next_read_tick = now_tick + 15;
+    }
+    if (!brain.radar_logged) {
+        brain.radar_logged = true;
+        tele_event(now_tick, player_absolute_index, "rrange", (long)(radar_range * 100.0f), radar_always ? 1 : 0);
+    }
+    int radar_dots = 0;
+    long radar_best_handle = NONE;
+    float radar_best_d2 = 1e30f;
+    real_point3d radar_best_pos = my_pos;
+
+    c_data_iterator<player_datum> pit;
+    pit.begin(players);
+    while (pit.next()) {
+        player_datum *other = pit.get_datum();
+        long other_handle = pit.get_index();
+        if (!other || other == me || (other->flags & 2) != 0 || other->unit_index == NONE)
+            continue;
+        unit_datum *eu = (unit_datum *)object_try_and_get_unsafe_and_verify_type(other->unit_index, _object_mask_unit);
+        if (!eu)
+            continue;
+
+        real_point3d epos = eu->object.position;
+        float dist = vec_dist(my_pos, epos);
+
+        if (!is_enemy_player(me, other, team_game)) {
+            // Friendly player in a nearby gunfight -> converge to back them up if we have no target of our own!
+            if (team_game && dist > 2.5f && dist < best_ally_fight_dist &&
+                (eu->unit.primary_trigger > 0.2f || eu->object.shield_vitality < 0.72f))
+            {
+                best_ally_fight_dist = dist;
+                ally_fight_pos = epos;
+                has_ally_fight = true;
+            }
+            continue;
+        }
+        if (dist < enemy_area_dist) {
+            enemy_area_dist = dist;
+            enemy_area_pos = epos;
+            has_enemy_area = true;
+        }
+        // What the motion tracker shows of them, on the ticks the bot glances at it.
+        real_point3d dot = epos;
+        bool on_tracker = (radar_read && bot_radar_shows(other->unit_index, my_pos, radar_range, radar_always, &dot));
+
+        // Seeing them: near enough, in front of the bot, and nothing in between.
+        bool in_view = false;
+        do {
+            if (dist > 38.0f) // ~115m max visual acquisition
+                break;
+            // Respect active camouflage beyond close range unless they're firing.
+            bool cloaked = (eu->unit.unit_flags & (1UL << _unit_flag_active_camouflage)) != 0;
+            if (cloaked && dist > 3.5f && eu->unit.primary_trigger < 0.1f)
+                break;
+            // About 165 degrees of view. The one exception is whoever the bot is fighting at close quarters: when
+            // they jump over it or run round its back it knows where they went and follows them round.
+            float to_yaw = wrap_yaw(atan2f(epos.y - my_pos.y, epos.x - my_pos.x));
+            float yaw_err = fabsf(angle_diff(brain.yaw, to_yaw));
+            bool keeps_track = (dist <= 6.2f && (other_handle == brain.target_player_index ||
+                (other_handle == brain.recent_target_player_index && now_tick - brain.target_lost_tick <= 30)));
+            if (!keeps_track && yaw_err > 1.45f)
+                break;
+            real_point3d e_chest = epos;
+            e_chest.z += 0.44f;
+            if (!bot_has_los(my_eye, e_chest, me->unit_index, other->unit_index))
+                break;
+            in_view = true;
+        } while (0);
+        if (!in_view) {
+            // Not seen, but a dot on the tracker: the nearest such is the one the bot minds (and it keeps to the
+            // dot it is already minding unless another is a good deal nearer).
+            if (on_tracker && !(other_handle == brain.radar_ignore_player && now_tick < brain.radar_ignore_until_tick)) {
+                radar_dots++;
+                float d2 = (dot.x - my_pos.x) * (dot.x - my_pos.x) + (dot.y - my_pos.y) * (dot.y - my_pos.y);
+                float rank = (other_handle == brain.radar_player) ? d2 * 0.6f : d2;
+                if (rank < radar_best_d2) {
+                    radar_best_d2 = rank;
+                    radar_best_handle = other_handle;
+                    radar_best_pos = dot;
+                }
+            }
+            continue;
+        }
+
+        enemies_visible_count++;
+
+        // Threat score, lower is higher priority: closer first. The enemy already being fought counts as much
+        // closer than they are, more so when their shield is nearly gone, so a bot finishes what it started
+        // instead of turning to each new face. Whoever is shooting the bot also counts as closer.
+        float score = dist;
+        bool is_current = (other_handle == brain.target_player_index);
+        bool weak = (eu->object.shield_vitality <= 0.30f);
+        if (is_current)
+            score *= weak ? 0.28f : 0.45f;
+        else if (weak)
+            score *= 0.80f;
+        if ((other_handle & 0xFFFF) == brain.last_attacker_abs && now_tick - brain.last_damage_tick <= 60)
+            score *= 0.75f;
+        if (is_current) {
+            cur_target_unit_index = other->unit_index;
+            cur_target_unit = eu;
+            cur_target_dist = dist;
+        }
+        if (score < best_enemy_score) {
+            best_enemy_score = score;
+            best_enemy_handle = other_handle;
+            best_enemy_unit_index = other->unit_index;
+            best_enemy_unit = eu;
+            best_enemy_dist = dist;
+        }
+    }
+
+    // ---- Motion tracker: what the glance showed, and what to make of it ----
+    if (radar_read) {
+        brain.radar_next_read_tick = now_tick +
+            (best_enemy_unit ? 24 + (long)(bot_rand() % 26u) : 7 + (long)(bot_rand() % 9u));
+        if (radar_best_handle != NONE) {
+            if (brain.radar_player != radar_best_handle) {
+                brain.radar_player = radar_best_handle;
+                brain.radar_first_tick = now_tick;
+                brain.radar_level = 0;
+                brain.radar_clear_looks = 0;
+                brain.radar_node = -1;
+                brain.radar_face = false;
+                brain.radar_hunting = false;
+                float d = sqrtf((radar_best_pos.x - my_pos.x) * (radar_best_pos.x - my_pos.x) +
+                    (radar_best_pos.y - my_pos.y) * (radar_best_pos.y - my_pos.y));
+                tele_event(now_tick, player_absolute_index, "radar", (long)(d * 100.0f), radar_dots);
+            }
+            brain.radar_seen_tick = now_tick;
+            brain.radar_pos.x = radar_best_pos.x;
+            brain.radar_pos.y = radar_best_pos.y;
+            brain.radar_pos.z = my_pos.z;
+        }
+    }
+    if (brain.radar_player != NONE && now_tick - brain.radar_seen_tick > k_bot_radar_memory)
+        brain.radar_player = NONE; // the dot went out a while ago
+    if (radar_read && brain.radar_player != NONE) {
+        float rdx = brain.radar_pos.x - my_pos.x, rdy = brain.radar_pos.y - my_pos.y;
+        float rd = sqrtf(rdx * rdx + rdy * rdy);
+        // Turning to face a dot is worth it when there is some open space that way, not with a wall in the bot's face.
+        brain.radar_face = false;
+        if (rd > 0.6f) {
+            float look = rd < 2.0f ? rd : 2.0f;
+            real_vector3d toward = { rdx / rd * look, rdy / rd * look, 0.0f };
+            brain.radar_face = !bot_ray_static(my_eye, toward, 0);
+        }
+        bool was_level = (brain.radar_level == 0);
+        if (brain.radar_level == 0) {
+            // Looking straight at where the dot is, a clear view of the spot, and nobody on it: they are on another
+            // floor. (Two glances running, so that it is not a matter of having only just turned.)
+            real_point3d spot = { brain.radar_pos.x, brain.radar_pos.y, my_pos.z + 0.44f };
+            bool looking = (rd <= 0.6f || fabsf(angle_diff(brain.yaw, atan2f(rdy, rdx))) < 0.45f);
+            if (looking && (rd <= 0.6f || bot_has_los(my_eye, spot, me->unit_index, NONE))) {
+                if (++brain.radar_clear_looks >= 2)
+                    brain.radar_level = 1;
+            } else {
+                brain.radar_clear_looks = 0;
+            }
+        }
+        // The waypoint to look from is kept until the dot has moved well away from it (or turned out to be on another
+        // floor): picking the nearest one afresh at every glance sends the bot to and fro as the dot crosses a wall.
+        bool node_ok = (was_level == (brain.radar_level == 0) && brain.radar_node >= 0 && brain.radar_node < g_nav.count &&
+            vec_dist_2d(g_nav.nodes[brain.radar_node].pos, brain.radar_pos) < 3.2f);
+        if (!node_ok)
+            brain.radar_node = (g_nav.count > 0) ? bot_radar_node(brain.radar_pos, my_pos.z, brain.radar_level) : -1;
+        bool at_node = (brain.radar_node >= 0 && vec_dist_2d(my_pos, g_nav.nodes[brain.radar_node].pos) < 1.3f &&
+            fabsf(my_pos.z - g_nav.nodes[brain.radar_node].pos.z) < 1.0f);
+        bool give_up = (now_tick - brain.radar_first_tick > 300);
+        if (brain.radar_level == 0 && at_node && now_tick - brain.radar_first_tick > 20) {
+            // Gone to where the dot is and nobody there either.
+            brain.radar_level = 1;
+            brain.radar_node = (g_nav.count > 0) ? bot_radar_node(brain.radar_pos, my_pos.z, 1) : -1;
+            at_node = false;
+        }
+        if (was_level && brain.radar_level == 1)
+            tele_event(now_tick, player_absolute_index, "rfloor", (long)(rd * 100.0f), brain.radar_node);
+        if (brain.radar_level == 1 && (brain.radar_node < 0 || at_node))
+            give_up = true; // nowhere else to look, or looked there too
+        if (give_up) {
+            tele_event(now_tick, player_absolute_index, "rgiveup", (long)(rd * 100.0f),
+                (long)(now_tick - brain.radar_first_tick));
+            brain.radar_ignore_player = brain.radar_player;
+            brain.radar_ignore_until_tick = now_tick + 150;
+            brain.radar_player = NONE;
+        }
+    }
+
+    // Committed to a target for the first two seconds: only losing sight of them changes it.
+    if (cur_target_unit && best_enemy_handle != brain.target_player_index &&
+        now_tick - brain.target_commit_tick < 60)
+    {
+        best_enemy_handle = brain.target_player_index;
+        best_enemy_unit_index = cur_target_unit_index;
+        best_enemy_unit = cur_target_unit;
+        best_enemy_dist = cur_target_dist;
+    }
+
+    // The enemy being fought has just gone out of sight (ducked behind something, jumped down): a player goes
+    // after them, more so when they are nearly dead, rather than turning at once to the next face in view. Someone
+    // close, or whoever is shooting the bot, still gets its attention straight away.
+    // (Simulation log: why a bot turned to someone new. 1 the hunt for the old one was over, 2 no hunt as the old
+    // one was not weak or the bot was, 3 hunted a weak one for as long as it does, 4 the new one was shooting the
+    // bot, 5 the new one was close, 7 the old one was still in view.)
+    int switch_why = cur_target_unit ? 7 : 1;
+    {
+        long lost_target = NONE;
+        if (brain.target_player_index != NONE && !cur_target_unit)
+            lost_target = brain.target_player_index;
+        else if (brain.target_player_index == NONE && brain.has_last_known_enemy)
+            lost_target = brain.recent_target_player_index;
+        if (lost_target != NONE && best_enemy_handle != NONE && best_enemy_handle != lost_target &&
+            !bot_ab_off(player_absolute_index, _bot_ab_pursuit))
+        {
+            // A nearly dead enemy is hunted down for a good few seconds by a bot that is in decent shape itself, or
+            // in better shape than they are (both hurt, but they are the one a single shot from dead). Anyone else
+            // who slips out of sight is still given a second and a half to show again before the bot turns to the
+            // next face: players do not flit from target to target each time one passes behind a pillar.
+            bool hunting_weak = (brain.last_known_enemy_weak &&
+                (cur_shield > 0.40f || brain.last_known_enemy_shield < cur_shield - 0.10f));
+            long grace = hunting_weak ? 120 : 45;
+            float too_close = hunting_weak ? 3.5f : 6.0f;
+            bool is_attacker = ((best_enemy_handle & 0xFFFF) == brain.last_attacker_abs &&
+                now_tick - brain.last_damage_tick <= 30);
+            player_datum *quarry = (player_datum *)datum_try_and_get_absolute(players, lost_target & 0xFFFF);
+            bool quarry_alive = (quarry && quarry->unit_index != NONE);
+            switch_why = is_attacker ? 4 : (best_enemy_dist <= too_close) ? 5 : hunting_weak ? 3 : 2;
+            if (quarry_alive && now_tick - brain.target_lost_tick <= grace && !is_attacker && best_enemy_dist > too_close) {
+                best_enemy_handle = NONE;
+                best_enemy_unit_index = NONE;
+                best_enemy_unit = 0;
+                best_enemy_dist = 1e30f;
+            }
+        }
+    }
+
+    if (best_enemy_handle != NONE && best_enemy_unit != 0) {
+        if (brain.target_player_index != best_enemy_handle) {
+            // A new face takes the full reaction time. Picking the same player back up just after they slipped
+            // behind something, or turning onto whoever is shooting the bot, is quicker.
+            bool same_as_before = (best_enemy_handle == brain.recent_target_player_index &&
+                now_tick - brain.target_lost_tick <= 24);
+            bool being_shot = (now_tick < brain.hurt_turn_until_tick);
+            // Someone the tracker had already warned of is half expected.
+            bool expected = (best_enemy_handle == brain.radar_player);
+            if (expected)
+                tele_event(now_tick, player_absolute_index, "rsight", (long)(best_enemy_dist * 100.0f),
+                    (long)(now_tick - brain.radar_first_tick));
+            long head_start = same_as_before ? (skill.reaction_ticks - 2)
+                : ((being_shot || expected) ? skill.reaction_ticks / 2 : 0);
+            if (brain.recent_target_player_index != NONE && best_enemy_handle != brain.recent_target_player_index &&
+                now_tick - brain.target_lost_tick <= 90)
+            {
+                // For the simulation log: what state the enemy being dropped was in (shield %, +1000 when still
+                // in view; -1 when dead).
+                long old_state = -1;
+                player_datum *old_pl = (player_datum *)datum_try_and_get_absolute(players,
+                    brain.recent_target_player_index & 0xFFFF);
+                unit_datum *old_unit = (old_pl && old_pl->unit_index != NONE)
+                    ? (unit_datum *)object_try_and_get_unsafe_and_verify_type(old_pl->unit_index, _object_mask_unit) : 0;
+                if (old_unit)
+                    old_state = (long)(old_unit->object.shield_vitality * 100.0f) + (cur_target_unit ? 1000 : 0);
+                tele_event(now_tick, player_absolute_index, "switch", (long)(best_enemy_dist * 100.0f), old_state);
+                tele_event(now_tick, player_absolute_index, "swhy", switch_why,
+                    (long)(cur_shield * 100.0f) + 1000 * (long)(now_tick - brain.target_lost_tick));
+            }
+            brain.target_player_index = best_enemy_handle;
+            brain.recent_target_player_index = best_enemy_handle;
+            brain.target_spotted_tick = now_tick - head_start;
+            brain.target_commit_tick = now_tick;
+            brain.track_count = 0;
+        }
+        brain.track_head = (brain.track_head + 1) % BOT_TRACK_HISTORY;
+        brain.track_pos[brain.track_head] = best_enemy_unit->object.position;
+        brain.track_vel[brain.track_head] = best_enemy_unit->object.linear_velocity;
+        if (brain.track_count < BOT_TRACK_HISTORY)
+            brain.track_count++;
+        brain.last_known_enemy_pos = best_enemy_unit->object.position;
+        brain.last_known_enemy_vel = best_enemy_unit->object.linear_velocity;
+        brain.last_known_enemy_weak = (best_enemy_unit->object.shield_vitality <= 0.35f);
+        brain.last_known_enemy_shield = best_enemy_unit->object.shield_vitality;
+        brain.has_last_known_enemy = true;
+        brain.flushed_last_known = false;
+        brain.target_lost_tick = now_tick;
+        brain.threat_pos = best_enemy_unit->object.position;
+        if (brain.radar_player == best_enemy_handle)
+            brain.radar_player = NONE; // in plain sight now: no dot to mind
+    } else {
+        if (brain.target_player_index != NONE) {
+            // Lost them: a look at the tracker is the first thing a player does.
+            if (brain.radar_next_read_tick > now_tick + 5)
+                brain.radar_next_read_tick = now_tick + 5;
+            // Just lost sight of them: go after them, for longer when they were nearly dead.
+            brain.chase_until_tick = now_tick + (brain.last_known_enemy_weak ? 270 : 150);
+            brain.chase_stage = 0;
+            brain.chase_pos = brain.last_known_enemy_pos;
+        }
+        brain.target_player_index = NONE;
+        if (brain.has_last_known_enemy) {
+            bool give_up = (now_tick >= brain.chase_until_tick);
+            if (!give_up && brain.recent_target_player_index != NONE) {
+                // Whoever the bot was after has died (to it or to someone else): nothing left to chase.
+                player_datum *quarry = (player_datum *)datum_try_and_get_absolute(players,
+                    brain.recent_target_player_index & 0xFFFF);
+                if (!quarry || quarry->unit_index == NONE)
+                    give_up = true;
+            }
+            if (give_up)
+                brain.has_last_known_enemy = false;
+        }
+    }
+    bool enemy_weak = (best_enemy_unit && best_enemy_unit->object.shield_vitality <= 0.25f);
+    if (!best_enemy_unit && now_tick - brain.target_lost_tick > 60)
+        brain.fight_spot_node = -1; // the fight is over: so is the plan to shoot from that spot
+
+    // ---- 2. Staying alive: break off a losing fight and get behind cover ----
+    bool retreating = (now_tick < brain.retreat_until_tick);
+    bool know_threat = (brain.threat_pos.x != 0.0f || brain.threat_pos.y != 0.0f);
+    if (!retreating && !holding_melee_only && !in_vehicle && know_threat && now_tick >= brain.cover_check_tick &&
+        now_tick - brain.retreat_started_tick > 240 && !bot_ab_off(player_absolute_index, _bot_ab_retreat))
+    {
+        bool threatened = (best_enemy_unit != 0 || recently_hit);
+        float enemy_shield = best_enemy_unit ? best_enemy_unit->object.shield_vitality : 1.0f;
+        // Both players one shot from dead and close: backing off just hands over the kill, so finish it.
+        bool finish_it = (best_enemy_unit && enemy_shield <= 0.20f && best_enemy_dist < 7.0f);
+        // Losing: shield mostly gone while theirs is well ahead, or more than one enemy on the bot, or being hit by
+        // someone it cannot see.
+        bool losing = (cur_shield <= 0.65f &&
+            (enemy_shield >= cur_shield + 0.20f || enemies_visible_count >= 2 || !best_enemy_unit));
+        // Ahead in a one-on-one (their shield is the lower): see it through.
+        bool winning = (best_enemy_unit != 0 && enemies_visible_count <= 1 && enemy_shield < cur_shield - 0.05f);
+        if (threatened && !finish_it && !winning && (losing || cur_shield <= 0.25f)) {
+            // Only worth running when there is somewhere close to run to; otherwise fight on and look again.
+            int from_node = nav_find_nearest_reachable(my_pos, me->unit_index);
+            real_point3d cover_pos = my_pos;
+            int cover_node = -1;
+            if (find_cover_position(my_pos, brain.threat_pos, from_node, -1, &cover_pos, &cover_node)) {
+                brain.retreat_until_tick = now_tick + 300;
+                brain.retreat_started_tick = now_tick;
+                brain.cover_repicks = 0;
+                brain.cover_tried[0] = brain.cover_tried[1] = brain.cover_tried[2] = brain.cover_tried[3] = 0;
+                brain.cover_pos = cover_pos;
+                brain.cover_node = cover_node;
+                brain.has_cover = true;
+                brain.cover_check_tick = now_tick + 15;
+                brain.route_tick = 0;
+                brain.hold_until_tick = 0;
+                brain.hold_on_arrival = false;
+                brain.cover_nade_pending = true;
+                retreating = true;
+                tele_event(now_tick, player_absolute_index, "retreat", (long)(cur_shield * 100.0f),
+                    (long)(vec_dist_2d(my_pos, cover_pos) * 100.0f));
+            } else {
+                brain.cover_check_tick = now_tick + 20;
+            }
+        }
+    }
+    if (retreating) {
+        if (cur_shield >= 0.75f) {
+            brain.retreat_until_tick = now_tick;
+            retreating = false;
+            tele_event(now_tick, player_absolute_index, "recovered", now_tick - brain.retreat_started_tick, 0);
+        } else if (now_tick >= brain.cover_check_tick) {
+            brain.cover_check_tick = now_tick + 15;
+            // Standing in the chosen cover and still being looked at: it is not cover.
+            bool exposed = (brain.has_cover && best_enemy_unit != 0 && vec_dist_2d(my_pos, brain.cover_pos) < 1.3f);
+            if (!brain.has_cover || exposed) {
+                int from_node = nav_find_nearest_reachable(my_pos, me->unit_index);
+                real_point3d cover_pos = my_pos;
+                int cover_node = -1;
+                // Four spots that did not work out and the bot stops running from one to the next.
+                if (brain.cover_node >= 0)
+                    brain.cover_tried[brain.cover_repicks & 3] = (short)(brain.cover_node + 1);
+                if (++brain.cover_repicks <= 4 && find_cover_position(my_pos, brain.threat_pos, from_node, exposed ? brain.cover_node : -1,
+                        &cover_pos, &cover_node, brain.cover_tried))
+                {
+                    brain.cover_pos = cover_pos;
+                    brain.cover_node = cover_node;
+                    brain.has_cover = true;
+                    brain.route_tick = 0;
+                } else {
+                    // Nowhere left to hide: stand and fight.
+                    brain.retreat_until_tick = now_tick;
+                    retreating = false;
+                    tele_event(now_tick, player_absolute_index, "no_cover", 0, 0);
+                }
+            }
+        }
+    }
+    // Caught in the open at the cover spot by someone who can see the bot: fight (and look for better cover)
+    // rather than stand there.
+    bool running_to_cover = (retreating && brain.has_cover &&
+        !(best_enemy_unit != 0 && vec_dist_2d(my_pos, brain.cover_pos) < 1.0f));
+
+    // ---- 3. Where to go ----
+    real_point3d obj_pos = my_pos;
+    bool obj_high_priority = false;
+    bool have_objective = find_objective_point(my_player_index, me, my_pos, &obj_pos, &obj_high_priority);
+    real_point3d pickup_pos = my_pos;
+    bool want_pickup = false;
+    if (!best_enemy_unit && !retreating && (primary_empty || bot_rand_float() < skill.pickup_desire * 0.06f)) {
+        if (find_nearby_weapon_pickup(my_pos, primary_empty ? 15.0f : 5.5f, &pickup_pos))
+            want_pickup = true;
+    }
+
+    // Hunting an enemy who got out of sight: first to where they were last seen, then on the way they were going.
+    bool chasing = false;
+    if (!best_enemy_unit && !retreating && brain.has_last_known_enemy) {
+        if (vec_dist_2d(my_pos, brain.chase_pos) < 1.3f) {
+            float vx = brain.last_known_enemy_vel.i, vy = brain.last_known_enemy_vel.j;
+            float vlen = sqrtf(vx * vx + vy * vy);
+            if (brain.chase_stage == 0 && vlen > 0.6f && g_nav.count > 0) {
+                real_point3d ahead = { brain.last_known_enemy_pos.x + vx / vlen * 5.0f,
+                    brain.last_known_enemy_pos.y + vy / vlen * 5.0f, brain.last_known_enemy_pos.z };
+                int n = nav_find_nearest(ahead);
+                if (n >= 0 && vec_dist_2d(g_nav.nodes[n].pos, ahead) < 4.0f &&
+                    vec_dist_2d(g_nav.nodes[n].pos, my_pos) > 1.5f)
+                {
+                    brain.chase_pos = g_nav.nodes[n].pos;
+                    brain.chase_stage = 1;
+                    chasing = true;
+                } else {
+                    brain.has_last_known_enemy = false;
+                }
+            } else {
+                brain.has_last_known_enemy = false;
+            }
+        } else {
+            chasing = true;
+        }
+    }
+
+    real_point3d action_pos = my_pos;
+    // On the way to a position it means to hold, or holding one: gunfire elsewhere does not pull the bot off it.
+    bool committed_to_spot =
+        (brain.hold_on_arrival && brain.goal_node >= 0 && brain.goal_node < g_nav.count &&
+            now_tick - brain.path_recalc_tick < 450) ||
+        (now_tick < brain.hold_until_tick && brain.hold_node >= 0 && brain.hold_node < g_nav.count);
+    if (now_tick < brain.no_route_until_tick)
+        has_ally_fight = false;
+    bool has_action_spot = (!best_enemy_unit && !chasing && !committed_to_spot &&
+        now_tick >= brain.no_route_until_tick &&
+        find_nearest_action_spot(my_pos, player_absolute_index, now_tick, 28.0f, &action_pos));
+
+    // A dot on the tracker and nobody in sight: go and find them, unless the bot is hurt (then it only keeps an
+    // eye that way) or is holding a position (then it turns to face them and waits).
+    // Not every dot is run down. One at the edge of the tracker is someone to keep in mind; how near it has to come
+    // before the bot drops what it was doing depends on the bot (a roamer goes for nearly any, a bot that likes its
+    // positions only for one that is close). The enemy it was just fighting it follows whatever the distance. Once
+    // set off it sees it through.
+    bool radar_hunt = false;
+    if (brain.radar_player != NONE && !best_enemy_unit && !committed_to_spot && !retreating && cur_shield > 0.5f &&
+        brain.radar_node >= 0 && brain.radar_node < g_nav.count && now_tick >= brain.no_route_until_tick)
+    {
+        float reach = 3.6f + 4.6f * (1.0f - brain.positional);
+        if (!brain.radar_hunting && (vec_dist_2d(my_pos, brain.radar_pos) < reach ||
+            (brain.has_last_known_enemy && brain.radar_player == brain.recent_target_player_index)))
+        {
+            brain.radar_hunting = true;
+            tele_event(now_tick, player_absolute_index, "rhunt", (long)(vec_dist_2d(my_pos, brain.radar_pos) * 100.0f),
+                brain.radar_level);
+        }
+        radar_hunt = brain.radar_hunting;
+    }
+
+    bool likes_high_ground = !bot_ab_off(player_absolute_index, _bot_ab_high_ground);
+    real_point3d nav_target = my_pos;
+    bool has_nav_target = false;
+    bool holding = false;
+    bool to_fight_spot = false; // heading for higher ground to fight from
+    bool approach_by_route = false; // closing in on an enemy by the way round, not straight at them
+    int mode = _bot_mode_roam;
+
+    if (running_to_cover) {
+        nav_target = brain.cover_pos;
+        has_nav_target = true;
+        mode = _bot_mode_retreat;
+    } else if (best_enemy_unit) {
+        nav_target = best_enemy_unit->object.position;
+        has_nav_target = true;
+        mode = retreating ? _bot_mode_retreat : _bot_mode_engage;
+        // In a fight at some range, look for higher ground a few steps away with a view of the enemy, go up to
+        // it and shoot from there. Bots that like positions do this more; nobody does it instead of finishing a
+        // weak enemy or in a point-blank scrap.
+        bool want_spot = (!retreating && !holding_melee_only && !in_vehicle && g_nav.vantage_ready && likes_high_ground &&
+            best_enemy_dist > 4.5f && !enemy_weak && now_tick >= brain.hold_until_tick);
+        if (!want_spot) {
+            brain.fight_spot_node = -1;
+        } else if (now_tick >= brain.fight_spot_check_tick) {
+            brain.fight_spot_check_tick = now_tick + 30;
+            int prev_spot = brain.fight_spot_node;
+            // Already on the way up to a spot: see it through, for as long as it is still above the enemy and the
+            // bot has not been at it for ages. (Thinking again every second, it kept changing its mind halfway up
+            // and hardly ever got anywhere.)
+            bool on_the_way = (prev_spot >= 0 && prev_spot < g_nav.count &&
+                g_nav.nodes[prev_spot].pos.z > best_enemy_unit->object.position.z + 0.4f);
+            if (on_the_way && now_tick - brain.fight_spot_since_tick >= 210) {
+                // Not getting there: give it a rest.
+                brain.fight_spot_node = -1;
+                brain.fight_spot_check_tick = now_tick + 120;
+            } else if (!on_the_way) {
+                brain.fight_spot_node = -1;
+                // On the way to a position that is now close: carry on up to it and fight from there.
+                if (brain.hold_on_arrival && brain.goal_node >= 0 && brain.goal_node < g_nav.count &&
+                    vec_dist_2d(my_pos, g_nav.nodes[brain.goal_node].pos) < 8.0f &&
+                    g_nav.nodes[brain.goal_node].pos.z > best_enemy_unit->object.position.z + 0.5f)
+                {
+                    brain.fight_spot_node = brain.goal_node;
+                    brain.route_tick = 0;
+                } else if (bot_rand_float() < 0.35f + 0.65f * brain.positional) {
+                    brain.fight_spot_node = find_fight_spot(my_pos, best_enemy_unit->object.position,
+                        nav_find_nearest_reachable(my_pos, me->unit_index), player_absolute_index, now_tick);
+                    brain.route_tick = 0;
+                }
+                if (brain.fight_spot_node >= 0)
+                    brain.fight_spot_since_tick = now_tick;
+            }
+        }
+        if (brain.fight_spot_node >= 0 && brain.fight_spot_node < g_nav.count) {
+            const real_point3d &fp = g_nav.nodes[brain.fight_spot_node].pos;
+            if (vec_dist_2d(my_pos, fp) < 1.0f && fabsf(my_pos.z - fp.z) < 0.8f) {
+                // Up there: hold it for the rest of this fight and a while after.
+                brain.hold_node = brain.fight_spot_node;
+                brain.hold_until_tick = now_tick + 300 + (long)(bot_rand() % 240u);
+                brain.hold_spot = fp;
+                brain.hold_shift_tick = now_tick + 60;
+                brain.watch_next_tick = 0;
+                tele_event(now_tick, player_absolute_index, "perch", brain.fight_spot_node,
+                    (long)((fp.z - best_enemy_unit->object.position.z) * 100.0f));
+                brain.fight_spot_node = -1;
+            } else {
+                nav_target = fp;
+                to_fight_spot = true;
+            }
+        }
+        // Too far off to do much with this weapon, or on another level, or the straight way is off a ledge: close
+        // in by the route there (the stairs, the ramp, the way round) while shooting, not by walking at them into
+        // a wall or up to an edge and standing there.
+        if (!to_fight_spot && !retreating && !in_vehicle && g_nav.count > 0 &&
+            now_tick >= brain.approach_blocked_until_tick)
+        {
+            float reach = wep_reach;
+            float dz = my_pos.z - best_enemy_unit->object.position.z;
+            bool keeping_height = (dz > 0.7f && best_enemy_dist < reach);
+            bool keeping_spot = (now_tick < brain.hold_until_tick && brain.hold_node >= 0 && best_enemy_dist < reach);
+            float ideal = wep_ideal;
+            bool wants_closer = holding_melee_only ||
+                (enemy_weak && cur_shield > 0.35f && best_enemy_dist < 14.0f) ||
+                (best_enemy_dist > ideal + 1.8f && !keeping_height && !keeping_spot);
+            if (wants_closer && (now_tick - brain.approach_check_tick >= 45 || now_tick < brain.approach_check_tick)) {
+                // A second and a half of trying and no nearer: walking at them is not working (a wall, a railing,
+                // a level in between). Go round.
+                if (now_tick - brain.approach_check_tick < 60 && best_enemy_dist > 5.0f &&
+                    best_enemy_dist > brain.approach_check_dist - 0.6f)
+                {
+                    brain.approach_route_until_tick = now_tick + 150;
+                }
+                brain.approach_check_tick = now_tick;
+                brain.approach_check_dist = best_enemy_dist;
+            }
+            approach_by_route = wants_closer && (fabsf(dz) > 1.2f || now_tick < brain.approach_route_until_tick);
+        }
+    } else if (primary_empty && want_pickup) {
+        nav_target = pickup_pos;
+        has_nav_target = true;
+    } else if (have_objective && vec_dist_2d(my_pos, obj_pos) > 1.2f) {
+        nav_target = obj_pos;
+        has_nav_target = true;
+    } else if (radar_hunt) {
+        nav_target = g_nav.nodes[brain.radar_node].pos;
+        has_nav_target = true;
+        mode = _bot_mode_chase;
+        if (brain.has_last_known_enemy && brain.radar_player == brain.recent_target_player_index) {
+            // The one who got away, still showing on the tracker: that is where they are now.
+            brain.chase_pos = nav_target;
+            brain.chase_stage = 1;
+        }
+    } else if (chasing) {
+        nav_target = brain.chase_pos;
+        has_nav_target = true;
+        mode = _bot_mode_chase;
+        // On the way up to a spot to shoot from when they ducked out of sight: carry on up for a couple of seconds
+        // (the view from there is the point) rather than turning round at once and back again when they reappear.
+        if (brain.fight_spot_node >= 0 && brain.fight_spot_node < g_nav.count && !brain.last_known_enemy_weak)
+            nav_target = g_nav.nodes[brain.fight_spot_node].pos;
+    } else if (has_ally_fight) {
+        nav_target = ally_fight_pos;
+        has_nav_target = true;
+    } else if (has_action_spot) {
+        // Gravitate toward audible gunfire & active fights instead of wandering empty map corners! A bot that
+        // likes positions first looks for high ground overlooking the fight and goes there to shoot from; the
+        // rest (and everyone, when there is no such spot) run in.
+        nav_target = action_pos;
+        has_nav_target = true;
+        if (!in_vehicle && g_nav.vantage_ready && likes_high_ground && now_tick >= brain.overlook_check_tick) {
+            brain.overlook_check_tick = now_tick + 150;
+            if (bot_rand_float() < brain.positional) {
+                int spot = find_overlook(my_pos, action_pos, player_absolute_index, now_tick);
+                if (spot >= 0) {
+                    brain.goal_node = spot;
+                    brain.hold_on_arrival = true;
+                    brain.path_recalc_tick = now_tick;
+                    brain.route_tick = 0;
+                    nav_target = g_nav.nodes[spot].pos;
+                    tele_event(now_tick, player_absolute_index, "overlook", spot,
+                        (long)(g_nav.nodes[spot].vantage * 100.0f));
+                }
+            }
+        }
+    } else if (want_pickup) {
+        nav_target = pickup_pos;
+        has_nav_target = true;
+    } else if (g_nav.count > 0) {
+        // Nothing to chase. Either hold the position the bot came here to hold, or travel to the next one.
+        // A destination is kept until the bot gets there. Destinations are well-connected junctions, weapon
+        // spawns and, more so for bots that like to play positions, high ground with long sightlines; they lean
+        // toward the part of the map the enemy is in, and away from spots another bot has already taken.
+        if (now_tick < brain.hold_until_tick && brain.hold_node >= 0 && brain.hold_node < g_nav.count) {
+            holding = true;
+            if (now_tick >= brain.hold_shift_tick) {
+                // Shift about within a step of the spot every few seconds, the way a player holding a position
+                // does, staying on the same footing: a clear line from the waypoint and floor under the new spot.
+                brain.hold_shift_tick = now_tick + 60 + (long)(bot_rand() % 90u);
+                const real_point3d &hp = g_nav.nodes[brain.hold_node].pos;
+                real_point3d cand = { hp.x + bot_rand_signed() * 0.9f, hp.y + bot_rand_signed() * 0.9f, hp.z };
+                real_point3d from = { hp.x, hp.y, hp.z + 0.45f };
+                real_vector3d across = { cand.x - hp.x, cand.y - hp.y, 0.0f };
+                real_point3d above = { cand.x, cand.y, cand.z + 0.40f };
+                real_vector3d down = { 0.0f, 0.0f, -0.90f };
+                brain.hold_spot = (!bot_ray_static(from, across, 0) && bot_ray_static(above, down, 0)) ? cand : hp;
+            }
+            nav_target = brain.hold_spot;
+            has_nav_target = true;
+            mode = _bot_mode_hold;
+        } else {
+            bool arrived = (brain.goal_node >= 0 && brain.goal_node < g_nav.count &&
+                vec_dist_2d(my_pos, g_nav.nodes[brain.goal_node].pos) < 1.8f &&
+                fabsf(my_pos.z - g_nav.nodes[brain.goal_node].pos.z) < 1.0f);
+            if (arrived && brain.hold_on_arrival) {
+                brain.hold_on_arrival = false;
+                brain.hold_node = brain.goal_node;
+                brain.hold_until_tick = now_tick + 240 + (long)(bot_rand() % 300u); // 8..18 seconds
+                brain.hold_spot = g_nav.nodes[brain.hold_node].pos;
+                brain.hold_shift_tick = now_tick + 45;
+                brain.watch_next_tick = 0;
+                holding = true;
+                mode = _bot_mode_hold;
+                tele_event(now_tick, player_absolute_index, "hold", brain.hold_node,
+                    (long)(g_nav.nodes[brain.hold_node].vantage * 100.0f));
+            } else if (brain.goal_node < 0 || brain.goal_node >= g_nav.count || arrived ||
+                       now_tick - brain.path_recalc_tick > 600)
+            {
+                int best_pick = (int)(bot_rand() % (unsigned int)g_nav.count);
+                float best_patrol_score = -1e9f;
+                for (int tries = 0; tries < 40; tries++) {
+                    int cand = (int)(bot_rand() % (unsigned int)g_nav.count);
+                    const real_point3d &cpos = g_nav.nodes[cand].pos;
+                    float d = vec_dist_2d(my_pos, cpos);
+                    int deg = (int)g_nav.nodes[cand].neighbor_count;
+                    float pscore = (float)(deg > 6 ? 6 : deg) * 1.5f + (g_nav.nodes[cand].kind == 1 ? 2.5f : 0.0f);
+                    if (d < 4.5f) pscore -= 8.0f;
+                    if (deg <= 1) pscore -= 10.0f;
+                    pscore -= d * 0.08f;
+                    if (g_nav.vantage_ready && likes_high_ground)
+                        pscore += g_nav.nodes[cand].vantage * (0.6f + 2.0f * brain.positional);
+                    if (has_enemy_area) {
+                        // Closer to the enemy than the bot is now scores up, farther scores down. Stopping short
+                        // of them is as good as standing on them (position players stop further back), so bots
+                        // arrive from different angles and overlook the enemy rather than run into them.
+                        float de = vec_dist_2d(enemy_area_pos, cpos);
+                        float stand_off = 5.0f + 7.0f * brain.positional;
+                        if (de < stand_off) de = stand_off;
+                        pscore += clampf((enemy_area_dist - de) * 0.8f, -10.0f, 10.0f);
+                    } else if (d > 20.0f) {
+                        pscore -= 2.0f;
+                    }
+                    for (int b = 0; b < 16; b++) {
+                        if (b == player_absolute_index || !g_brains[b].alive)
+                            continue;
+                        if (g_brains[b].goal_node == cand ||
+                            (g_brains[b].hold_node == cand && now_tick < g_brains[b].hold_until_tick))
+                        {
+                            pscore -= 7.0f;
+                        }
+                    }
+                    pscore += bot_rand_float() * 3.0f;
+                    if (pscore > best_patrol_score) {
+                        best_patrol_score = pscore;
+                        best_pick = cand;
+                    }
+                }
+                brain.goal_node = best_pick;
+                brain.path_recalc_tick = now_tick;
+                brain.route_tick = 0;
+                brain.hold_on_arrival = (g_nav.vantage_ready && likes_high_ground &&
+                    g_nav.nodes[best_pick].vantage >= g_nav.vantage_good &&
+                    bot_rand_float() < 0.25f + 0.65f * brain.positional);
+            }
+            if (!holding)
+                nav_target = g_nav.nodes[brain.goal_node].pos;
+            else
+                nav_target = brain.hold_spot;
+            has_nav_target = true;
+        }
+    }
+    brain.mode = mode;
+
+    // Getting to somewhere that cannot be walked to in a straight line (an objective, a fight, the last place an
+    // enemy was seen, cover, a roaming destination): follow the waypoint graph. A route is planned and then
+    // followed waypoint by waypoint; it is planned again when the destination moves to another waypoint, every
+    // couple of seconds, when the stored part of it runs out, or when something else asks (route_tick = 0).
+    bool route_active = ((!best_enemy_unit || running_to_cover || to_fight_spot || approach_by_route) &&
+        has_nav_target && !holding);
+    if (route_active && g_nav.count > 0 && vec_dist(my_pos, nav_target) > 1.5f) {
+        real_point3d from = { my_pos.x, my_pos.y, my_pos.z + 0.48f };
+        // Can the bot walk straight to a point: nothing in the way at body width, floor all the way?
+        auto walkable_to = [&](const real_point3d &q, float max_drop) -> bool {
+            real_vector3d to = { q.x - from.x, q.y - from.y, q.z + 0.48f - from.z };
+            float tl = sqrtf(to.i * to.i + to.j * to.j);
+            if (tl < 0.05f)
+                return true;
+            float sx = -to.j / tl * 0.26f, sy = to.i / tl * 0.26f;
+            real_point3d fl = { from.x + sx, from.y + sy, from.z };
+            real_point3d fr = { from.x - sx, from.y - sy, from.z };
+            return !bot_ray_solid(from, to, me->unit_index, 0) && !bot_ray_solid(fl, to, me->unit_index, 0) &&
+                !bot_ray_solid(fr, to, me->unit_index, 0) && bot_ground_between(my_pos, q, me->unit_index, max_drop);
+        };
+        // The furthest of the next few waypoints of the route that can be walked straight to with no step or drop
+        // on the way: a person walks the line, not waypoint to waypoint. -1 when there is none beyond `first`.
+        auto furthest_walkable = [&](int first, int last) -> int {
+            if (now_tick < brain.no_cut_until_tick)
+                return -1; // just got stuck taking one: something is in the way that cannot be seen
+            for (int k = last; k > first; k--) {
+                bool level = true;
+                real_point3d prev = my_pos;
+                for (int j = first; j <= k && level; j++) {
+                    const real_point3d &q = g_nav.nodes[brain.route_nodes[j]].pos;
+                    level = (fabsf(q.z - prev.z) < 0.12f + 0.35f * vec_dist_2d(q, prev));
+                    prev = q;
+                }
+                if (level && walkable_to(g_nav.nodes[brain.route_nodes[k]].pos, 0.5f))
+                    return k;
+            }
+            return -1;
+        };
+        const float reach = clampf(g_nav.step * 0.4f, 0.45f, 1.0f);
+        int dst_wp = nav_find_nearest(nav_target);
+        // (A stored route of one waypoint numbered -1 means "nothing to follow, walk straight at it".)
+        bool no_route = (brain.route_len == 1 && brain.route_nodes[0] == -1);
+        for (int k = 0; k < brain.route_len && !no_route; k++) {
+            if (brain.route_nodes[k] < 0 || brain.route_nodes[k] >= g_nav.count)
+                brain.route_len = 0;
+        }
+        bool replan = (brain.route_tick == 0 || brain.route_len <= 0 || brain.route_idx >= brain.route_len ||
+            dst_wp != brain.route_goal_node || now_tick - brain.route_tick >= (no_route ? 10 : 60));
+        if (!replan && !no_route && brain.route_idx == brain.route_len - 1 &&
+            brain.route_nodes[brain.route_idx] != dst_wp &&
+            vec_dist_2d(my_pos, g_nav.nodes[brain.route_nodes[brain.route_idx]].pos) < reach &&
+            fabsf(g_nav.nodes[brain.route_nodes[brain.route_idx]].pos.z - my_pos.z) < 1.0f)
+        {
+            replan = true; // walked the stored part of it
+        }
+
+        if (replan) {
+            if (brain.dbg_replan < 250)
+                brain.dbg_replan++;
+            int prev_target = (brain.route_len > 0 && brain.route_idx < brain.route_len)
+                ? brain.route_nodes[brain.route_idx] : -1;
+            int prev_from = brain.route_from_node;
+            brain.route_tick = now_tick;
+            brain.route_len = 0;
+            brain.route_idx = 0;
+            brain.route_goal_node = dst_wp;
+            brain.route_step_node = -1;
+            brain.route_from_node = -1;
+            // Only somewhere close, on the same level and in plain view is walked straight at. Anything else goes by
+            // the graph: a clear line to a far-off spot says nothing about the railings, drops and steps between.
+            float ddx = nav_target.x - my_pos.x, ddy = nav_target.y - my_pos.y;
+            bool walk_straight = (now_tick >= brain.no_cut_until_tick &&
+                ddx * ddx + ddy * ddy < 3.5f * 3.5f && fabsf(nav_target.z - my_pos.z) < 0.7f &&
+                walkable_to(nav_target, 1.7f));
+            int my_wp = walk_straight ? -1 : nav_find_nearest_reachable(my_pos, me->unit_index);
+            if (my_wp >= 0 && dst_wp >= 0) {
+                // Running for cover or after a weak enemy takes the short way; otherwise the raised way.
+                float height_pref = (likes_high_ground && !running_to_cover && mode != _bot_mode_chase)
+                    ? 0.15f + 0.30f * brain.positional : 0.0f;
+                int first = (my_wp == dst_wp) ? my_wp : nav_next_step(my_wp, dst_wp, height_pref);
+                if (first >= 0) {
+                    brain.route_nodes[brain.route_len++] = (short)my_wp;
+                    if (my_wp != dst_wp) {
+                        for (int k = 0; k < g_route_ahead_count && brain.route_len < 12; k++)
+                            brain.route_nodes[brain.route_len++] = (short)g_route_ahead[k];
+                    }
+                    // Where to pick the route up: the waypoint the bot was already heading for if it is still on
+                    // it, otherwise the furthest of the first few that can be walked straight to, otherwise the
+                    // start of it.
+                    int start = -1;
+                    for (int k = 0; k < brain.route_len && k <= 4 && start < 0; k++) {
+                        if (brain.route_nodes[k] == prev_target)
+                            start = k;
+                    }
+                    if (start < 0)
+                        start = furthest_walkable(0, brain.route_len - 1 < 3 ? brain.route_len - 1 : 3);
+                    // Part of the way along the first link already (on the steps, on the ramp): carry on along it
+                    // rather than going back to where it starts.
+                    bool on_first_link = false;
+                    if (start < 0 && brain.route_len >= 2) {
+                        const real_point3d &la = g_nav.nodes[brain.route_nodes[0]].pos;
+                        const real_point3d &lb = g_nav.nodes[brain.route_nodes[1]].pos;
+                        float abx = lb.x - la.x, aby = lb.y - la.y;
+                        float ab2 = abx * abx + aby * aby;
+                        if (ab2 > 0.01f) {
+                            float lt = ((my_pos.x - la.x) * abx + (my_pos.y - la.y) * aby) / ab2;
+                            float px = la.x + abx * lt - my_pos.x, py = la.y + aby * lt - my_pos.y;
+                            float pz = la.z + (lb.z - la.z) * lt;
+                            if (lt > 0.15f && lt < 1.0f && px * px + py * py < 0.6f * 0.6f && fabsf(pz - my_pos.z) < 0.7f) {
+                                start = 1;
+                                on_first_link = true;
+                            }
+                        }
+                    }
+                    if (start < 0)
+                        start = 0;
+                    brain.route_idx = start;
+                    if (on_first_link)
+                        brain.route_from_node = brain.route_nodes[0];
+                    // Still on the same leg as before: remember where it started (a leg a bot keeps getting
+                    // stuck on is taken out of the graph).
+                    if (start > 0 && brain.route_nodes[start] == prev_target && brain.route_nodes[start - 1] == prev_from)
+                        brain.route_from_node = prev_from;
+                } else {
+                    // No way there along the graph from this waypoint: the bot is somewhere the graph does not
+                    // lead out of (it jumped or fell onto something). Make for the nearest waypoint that does
+                    // have a way there, as a player would hop down; failing that a roaming bot picks somewhere
+                    // else to go, a hunting bot gives up the hunt, one running for cover looks for other cover.
+                    int exit_node = -1;
+                    int near_node[8];
+                    float near_d2[8];
+                    int near_count = 0;
+                    for (int i = 0; i < g_nav.count; i++) {
+                        float d2 = vec_dist_sq(my_pos, g_nav.nodes[i].pos);
+                        if (i == my_wp || d2 >= 8.0f * 8.0f || g_nav.nodes[i].pos.z > my_pos.z + 0.6f ||
+                            g_nav.nodes[i].kind == 5)
+                        {
+                            continue;
+                        }
+                        int k = near_count < 8 ? near_count : 7;
+                        if (near_count == 8 && d2 >= near_d2[7])
+                            continue;
+                        while (k > 0 && near_d2[k - 1] > d2) {
+                            near_d2[k] = near_d2[k - 1];
+                            near_node[k] = near_node[k - 1];
+                            k--;
+                        }
+                        near_d2[k] = d2;
+                        near_node[k] = i;
+                        if (near_count < 8)
+                            near_count++;
+                    }
+                    for (int k = 0; k < near_count && exit_node < 0; k++) {
+                        if (near_node[k] == dst_wp || nav_next_step(near_node[k], dst_wp) >= 0)
+                            exit_node = near_node[k];
+                    }
+                    if (exit_node >= 0) {
+                        brain.route_nodes[0] = (short)exit_node;
+                        brain.route_len = 1;
+                    } else if (mode == _bot_mode_roam) {
+                        brain.goal_node = -1;
+                    } else if (mode == _bot_mode_chase && radar_hunt) {
+                        // No way to where the dot is.
+                        brain.radar_ignore_player = brain.radar_player;
+                        brain.radar_ignore_until_tick = now_tick + 150;
+                        brain.radar_player = NONE;
+                    } else if (mode == _bot_mode_chase) {
+                        brain.has_last_known_enemy = false;
+                    } else if (running_to_cover) {
+                        brain.has_cover = false;
+                    } else if (approach_by_route) {
+                        brain.approach_blocked_until_tick = now_tick + 90;
+                    } else if (to_fight_spot) {
+                        brain.fight_spot_node = -1;
+                    }
+                    // Drawn there by the sound of a fight: leave it be for a few seconds.
+                    if (exit_node < 0 && !best_enemy_unit && (has_ally_fight || has_action_spot))
+                        brain.no_route_until_tick = now_tick + 240;
+                }
+            }
+            if (brain.route_len == 0) {
+                // Nothing to follow: remembered as such, so the search is not run again every tick.
+                brain.route_nodes[0] = -1;
+                brain.route_len = 1;
+            }
+        }
+
+        if (brain.route_len > 0 && brain.route_nodes[0] >= 0) {
+            // Reached the waypoint being walked to: on to the next.
+            while (brain.route_idx < brain.route_len - 1) {
+                const real_point3d &cp = g_nav.nodes[brain.route_nodes[brain.route_idx]].pos;
+                // (On its level: walking under a waypoint on the floor above is not reaching it.)
+                if (vec_dist_2d(my_pos, cp) >= reach || fabsf(cp.z - my_pos.z) >= 1.0f)
+                    break;
+                brain.route_from_node = brain.route_nodes[brain.route_idx];
+                brain.route_idx++;
+            }
+            // A few times a second, look further along it for a waypoint that can be walked straight to.
+            if (((now_tick + player_absolute_index) & 3) == 0 && brain.route_idx < brain.route_len - 1) {
+                int last = brain.route_idx + 4 < brain.route_len - 1 ? brain.route_idx + 4 : brain.route_len - 1;
+                int further = furthest_walkable(brain.route_idx, last);
+                if (further > brain.route_idx) {
+                    brain.route_idx = further;
+                    brain.route_from_node = -1;
+                }
+            }
+            int target_node = brain.route_nodes[brain.route_idx];
+            // Standing on the last waypoint, the one nearest the destination: nothing left to follow, so walk at
+            // the destination itself.
+            bool end_of_route = (brain.route_idx == brain.route_len - 1 && target_node == dst_wp &&
+                vec_dist_2d(my_pos, g_nav.nodes[target_node].pos) < 1.2f);
+            brain.route_step_node = end_of_route ? -1 : target_node;
+            // Well below the leg being walked (knocked off it, or fell): the way is planned again from where the
+            // bot is now, rather than walked at from underneath.
+            if (brain.route_step_node >= 0 && now_tick - brain.route_tick > 8) {
+                float leg_z = g_nav.nodes[brain.route_step_node].pos.z;
+                float margin = 1.6f;
+                if (brain.route_from_node >= 0 && brain.route_from_node < g_nav.count) {
+                    margin = 1.3f;
+                    if (g_nav.nodes[brain.route_from_node].pos.z < leg_z)
+                        leg_z = g_nav.nodes[brain.route_from_node].pos.z;
+                }
+                if (my_pos.z < leg_z - margin)
+                    brain.route_tick = 0;
+            }
+        } else {
+            brain.route_step_node = -1;
+        }
+        if (brain.route_step_node >= 0)
+            nav_target = g_nav.nodes[brain.route_step_node].pos;
+        if (brain.route_step_node != brain.dbg_last_step && brain.dbg_retarget < 250)
+            brain.dbg_retarget++;
+        brain.dbg_last_step = brain.route_step_node;
+    } else {
+        brain.route_step_node = -1;
+        brain.route_tick = 0;
+        brain.route_len = 0;
+    }
+    if (approach_by_route && brain.route_step_node < 0 && now_tick < brain.approach_blocked_until_tick)
+        approach_by_route = false;
+
+    // ---- 4. Aiming ----
+    // The bot does nothing about an enemy until its reaction time has passed since first seeing them.
+    bool reaction_ready = (best_enemy_unit != 0 && (now_tick - brain.target_spotted_tick) >= skill.reaction_ticks);
+    if (now_tick >= brain.aim_drift_next_tick) {
+        // Pick a tiny new steady offset every 0.55..1.0s — smooth, natural, never shakes side to side!
+        brain.aim_drift_goal_yaw = bot_rand_signed() * skill.aim_jitter;
+        brain.aim_drift_goal_pitch = bot_rand_signed() * skill.aim_jitter * 0.55f;
+        brain.aim_drift_next_tick = now_tick + 16 + (long)(bot_rand() % 16u);
+    }
+    float drift_lerp = clampf(dt * 3.2f, 0.0f, 1.0f);
+    brain.aim_drift_yaw += (brain.aim_drift_goal_yaw - brain.aim_drift_yaw) * drift_lerp;
+    brain.aim_drift_pitch += (brain.aim_drift_goal_pitch - brain.aim_drift_pitch) * drift_lerp;
+
+    float desired_yaw = brain.yaw;
+    float desired_pitch = 0.0f;
+
+    // Check if we want to look at last_known_enemy_pos to throw a flush grenade!
+    bool wants_cover_flush = false;
+    bool has_grenade = false;
+    s_unit_weapon_set desired_weapons = my_unit->unit.desired_weapon_set;
+    short desired_grenade = my_unit->unit.desired_grenade_index;
+    short desired_zoom = -1;
+    if (desired_grenade < 0 || desired_grenade >= 4 || my_unit->unit.grenade_counts[desired_grenade] <= 0) {
+        short next_g = unit_inventory_next_grenade(me->unit_index, desired_grenade, 1);
+        if (next_g >= 0)
+            desired_grenade = next_g;
+    }
+    has_grenade = (desired_grenade >= 0 && desired_grenade < 4 && my_unit->unit.grenade_counts[desired_grenade] > 0);
+
+    float last_known_dist = brain.has_last_known_enemy ? vec_dist(my_pos, brain.last_known_enemy_pos) : 999.0f;
+    long lost_age = now_tick - brain.target_lost_tick;
+    if (!best_enemy_unit && brain.has_last_known_enemy && !brain.flushed_last_known &&
+        has_grenade && now_tick >= brain.grenade_cooldown_tick &&
+        lost_age >= 5 && lost_age <= 75 &&
+        last_known_dist >= 2.2f && last_known_dist <= 11.5f)
+    {
+        wants_cover_flush = true;
+    }
+
+    bool at_cover = (running_to_cover && vec_dist_2d(my_pos, brain.cover_pos) < 2.0f);
+
+    // Facing a dot on the tracker while on the way somewhere: fine when it is roughly ahead or to the side, or
+    // close. Nobody runs any distance backwards to keep facing a dot well behind them: they look where they are going.
+    bool radar_look_ok = true;
+    if (brain.radar_player != NONE && has_nav_target && !holding) {
+        real_point3d toward = (brain.route_step_node >= 0 && brain.route_step_node < g_nav.count)
+            ? g_nav.nodes[brain.route_step_node].pos : nav_target;
+        float dot_dist = vec_dist_2d(my_pos, brain.radar_pos);
+        if (vec_dist_2d(my_pos, toward) > 0.8f && dot_dist > 3.5f) {
+            float travel_yaw = atan2f(toward.y - my_pos.y, toward.x - my_pos.x);
+            float dot_yaw = atan2f(brain.radar_pos.y - my_pos.y, brain.radar_pos.x - my_pos.x);
+            radar_look_ok = (fabsf(angle_diff(travel_yaw, dot_yaw)) < 1.9f);
+        }
+    }
+
+    if (best_enemy_unit && reaction_ready) {
+        // Aim from a slightly old sighting of the target, carried forward along the way it was moving then. On a
+        // target moving steadily that lands exactly on them. When they reverse a strafe or jump, the bot keeps
+        // aiming where they would have been until its read catches up, and misses for that moment.
+        int delay = skill.track_delay_ticks;
+        if (delay > brain.track_count - 1)
+            delay = brain.track_count - 1;
+        if (delay < 0)
+            delay = 0;
+        int sample = (brain.track_head - delay + BOT_TRACK_HISTORY) % BOT_TRACK_HISTORY;
+        real_point3d aim_pt = brain.track_pos[sample];
+        const real_vector3d &seen_vel = brain.track_vel[sample];
+
+        // Shift aim cleanly to head when enemy shields drop (or high-chest while shields up).
+        bool shields_down = (best_enemy_unit->object.shield_vitality <= 0.10f);
+        float target_z = shields_down ? (0.45f + 0.16f * skill.headshot_skill) : 0.45f;
+        aim_pt.z += target_z;
+
+        // How far ahead to carry the sighting: its age, the time the crosshair takes to settle, and the time this
+        // weapon's shot takes to get there (next to nothing for a Battle Rifle, a lot for a Needler or rocket).
+        float flight = 0.0f;
+        if (primary_weapon && !holding_melee_only) {
+            flight = weapon_estimate_time_to_target(primary_weapon_index, 0, best_enemy_dist);
+            if (!(flight >= 0.0f) || flight > 2.0f)
+                flight = 0.0f; // nonsense from an odd weapon: do not lead
+            if (flight > 0.45f)
+                flight = 0.45f;
+        }
+        float ahead = (float)delay * dt + 0.9f / skill.aim_gain + flight * skill.lead_accuracy;
+        aim_pt.x += seen_vel.i * ahead;
+        aim_pt.y += seen_vel.j * ahead;
+        aim_pt.z += seen_vel.k * ahead * 0.5f;
+
+        float dx = aim_pt.x - my_eye.x;
+        float dy = aim_pt.y - my_eye.y;
+        float dz = aim_pt.z - my_eye.z;
+        float hdist = sqrtf(dx * dx + dy * dy);
+        desired_yaw = wrap_yaw(atan2f(dy, dx) + brain.aim_drift_yaw);
+        desired_pitch = clampf(atan2f(dz, hdist > 0.05f ? hdist : 0.05f) + brain.aim_drift_pitch, -1.35f, 1.35f);
+    } else if (wants_cover_flush) {
+        // Aim toward where the enemy just ducked behind cover/into a container to flush them with a grenade!
+        float dx = brain.last_known_enemy_pos.x - my_eye.x;
+        float dy = brain.last_known_enemy_pos.y - my_eye.y;
+        float dz = (brain.last_known_enemy_pos.z + 0.35f) - my_eye.z;
+        float hdist = sqrtf(dx * dx + dy * dy);
+        desired_yaw = wrap_yaw(atan2f(dy, dx));
+        desired_pitch = clampf(atan2f(dz, hdist > 0.1f ? hdist : 0.1f) + last_known_dist * 0.032f, -1.1f, 1.1f);
+    } else if (now_tick < brain.hurt_turn_until_tick && !running_to_cover) {
+        desired_yaw = brain.hurt_yaw;
+        desired_pitch = 0.0f;
+    } else if (brain.stuck_escape_ticks > 0) {
+        desired_yaw = brain.stuck_escape_yaw;
+        desired_pitch = 0.0f;
+    } else if (brain.radar_player != NONE && brain.radar_level == 0 && brain.radar_face && !best_enemy_unit &&
+               !running_to_cover && radar_look_ok)
+    {
+        // A dot on the tracker, taken to be on this floor: turn to face it. (The tracker gives no height, so level.)
+        desired_yaw = wrap_yaw(atan2f(brain.radar_pos.y - my_pos.y, brain.radar_pos.x - my_pos.x));
+        desired_pitch = 0.0f;
+    } else if (at_cover && !best_enemy_unit) {
+        // Tucked in behind cover: watch the way the danger will come from.
+        desired_yaw = wrap_yaw(atan2f(brain.threat_pos.y - my_pos.y, brain.threat_pos.x - my_pos.x));
+        desired_pitch = 0.0f;
+    } else if (holding && !best_enemy_unit) {
+        // Holding a position: keep watch, mostly toward where the enemy is likely to come from, glancing around.
+        if (now_tick >= brain.watch_next_tick) {
+            brain.watch_next_tick = now_tick + 40 + (long)(bot_rand() % 60u);
+            float base = has_enemy_area
+                ? atan2f(enemy_area_pos.y - my_pos.y, enemy_area_pos.x - my_pos.x)
+                : brain.yaw + bot_rand_signed() * 1.6f;
+            brain.watch_yaw = wrap_yaw(base + bot_rand_signed() * 0.7f);
+        }
+        desired_yaw = brain.watch_yaw;
+        desired_pitch = has_enemy_area
+            ? clampf((enemy_area_pos.z - my_pos.z) / (enemy_area_dist > 2.0f ? enemy_area_dist : 2.0f), -0.5f, 0.3f)
+            : 0.0f;
+    } else if (has_nav_target && !best_enemy_unit) {
+        float dx = nav_target.x - my_pos.x;
+        float dy = nav_target.y - my_pos.y;
+        float dz = (nav_target.z + 0.45f) - my_eye.z;
+        float hdist = sqrtf(dx * dx + dy * dy);
+        if (hdist > 0.2f) {
+            desired_yaw = wrap_yaw(atan2f(dy, dx));
+            desired_pitch = clampf(atan2f(dz, hdist) * 0.55f, -0.50f, 0.50f);
+        }
+    }
+
+    // Turn toward the aim point quickly when far off and ever more gently as the crosshair arrives, instead of
+    // sweeping at full speed and stopping dead on it.
+    float max_step = skill.aim_turn_rate * dt;
+    float close_frac = clampf(skill.aim_gain * dt, 0.0f, 0.9f);
+    float d_yaw = clampf(angle_diff(brain.yaw, desired_yaw) * close_frac, -max_step, max_step);
+    float d_pitch = clampf((desired_pitch - brain.pitch) * close_frac, -max_step * 0.85f, max_step * 0.85f);
+    brain.yaw = wrap_yaw(brain.yaw + d_yaw);
+    brain.pitch = clampf(brain.pitch + d_pitch, -1.40f, 1.40f);
+
+    // ---- 5. Movement ----
+    float move_fwd = 0.0f;
+    float move_left = 0.0f;
+    unsigned long flags = 0;
+    unsigned short button_flags = 0;
+    bool trying_to_travel = false; // walking somewhere this tick (for noticing being stuck)
+
+    // Is there ground `dist` away in a world direction, no more than `max_drop` below the bot's feet?
+    // (Looked for from chest height: rising ground or a wall in the way counts as ground, since there is no
+    // walking off that. Probing down from near foot level misses the surface of a ramp or step going up.)
+    // Is the bot on its feet (not in the air from a jump, a fall or a blast), and which way did it actually move
+    // since the last tick (pushing at an angle against a railing, a player slides along it)?
+    bool on_ground;
+    {
+        real_point3d feet = { my_pos.x, my_pos.y, my_pos.z + 0.3f };
+        real_vector3d under = { 0.0f, 0.0f, -0.6f };
+        on_ground = bot_ray_solid(feet, under, me->unit_index, 0);
+    }
+    const real_vector3d moved_vec = { my_pos.x - brain.last_pos.x, my_pos.y - brain.last_pos.y, 0.0f };
+    const float moved_up = my_pos.z - brain.last_pos.z;
+    // How far below the bot's feet the ground is at a point that way: 0 when something solid is in the way before
+    // it, 99 when there is none within max_drop.
+    auto drop_toward = [&](float world_yaw, float dist, float max_drop) -> float {
+        real_point3d chest = { my_pos.x, my_pos.y, my_pos.z + 0.62f };
+        real_vector3d out = { cosf(world_yaw) * dist, sinf(world_yaw) * dist, 0.0f };
+        if (bot_ray_solid(chest, out, me->unit_index, 0))
+            return 0.0f;
+        real_point3d ahead = { chest.x + out.i, chest.y + out.j, chest.z };
+        real_vector3d down = { 0.0f, 0.0f, -(max_drop + 0.62f) };
+        float t = 1.0f, level = 1.0f;
+        if (!bot_ray_solid(ahead, down, me->unit_index, &t, &level)) {
+            // Nothing under that point. Look again a hand's breadth further on and to one side before calling it
+            // a drop: a ray can slip through the hairline seam between two pieces of floor.
+            real_point3d again = { ahead.x + cosf(world_yaw) * 0.09f - sinf(world_yaw) * 0.06f,
+                ahead.y + sinf(world_yaw) * 0.09f + cosf(world_yaw) * 0.06f, ahead.z };
+            if (!bot_ray_solid(again, down, me->unit_index, &t, &level))
+                return 99.0f;
+        }
+        if (chest.z - t * (max_drop + 0.62f) < nav_floor_bottom())
+            return 99.0f; // something solid, but under the bottom of the map
+        // Downhill and too steep to stand on: a slide, not a floor. What counts is where it ends: on level ground a
+        // little further on and further down (the banked foot of a wall, the side of a ramp), or nowhere (the rim
+        // round the outside of a map).
+        if (level < k_bot_steep && t * (max_drop + 0.62f) - 0.62f > 0.25f) {
+            static const float k_slide[4] = { 0.25f, 0.6f, 1.0f, 1.5f };
+            real_vector3d deep = { 0.0f, 0.0f, -(max_drop + 0.62f + 1.5f) };
+            for (int k = 0; k < 4; k++) {
+                real_point3d further = { ahead.x + cosf(world_yaw) * k_slide[k], ahead.y + sinf(world_yaw) * k_slide[k],
+                    ahead.z };
+                float t2 = 1.0f, level2 = 1.0f;
+                if (!bot_ray_solid(further, deep, me->unit_index, &t2, &level2))
+                    return 99.0f;
+                float fall = t2 * (max_drop + 0.62f + 1.5f);
+                if (chest.z - fall < nav_floor_bottom())
+                    return 99.0f;
+                if (level2 >= k_bot_steep)
+                    return fall - 0.62f;
+            }
+            return 99.0f;
+        }
+        return t * (max_drop + 0.62f) - 0.62f;
+    };
+    auto ground_toward = [&](float world_yaw, float dist, float max_drop) -> bool {
+        return drop_toward(world_yaw, dist, max_drop) < 90.0f;
+    };
+    // Every jump goes through here so it is logged with its reason. Except when jumping up onto something, a bot
+    // does not jump unless there is ground where the jump will carry it: no leaping off the edge of the map.
+    // Is there ground to come down on, a running jump's length that way? (A jump at a run carries three strides and
+    // more.) Ground all the way along, and where it lands somewhere players walk.
+    auto jump_lands = [&](float going, int *dbg) -> bool {
+        if (!ground_toward(going, 1.0f, 1.2f) || !ground_toward(going, 1.5f, 1.2f))
+            return false;
+        float far_drop = drop_toward(going, 2.0f, 1.2f);
+        if (far_drop > 90.0f)
+            return false;
+        float past_drop = drop_toward(going, 2.6f, 2.0f);
+        if (past_drop > 90.0f || !ground_toward(going, 3.2f, 2.0f))
+            return false;
+        if (dbg) {
+            dbg[2] = (int)(-far_drop * 100.0f);
+            dbg[3] = (int)(-past_drop * 100.0f);
+        }
+        real_point3d land = { my_pos.x + cosf(going) * 2.0f, my_pos.y + sinf(going) * 2.0f, my_pos.z - far_drop };
+        return nav_floor_known(land);
+    };
+    auto do_jump = [&](int reason, long cooldown, bool forced = false) {
+        if (!forced && !on_ground && !in_vehicle)
+            return; // already in the air
+        int dbg_land[6] = { 9999, 9999, 9999, 9999, 9999, 9999 }; // sim only: what it found where it will come down
+        bool plain_jump = (reason != _bot_jump_vault && reason != _bot_jump_ledge && reason != _bot_jump_bump);
+        // A jump carries the bot the way it is already running, whichever way it has just decided to go: that way
+        // has to have somewhere to land too.
+        if (!forced && plain_jump) {
+            float run = sqrtf(moved_vec.i * moved_vec.i + moved_vec.j * moved_vec.j);
+            if (run > 0.03f && run < 0.5f && !jump_lands(atan2f(moved_vec.j, moved_vec.i), 0))
+                return;
+        }
+        if (!forced && (fabsf(move_fwd) > 0.1f || fabsf(move_left) > 0.1f)) {
+            float going = brain.yaw + atan2f(move_left, move_fwd);
+            if (plain_jump) {
+                if (!jump_lands(going, dbg_land))
+                    return;
+            } else {
+                // Jumping up onto or over something: there has to be a top to land on or ground beyond it (a
+                // railing at the edge of the map has neither).
+                // Checked at four points along the jump, so that the top of the railing itself, or a beam beyond
+                // it, is not taken for somewhere to land.
+                // (The far two may be a drop the bot can survive, so a ledge with lower ground behind it can
+                // still be jumped onto.)
+                // (And all four when the leg of the route being walked goes down: over a railing and off a ledge.)
+                bool leg_down = (brain.route_step_node >= 0 && brain.route_step_node < g_nav.count &&
+                    g_nav.nodes[brain.route_step_node].pos.z < my_pos.z - 1.0f);
+                // (A jump that comes down on lower ground carries further: two more points for that.)
+                static const float k_landing[6] = { 1.0f, 1.5f, 2.0f, 2.6f, 3.2f, 3.8f };
+                bool lands_low = false;
+                for (int k = 0; k < 6; k++) {
+                    if (k >= 4 && !lands_low)
+                        break;
+                    float dist = k_landing[k];
+                    real_point3d over = { my_pos.x + cosf(going) * dist, my_pos.y + sinf(going) * dist, my_pos.z + 1.25f };
+                    real_vector3d down = { 0.0f, 0.0f, (k < 2 && !leg_down) ? -2.85f : -4.85f };
+                    // Something solid at the top of the jump before that point (the next step up, a wall): the
+                    // bot is not going to sail past it, so what is beyond does not matter.
+                    real_point3d apex = { my_pos.x, my_pos.y, my_pos.z + 1.25f };
+                    real_vector3d reach_ray = { over.x - apex.x, over.y - apex.y, 0.0f };
+                    if (bot_ray_solid(apex, reach_ray, me->unit_index, 0)) {
+                        // (Hopping over something low, that has to be past the far side of it: a beam overhead
+                        // this side of where the bot comes down tells it nothing about what is there.)
+                        if (reason != _bot_jump_ledge && k < 2)
+                            return;
+                        dbg_land[k] = 8888;
+                        break;
+                    }
+                    float tl = 1.0f, land_level = 1.0f;
+                    if (!bot_ray_solid(over, down, me->unit_index, &tl, &land_level))
+                        return;
+                    if (k >= 1 && land_level < k_bot_steep)
+                        return; // it would slide off
+                    // Where it comes down: only where players walk. (The top of the railing round a map, and the
+                    // rim outside it, are solid too.)
+                    real_point3d land = { over.x, over.y, over.z + down.k * tl };
+                    if (land.z < nav_floor_bottom())
+                        return;
+                    dbg_land[k] = (int)((land.z - my_pos.z) * 100.0f);
+                    // (At the height they walk at, when it is not a drop down: the top of a railing and the rim
+                    // beside the floor are a foot or two above it.)
+                    if (k == 1 && land.z >= my_pos.z - 0.9f && !nav_floor_known(land, 0.5f))
+                        return;
+                    // Over a railing and down onto a lower level is a jump for a route that goes that way (the graph
+                    // only has the ones a player lands). Otherwise a bot hops things on the level it is on: from a
+                    // high platform a running jump carries a long way past whatever is just below.
+                    if (land.z < my_pos.z - 0.9f && !leg_down && reason != _bot_jump_ledge)
+                        return;
+                    if (k >= 1 && land.z < my_pos.z - 0.9f) {
+                        if (!nav_floor_known(land))
+                            return;
+                        if (k >= 2)
+                            lands_low = true;
+                    }
+                }
+            }
+        }
+        flags |= (1UL << 1);
+        brain.jump_cooldown_tick = now_tick + cooldown;
+        brain.last_jump_reason = reason;
+        brain.last_jump_tick = now_tick;
+        brain.jump_air = true;
+        brain.jump_dir_valid = (fabsf(move_fwd) > 0.1f || fabsf(move_left) > 0.1f);
+        brain.jump_dir_yaw = brain.yaw + atan2f(move_left, move_fwd);
+        tele_event(now_tick, player_absolute_index, "jump", reason, brain.mode);
+        if (bot_sim_enabled()) {
+            char line[200];
+            csnzprintf(line, sizeof(line), "botsim J t=%ld p=%ld r=%d f=%d x=%d y=%d z=%d dir=%d mv=%d land=%d,%d,%d,%d,%d,%d\n",
+                now_tick, player_absolute_index, reason, forced ? 1 : 0, (int)(my_pos.x * 100.0f), (int)(my_pos.y * 100.0f),
+                (int)(my_pos.z * 100.0f), (int)(brain.jump_dir_yaw * 57.3f), brain.jump_dir_valid ? 1 : 0,
+                dbg_land[0], dbg_land[1], dbg_land[2], dbg_land[3], dbg_land[4], dbg_land[5]);
+            port_write_error(line);
+        }
+    };
+    // Walk straight at a point, whichever way the bot is looking.
+    auto walk_toward = [&](const real_point3d &target, float stop_within) -> float {
+        float dx = target.x - my_pos.x;
+        float dy = target.y - my_pos.y;
+        float hdist = sqrtf(dx * dx + dy * dy);
+        if (hdist > stop_within) {
+            float rel = angle_diff(brain.yaw, atan2f(dy, dx));
+            move_fwd = cosf(rel);
+            move_left = sinf(rel);
+        }
+        return hdist;
+    };
+
+    if (now_tick >= brain.strafe_switch_tick) {
+        brain.strafe_dir = -brain.strafe_dir;
+        // Strafe like a person: hold a direction for 0.45..1.2s, with the odd quick double-back (about one in
+        // five). Reversing faster than that never gets the Spartan moving, it just shakes on the spot.
+        long hold = 14 + (long)(bot_rand() % 23u);
+        if ((bot_rand() % 5u) == 0)
+            hold = 7 + (long)(bot_rand() % 5u);
+        brain.strafe_switch_tick = now_tick + hold;
+        if ((bot_rand() & 3) == 0)
+            brain.strafe_style = (int)(bot_rand() % 3u);
+        // Crouch-strafers dip for a moment at the start of some strafes (decided once here, then held, so the
+        // crouch does not flicker on and off).
+        if (best_enemy_unit && brain.strafe_style == 2 && bot_rand_float() < skill.crouch_strafe_chance * 0.5f)
+            brain.gandhi_crouch_until_tick = now_tick + 6 + (long)(bot_rand() % 6u);
+    }
+
+    // A grenade landing next to the bot comes before everything else: once the bot has had a moment to notice it,
+    // it runs (and jumps) clear, whatever else it was doing. It can keep aiming and shooting while it does.
+    const s_bot_hazard *hazard = (in_vehicle || bot_ab_off(player_absolute_index, _bot_ab_dodge))
+        ? 0 : find_threatening_hazard(my_pos);
+    bool dodging = false;
+    if (hazard) {
+        if (brain.hazard_object != hazard->object_index) {
+            brain.hazard_object = hazard->object_index;
+            brain.hazard_seen_tick = now_tick;
+        }
+        long notice = 3 + skill.reaction_ticks / 2;
+        if (now_tick - brain.hazard_seen_tick == notice)
+            tele_event(now_tick, player_absolute_index, "dodge", (long)(vec_dist_2d(my_pos, hazard->pos) * 100.0f), brain.mode);
+        dodging = (now_tick - brain.hazard_seen_tick >= notice);
+    } else {
+        brain.hazard_object = NONE;
+    }
+
+    // What is moving the bot this tick: 1 grenade dodge, 2 cover run, 3 fight spot, 4 fight, 5 unsticking, 6 travel,
+    // 7 closing in on an enemy by the route.
+    const int move_branch = dodging ? 1 : running_to_cover ? 2 : to_fight_spot ? 3 : approach_by_route ? 7
+        : best_enemy_unit ? 4
+        : (brain.stuck_escape_ticks > 0) ? 5 : has_nav_target ? 6 : 0;
+    brain.last_pos = my_pos;
+    if (on_ground) {
+        brain.ground_pos = my_pos;
+        brain.ground_tick = now_tick;
+        brain.ground_branch = move_branch;
+    }
+
+    if (dodging) {
+        float ax = my_pos.x - hazard->pos.x;
+        float ay = my_pos.y - hazard->pos.y;
+        float alen = sqrtf(ax * ax + ay * ay);
+        float away_yaw = (alen > 0.05f) ? atan2f(ay, ax) : wrap_yaw(brain.yaw + k_pi);
+        // Straight away from it, or off to either side if a wall or a drop is in the way. Better to take the
+        // grenade than to run off the edge of the map.
+        static const float k_offsets[5] = { 0.0f, 0.87f, -0.87f, 1.57f, -1.57f };
+        real_point3d chest = { my_pos.x, my_pos.y, my_pos.z + 0.55f };
+        float best_clear = -1.0f;
+        float best_yaw = away_yaw;
+        for (int o = 0; o < 5; o++) {
+            float a = away_yaw + k_offsets[o];
+            if (!ground_toward(a, 1.1f, 2.0f) || !ground_toward(a, 2.2f, 2.0f))
+                continue;
+            real_vector3d probe = { cosf(a) * 2.2f, sinf(a) * 2.2f, 0.0f };
+            float t = 1.0f;
+            bool hit = bot_ray_solid(chest, probe, me->unit_index, &t);
+            float clear = hit ? t : (1.3f - fabsf(k_offsets[o]) * 0.12f);
+            if (clear > best_clear) {
+                best_clear = clear;
+                best_yaw = a;
+            }
+        }
+        if (best_clear > 0.0f) {
+            float rel = angle_diff(brain.yaw, best_yaw);
+            move_fwd = cosf(rel);
+            move_left = sinf(rel);
+            if (now_tick >= brain.jump_cooldown_tick && alen < hazard->radius - 0.3f && best_clear > 0.45f)
+                do_jump(_bot_jump_grenade, 40);
+        }
+    } else if (running_to_cover) {
+        // Run for cover (the aim stays on the enemy if one is in view, so the bot shoots back as it goes).
+        float hdist = walk_toward(nav_target, 0.45f);
+        trying_to_travel = (hdist > 0.8f);
+        // Leaving a fight under fire: one jump on the way out makes the last shots harder to land.
+        if (now_tick - brain.retreat_started_tick < 20 && now_tick - brain.last_damage_tick <= 10 &&
+            hdist > 2.0f && now_tick >= brain.jump_cooldown_tick && bot_rand_float() < 0.12f * skill.jump_combat_chance)
+        {
+            do_jump(_bot_jump_evade, 70);
+        }
+    } else if (to_fight_spot || approach_by_route) {
+        // Moving up to higher ground mid-fight, or closing in by the way round: keep some sideways movement in it
+        // so the bot is not an easy shot.
+        float hdist = walk_toward(nav_target, 0.3f);
+        trying_to_travel = (hdist > 0.8f);
+        if (hdist > 1.5f)
+            move_left = clampf(move_left + (float)brain.strafe_dir * (to_fight_spot ? 0.30f : 0.40f), -1.0f, 1.0f);
+    } else if (best_enemy_unit) {
+        bool i_am_weak = (retreating || (cur_shield <= 0.12f && best_enemy_unit->object.shield_vitality > 0.35f));
+        // Press a nearly-dead enemy rather than letting them get away, unless the bot is in worse shape.
+        bool press = (enemy_weak && !i_am_weak &&
+            (cur_shield > 0.35f || best_enemy_unit->object.shield_vitality < cur_shield) && best_enemy_dist < 14.0f);
+        float ideal_dist = wep_ideal;
+
+        if (holding_melee_only) {
+            move_fwd = 1.0f;
+            move_left = (float)brain.strafe_dir * 0.40f;
+        } else if (press) {
+            move_fwd = 1.0f;
+            move_left = (float)brain.strafe_dir * 0.50f;
+        } else if (i_am_weak) {
+            // Shields popped and no cover to run to -> angle diagonally backward/sideways!
+            move_fwd = -0.80f;
+            move_left = (float)brain.strafe_dir * 0.85f;
+        } else if (best_enemy_dist > ideal_dist + 1.8f) {
+            move_fwd = 0.90f;
+            move_left = (float)brain.strafe_dir * (brain.strafe_style == 1 ? 0.65f : 0.85f);
+        } else if (best_enemy_dist < ideal_dist - 1.4f && best_enemy_dist > 1.6f) {
+            move_fwd = -0.55f;
+            move_left = (float)brain.strafe_dir * 0.95f;
+        } else {
+            // Mid-range duel: diagonal push/pull mixed with crisp full-speed strafe!
+            move_fwd = (brain.strafe_style == 1) ? 0.45f : ((brain.strafe_style == 2) ? -0.25f : 0.20f);
+            move_left = (float)brain.strafe_dir * 1.0f;
+        }
+
+        if (!holding_melee_only && !press && !i_am_weak) {
+            // High ground is worth keeping: shooting down at someone within the weapon's reach, do not walk down
+            // to them. The same goes for a position the bot chose to hold.
+            float reach = wep_reach;
+            bool above = (my_pos.z > best_enemy_unit->object.position.z + 0.7f && best_enemy_dist < reach);
+            bool holding_here = (now_tick < brain.hold_until_tick && brain.hold_node >= 0 &&
+                brain.hold_node < g_nav.count && best_enemy_dist < reach);
+            if ((above || holding_here) && move_fwd > 0.0f)
+                move_fwd = 0.0f;
+            if (holding_here) {
+                // Drifted off the held spot while strafing: work back toward it.
+                const real_point3d &hp = g_nav.nodes[brain.hold_node].pos;
+                float hx = hp.x - my_pos.x, hy = hp.y - my_pos.y;
+                if (hx * hx + hy * hy > 1.6f * 1.6f) {
+                    float rel = angle_diff(brain.yaw, atan2f(hy, hx));
+                    move_fwd = cosf(rel) * 0.8f;
+                    move_left = clampf(sinf(rel) * 0.8f + (float)brain.strafe_dir * 0.3f, -1.0f, 1.0f);
+                }
+            }
+        }
+
+        // Check side/rear wall clearance during combat so we never strafe or backpedal into a Forge crate!
+        if (!in_vehicle) {
+            float cy = cosf(brain.yaw), sy = sinf(brain.yaw);
+            real_point3d chest = { my_pos.x, my_pos.y, my_pos.z + 0.55f };
+            // About to strafe into a wall or crate: go the other way. With a wall close on both sides (a corridor,
+            // a doorway, inside a container) there is no room to strafe at all, so dance forward and back
+            // instead. Flipping every tick between two walls is what made bots shake side to side.
+            if (fabsf(move_left) > 0.2f) {
+                float side = (move_left > 0.0f) ? 1.0f : -1.0f;
+                real_vector3d side_ray = { -side * sy * 0.60f, side * cy * 0.60f, 0.0f };
+                if (bot_ray_solid(chest, side_ray, me->unit_index, 0)) {
+                    real_vector3d other_ray = { side * sy * 0.60f, -side * cy * 0.60f, 0.0f };
+                    if (bot_ray_solid(chest, other_ray, me->unit_index, 0)) {
+                        move_left = 0.0f;
+                        if (!holding_melee_only && !i_am_weak)
+                            move_fwd = (brain.strafe_dir > 0) ? 0.85f : -0.70f;
+                    } else {
+                        brain.strafe_dir = -brain.strafe_dir;
+                        brain.strafe_switch_tick = now_tick + 14 + (long)(bot_rand() % 14u);
+                        move_left = -move_left;
+                    }
+                }
+            }
+            // Check rear clearance if backpedaling; stop backing into walls!
+            if (move_fwd < -0.2f) {
+                real_vector3d back_ray = { -cy * 0.85f, -sy * 0.85f, 0.0f };
+                if (bot_ray_solid(chest, back_ray, me->unit_index, 0))
+                    move_fwd = 0.25f;
+            }
+            // Do not strafe or back off a ledge mid-fight: keep to ground that is there.
+            float wx = move_fwd * cy - move_left * sy;
+            float wy = move_fwd * sy + move_left * cy;
+            float wlen = sqrtf(wx * wx + wy * wy);
+            if (wlen > 0.2f) {
+                // Chasing down a nearly dead enemy the bot will follow them off a drop it can survive, but not
+                // off the map.
+                float allowed_drop = press ? 3.0f : 1.25f;
+                if (!ground_toward(atan2f(wy, wx), 0.9f, allowed_drop)) {
+                    // Wanted to get closer and the straight way is off a ledge: go round (section 3, next tick).
+                    if (move_fwd > 0.3f)
+                        brain.approach_route_until_tick = now_tick + 60;
+                    brain.strafe_dir = -brain.strafe_dir;
+                    brain.strafe_switch_tick = now_tick + 14 + (long)(bot_rand() % 14u);
+                    move_left = -move_left;
+                    if (move_fwd < 0.0f || press)
+                        move_fwd = 0.0f;
+                    // The other way is no better: sidestep along the edge, whichever way there is ground, and only
+                    // failing that stand still.
+                    float back_yaw = brain.yaw + atan2f(move_left, move_fwd);
+                    if ((fabsf(move_left) > 0.1f || fabsf(move_fwd) > 0.1f) && !ground_toward(back_yaw, 0.9f, allowed_drop)) {
+                        move_fwd = 0.0f;
+                        if (fabsf(move_left) < 0.1f)
+                            move_left = (float)brain.strafe_dir;
+                        float side = (move_left > 0.0f) ? 1.5708f : -1.5708f;
+                        if (!ground_toward(brain.yaw + side, 0.9f, allowed_drop)) {
+                            move_left = -move_left;
+                            if (!ground_toward(brain.yaw - side, 0.9f, allowed_drop))
+                                move_left = 0.0f;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Jumping in a fight is a decision, not a twitch. A bot jumps to throw off someone who is landing shots
+        // on it at short to medium range, or in a point-blank scrap where a jump wins the melee, and then not
+        // again for a couple of seconds. It does not hop while unhurt or against a distant shooter.
+        if (!holding_melee_only && !in_vehicle && best_enemy_dist > 1.2f && move_fwd >= -0.15f &&
+            now_tick >= brain.jump_cooldown_tick)
+        {
+            bool under_fire = (now_tick - brain.last_damage_tick) <= 10 &&
+                !bot_ab_off(player_absolute_index, _bot_ab_evade_jump);
+            float chance = 0.0f;
+            int reason = 0;
+            if (under_fire && best_enemy_dist < 9.0f) {
+                chance = 0.045f * skill.jump_combat_chance;
+                reason = _bot_jump_evade;
+            }
+            if (best_enemy_dist < 2.6f && reaction_ready) {
+                chance += 0.05f * skill.jump_combat_chance;
+                if (!reason)
+                    reason = _bot_jump_close_fight;
+            }
+            if (reason && bot_rand_float() < chance) {
+                do_jump(reason, 60 + (long)(bot_rand() % 30u));
+                if (bot_rand_float() < skill.crouch_strafe_chance)
+                    brain.gandhi_crouch_until_tick = now_tick + 11; // Classic Halo 3 Gandhi-hop!
+            }
+        }
+        if (now_tick < brain.gandhi_crouch_until_tick && !in_vehicle)
+            flags |= (1UL << 0); // Held crouch: mid-air (Gandhi-hop) or a dip at the start of a strafe
+    } else if (brain.stuck_escape_ticks > 0) {
+        brain.stuck_escape_ticks--;
+        // Walk straight toward the verified open escape direction!
+        float rel = angle_diff(brain.yaw, brain.stuck_escape_yaw);
+        move_fwd = cosf(rel);
+        move_left = sinf(rel);
+        if (!ground_toward(brain.stuck_escape_yaw, 0.8f,
+                (brain.stuck_streak >= 3) ? 8.0f : (brain.stuck_streak == 2) ? 3.4f : 1.6f))
+        {
+            move_fwd = 0.0f;
+            move_left = 0.0f;
+            brain.stuck_escape_ticks = 0;
+        } else if (brain.stuck_streak >= 2 && brain.stuck_escape_ticks == 17 && now_tick >= brain.jump_cooldown_tick &&
+            jump_lands(brain.stuck_escape_yaw, 0))
+        {
+            do_jump(_bot_jump_unstick, 22, true); // wedged: jump clear
+        }
+        // Only jump forward if there's a low step in front of our escape direction, never blindly backwards.
+        if (brain.stuck_escape_ticks == 12 && move_fwd > 0.5f && now_tick >= brain.jump_cooldown_tick)
+            do_jump(_bot_jump_unstick, 22);
+    } else if (has_nav_target) {
+        float hdist = walk_toward(nav_target, holding ? 0.30f : 0.35f);
+        trying_to_travel = (!holding && hdist > 0.8f);
+        // Standing over or under the waypoint it is walking to, on another floor, is not having got there: it is
+        // not getting there, and is dealt with as being stuck is (the leg is given up and another way found).
+        if (!holding && brain.route_step_node >= 0 && fabsf(nav_target.z - my_pos.z) >= 1.0f)
+            trying_to_travel = true;
+        // Now and then a player on the move hops for no reason at all. Rarely: about twice a minute.
+        if (!in_vehicle && !holding && move_fwd > 0.7f && hdist > 3.0f && now_tick >= brain.jump_cooldown_tick &&
+            bot_rand_float() < 0.0012f)
+        {
+            do_jump(_bot_jump_idle, 90);
+        }
+    }
+
+    // Smart 8-Way Stuck Detection & Recovery (every ~0.85s).
+    if (trying_to_travel && !dodging)
+        brain.stuck_travel_ticks++;
+    if (now_tick - brain.stuck_check_tick >= 26) {
+        float moved = vec_dist_2d(my_pos, brain.stuck_check_pos);
+        // Stuck means having tried to walk somewhere for the whole of the last second and got nowhere. (A bot
+        // that stood its ground in a fight for part of it is not stuck.)
+        bool tried_throughout = (brain.stuck_travel_ticks >= 23);
+        brain.stuck_check_pos = my_pos;
+        brain.stuck_check_tick = now_tick;
+        brain.stuck_travel_ticks = 0;
+        const int dbg[7] = { brain.dbg_cliff, brain.dbg_whisker, brain.dbg_vault, brain.dbg_edge, brain.dbg_replan,
+            brain.dbg_retarget, brain.dbg_scrape };
+        brain.dbg_cliff = brain.dbg_whisker = brain.dbg_vault = brain.dbg_edge = 0;
+        brain.dbg_replan = brain.dbg_retarget = brain.dbg_scrape = 0;
+        if (tried_throughout && moved < 0.42f) {
+            // Stuck in the same place as last time: each time running the bot tries harder to get out (a bigger
+            // drop, then a jump, then anywhere that is not off the map), and gives up on the waypoint it cannot
+            // get to.
+            if (now_tick - brain.stuck_last_tick < 150 && vec_dist_2d(my_pos, brain.stuck_last_pos) < 2.0f)
+                brain.stuck_streak++;
+            else
+                brain.stuck_streak = 1;
+            brain.stuck_last_tick = now_tick;
+            brain.stuck_last_pos = my_pos;
+            float escape_drop = (brain.stuck_streak >= 3) ? 8.0f : (brain.stuck_streak == 2) ? 3.4f : 1.6f;
+            // (A waypoint it is beside and level with, that is. One on the floor above is not at fault.)
+            if (brain.stuck_streak == 3 && brain.route_step_node >= 0 &&
+                fabsf(g_nav.nodes[brain.route_step_node].pos.z - my_pos.z) < 1.3f &&
+                vec_dist_2d(my_pos, g_nav.nodes[brain.route_step_node].pos) < 4.0f)
+            {
+                nav_kill_node(brain.route_step_node);
+            }
+            // Scan 8 horizontal directions with full solid-object rays and pick the MOST OPEN direction!
+            real_point3d chest = { my_pos.x, my_pos.y, my_pos.z + 0.55f };
+            float best_open_t = -1.0f;
+            float best_open_yaw = wrap_yaw(brain.yaw + k_pi * 0.5f);
+            for (int dir = 0; dir < 8; dir++) {
+                float ang = wrap_yaw(brain.yaw + (float)dir * (k_two_pi / 8.0f) + 0.39f);
+                // Not off an edge: the most open way out of a corner is often the one with nothing under it.
+                if (!ground_toward(ang, 0.9f, escape_drop) ||
+                    (brain.stuck_streak < 4 && !ground_toward(ang, 1.8f, escape_drop)))
+                {
+                    continue;
+                }
+                real_vector3d probe = { cosf(ang) * 2.8f, sinf(ang) * 2.8f, 0.0f };
+                float t = 1.0f;
+                bool hit = bot_ray_solid(chest, probe, me->unit_index, &t);
+                float score = hit ? t : (1.5f + bot_rand_float() * 0.3f);
+                if (score > best_open_t) {
+                    best_open_t = score;
+                    best_open_yaw = ang;
+                }
+            }
+            brain.stuck_escape_yaw = best_open_yaw;
+            brain.stuck_escape_ticks = (best_open_t >= 0.0f) ? 20 : 0;
+            brain.goal_node = -1; // Pick a fresh route
+            brain.hold_on_arrival = false;
+            brain.route_tick = 0;
+            brain.route_len = 0; // and plan the way afresh, not carrying on to the same waypoint
+            brain.no_cut_until_tick = now_tick + 240;
+            if (running_to_cover)
+                brain.has_cover = false; // that cover cannot be reached: look for another
+            brain.fight_spot_node = -1;
+            // Stuck on a leg of a route, standing near where the leg starts: the link is suspect.
+            bool dropped = false;
+            if (brain.route_step_node >= 0 && brain.route_from_node >= 0 &&
+                bot_on_leg(my_pos, brain.route_from_node, brain.route_step_node, 1.0f))
+            {
+                dropped = nav_strike_edge(brain.route_from_node, brain.route_step_node);
+            }
+            tele_event(now_tick, player_absolute_index, "stuck", brain.mode, dropped ? 1 : 0);
+            if (bot_sim_enabled()) {
+                // What is in the way, toward where the bot was going: at knee, chest and jump height (how far
+                // along a 1.15 wu probe, -1 nothing), whether there is ground that way, how near the nearest other
+                // player is, and how hard the bot was pushing the stick.
+                float tyaw = atan2f(nav_target.y - my_pos.y, nav_target.x - my_pos.x);
+                real_vector3d probe = { cosf(tyaw) * 1.15f, sinf(tyaw) * 1.15f, 0.0f };
+                int hits[3];
+                static const float k_heights[3] = { 0.28f, 0.68f, 0.90f };
+                for (int h = 0; h < 3; h++) {
+                    real_point3d o = { my_pos.x, my_pos.y, my_pos.z + k_heights[h] };
+                    float t = 1.0f;
+                    hits[h] = bot_ray_solid(o, probe, me->unit_index, &t) ? (int)(t * 115.0f) : -1;
+                }
+                float nearest_other = 99.0f;
+                c_data_iterator<player_datum> oit;
+                oit.begin(players);
+                while (oit.next()) {
+                    player_datum *other = oit.get_datum();
+                    if (!other || other == me || other->unit_index == NONE)
+                        continue;
+                    object_datum *ou = (object_datum *)object_try_and_get_unsafe_and_verify_type(other->unit_index, _object_mask_unit);
+                    if (ou && vec_dist(ou->position, my_pos) < nearest_other)
+                        nearest_other = vec_dist(ou->position, my_pos);
+                }
+                // A finer look: rays every tenth of a world unit of height from the shins to above the head (which of
+                // them hit, as bits, lowest first), and the same with the line-of-sight test the bots see with.
+                int band = 0, band_los = 0;
+                for (int h = 0; h < 12; h++) {
+                    real_point3d o = { my_pos.x, my_pos.y, my_pos.z + 0.10f + 0.10f * (float)h };
+                    if (bot_ray_solid(o, probe, me->unit_index, 0))
+                        band |= 1 << h;
+                    real_point3d to = { o.x + probe.i, o.y + probe.j, o.z };
+                    if (!bot_has_los(o, to, me->unit_index, NONE))
+                        band_los |= 1 << h;
+                }
+                int speed = (int)(sqrtf(moved_vec.i * moved_vec.i + moved_vec.j * moved_vec.j) * 3000.0f);
+                char line[448];
+                csnzprintf(line, sizeof(line), "botsim X t=%ld p=%ld x=%d y=%d z=%d tx=%d ty=%d tz=%d from=%d step=%d br=%d kn=%d ch=%d ov=%d gr=%d pl=%d mv=%d streak=%d cliff=%d whisk=%d obst=%d edge=%d replan=%d retarget=%d scrape=%d band=%d los=%d sp=%d\n",
+                    now_tick, player_absolute_index, (int)(my_pos.x * 100.0f), (int)(my_pos.y * 100.0f),
+                    (int)(my_pos.z * 100.0f), (int)(nav_target.x * 100.0f), (int)(nav_target.y * 100.0f),
+                    (int)(nav_target.z * 100.0f), brain.route_from_node, brain.route_step_node, move_branch,
+                    hits[0], hits[1], hits[2], ground_toward(tyaw, 0.75f, 3.6f) ? 1 : 0, (int)(nearest_other * 100.0f),
+                    (int)(sqrtf(move_fwd * move_fwd + move_left * move_left) * 100.0f), brain.stuck_streak,
+                    dbg[0], dbg[1], dbg[2], dbg[3], dbg[4], dbg[5], dbg[6], band, band_los, speed);
+                port_write_error(line);
+                // The floor toward where it was going, every fifth of a world unit out to 1.6: how far below the
+                // bot's feet (hundredths; 999 none within 4), by the test the bots walk by and by the one the graph
+                // was built with.
+                {
+                    char pf[320];
+                    csnzprintf(pf, sizeof(pf), "botsim P t=%ld p=%ld", now_tick, player_absolute_index);
+                    int pn = (int)strlen(pf);
+                    for (int k = 1; k <= 8 && pn < (int)sizeof(pf) - 40; k++) {
+                        float dist = 0.2f * (float)k;
+                        real_point3d o = { my_pos.x + cosf(tyaw) * dist, my_pos.y + sinf(tyaw) * dist, my_pos.z + 0.62f };
+                        real_vector3d down = { 0.0f, 0.0f, -4.62f };
+                        float t1 = 1.0f, t2 = 1.0f;
+                        int a = bot_ray_solid(o, down, me->unit_index, &t1) ? (int)((t1 * 4.62f - 0.62f) * 100.0f) : 999;
+                        real_point3d o2 = { o.x, o.y, my_pos.z + 0.80f };
+                        real_vector3d down2 = { 0.0f, 0.0f, -4.80f };
+                        int b = bot_ray_static(o2, down2, &t2) ? (int)((t2 * 4.80f - 0.80f) * 100.0f) : 999;
+                        csnzprintf(pf + pn, sizeof(pf) - pn, " %d/%d", a, b);
+                        pn += (int)strlen(pf + pn);
+                    }
+                    if (pn < (int)sizeof(pf) - 2) {
+                        pf[pn] = '\n';
+                        pf[pn + 1] = 0;
+                    }
+                    port_write_error(pf);
+                }
+                // Nothing in the way and yet nowhere: the last second tick by tick (position and target relative
+                // to where the bot is now, in hundredths; the way it pushed; the waypoint it was walking to).
+                static int traces_left = 60;
+                if (band == 0 && traces_left > 0) {
+                    traces_left--;
+                    char tr[1400];
+                    csnzprintf(tr, sizeof(tr), "botsim T t=%ld p=%ld", now_tick, player_absolute_index);
+                    int n = (int)strlen(tr);
+                    for (int k = 1; k <= 26 && n < (int)sizeof(tr) - 48; k += 2) {
+                        int slot = (int)((now_tick + k) % 26);
+                        csnzprintf(tr + n, sizeof(tr) - n, " |%d,%d>%d,%d m%d,%d s%d b%d",
+                            brain.dbg_tr_x[slot] - (int)(my_pos.x * 100.0f), brain.dbg_tr_y[slot] - (int)(my_pos.y * 100.0f),
+                            brain.dbg_tr_tx[slot] - (int)(my_pos.x * 100.0f), brain.dbg_tr_ty[slot] - (int)(my_pos.y * 100.0f),
+                            (int)brain.dbg_tr_mx[slot], (int)brain.dbg_tr_my[slot], (int)brain.dbg_tr_step[slot],
+                            (int)brain.dbg_tr_br[slot]);
+                        n += (int)strlen(tr + n);
+                    }
+                    if (n < (int)sizeof(tr) - 2) {
+                        tr[n] = '\n';
+                        tr[n + 1] = 0;
+                    }
+                    port_write_error(tr);
+                }
+            }
+        }
+    }
+
+    // Obstacle steering while travelling (sees BSP + ALL Forge crates, containers, ramps & scenery!).
+    bool steering = (!in_vehicle && !dodging &&
+        (!best_enemy_unit || running_to_cover || to_fight_spot || approach_by_route) &&
+        (fabsf(move_fwd) > 0.1f || fabsf(move_left) > 0.1f));
+    if (steering) {
+        float cos_y = cosf(brain.yaw), sin_y = sinf(brain.yaw);
+        float world_mx = move_fwd * cos_y - move_left * sin_y;
+        float world_my = move_fwd * sin_y + move_left * cos_y;
+        float mlen = sqrtf(world_mx * world_mx + world_my * world_my);
+        if (mlen > 0.05f) {
+            float move_yaw = atan2f(world_my, world_mx);
+            float dir_x = world_mx / mlen;
+            float dir_y = world_my / mlen;
+
+            real_point3d knee = { my_pos.x, my_pos.y, my_pos.z + 0.28f };
+            real_point3d chest = { my_pos.x, my_pos.y, my_pos.z + 0.68f };
+            real_vector3d fwd_ray = { dir_x * 1.15f, dir_y * 1.15f, 0.0f };
+            float t_knee = 1.0f, t_chest = 1.0f;
+            bool hit_knee = bot_ray_solid(knee, fwd_ray, me->unit_index, &t_knee);
+            bool hit_chest = bot_ray_solid(chest, fwd_ray, me->unit_index, &t_chest);
+            bool can_jump_now = (now_tick >= brain.jump_cooldown_tick);
+            // Something chest-high right ahead that is clear above head height is a ledge to jump onto rather
+            // than a wall to walk around, when the way on is higher up (crouching in the air to clear it).
+            // The same goes for something up to jump height across a leg of a route (a railing, a platform lip):
+            // the graph only has that leg because it can be jumped.
+            bool ledge = false;
+            if (hit_chest && t_chest < 0.70f && can_jump_now) {
+                // Clear above it for a foot's length past its front edge is room to land on it. (It need not be
+                // clear for a whole stride: the first of two steps up has the second right behind it.)
+                float t_top = 1.0f;
+                if (nav_target.z > my_pos.z + 0.45f && now_tick >= brain.ledge_retry_tick) {
+                    real_point3d head = { my_pos.x, my_pos.y, my_pos.z + 1.05f };
+                    ledge = !bot_ray_solid(head, fwd_ray, me->unit_index, &t_top) || t_top > t_chest + 0.30f;
+                    // One go at it. If that does not get the bot up, it is not a ledge: leave it for a while.
+                    if (ledge) {
+                        if (now_tick - brain.ledge_try_tick < 90 && my_pos.z < brain.ledge_try_z + 0.3f)
+                            brain.ledge_retry_tick = now_tick + 240;
+                        brain.ledge_try_tick = now_tick;
+                        brain.ledge_try_z = my_pos.z;
+                        ledge = (now_tick >= brain.ledge_retry_tick);
+                    }
+                } else if (brain.route_step_node >= 0) {
+                    real_point3d over = { my_pos.x, my_pos.y, my_pos.z + 0.90f };
+                    ledge = !bot_ray_solid(over, fwd_ray, me->unit_index, 0);
+                }
+            }
+
+            if ((hit_knee || hit_chest) && brain.dbg_vault < 250)
+                brain.dbg_vault++;
+            // Walking and getting nowhere (counted over ticks in a row)?
+            float moved_len = sqrtf(moved_vec.i * moved_vec.i + moved_vec.j * moved_vec.j);
+            brain.slow_ticks = (moved_len < 0.035f && now_tick - brain.slow_tick == 1 &&
+                now_tick - brain.still_tick > 12) ? brain.slow_ticks + 1 : 0;
+            brain.slow_tick = now_tick;
+            bool vaulted = false;
+            if (hit_knee && !hit_chest && t_knee < 0.75f && can_jump_now) {
+                // Something low ahead. A player jumps what has to be jumped: an upright face more than a step
+                // high (a crate, a barrier, a kerb). A ramp, a flight of steps or a low lip is walked up, and
+                // only jumped if it turns out to stop the bot. (Hopping up every slope looked like a nervous tic.)
+                real_point3d shin = { my_pos.x, my_pos.y, my_pos.z + 0.42f };
+                float t_shin = 1.0f;
+                bool hit_shin = bot_ray_solid(shin, fwd_ray, me->unit_index, &t_shin);
+                bool upright = (hit_shin && (t_shin - t_knee) * 1.15f < 0.12f);
+                if (upright || brain.slow_ticks >= 3) {
+                    do_jump(upright ? _bot_jump_vault : _bot_jump_bump, 20);
+                    vaulted = (flags & (1UL << 1)) != 0;
+                }
+            } else if (ledge) {
+                do_jump(_bot_jump_ledge, 30);
+                vaulted = (flags & (1UL << 1)) != 0;
+                if (vaulted)
+                    brain.gandhi_crouch_until_tick = now_tick + 12;
+            }
+            // Something low right in front that is not going to be jumped (nowhere to land beyond it): go round it
+            // like a wall instead of pushing against it.
+            bool low_block = (hit_knee && !hit_chest && t_knee < 0.45f && !vaulted && can_jump_now &&
+                brain.slow_ticks >= 3);
+            if (vaulted) {
+                // in the air
+            } else if (hit_chest || low_block) {
+                // Solid wall or Forge crate ahead -> fan 4 whiskers (±28°, ±62°) and steer smoothly around the
+                // corner. Having picked a side to go round, the bot keeps to it for a moment (unless the other is
+                // much the clearer): choosing afresh every tick had it dithering left and right in front of things.
+                static const float k_angles[4] = { 0.49f, -0.49f, 1.08f, -1.08f };
+                const real_point3d &feeler = hit_chest ? chest : knee;
+                float best_clear = -1.0f;
+                float best_steer_yaw = move_yaw + 1.08f;
+                int best_side = 1;
+                for (int w = 0; w < 4; w++) {
+                    float a = move_yaw + k_angles[w];
+                    real_vector3d r = { cosf(a) * 1.65f, sinf(a) * 1.65f, 0.0f };
+                    float tw = 1.0f;
+                    bool hw = bot_ray_solid(feeler, r, me->unit_index, &tw);
+                    float clear_score = hw ? tw : (1.5f - fabsf(k_angles[w]) * 0.25f);
+                    int side = (k_angles[w] > 0.0f) ? 1 : -1;
+                    if (now_tick < brain.steer_side_until_tick && side == brain.steer_side)
+                        clear_score += 0.35f;
+                    if (clear_score > best_clear) {
+                        best_clear = clear_score;
+                        best_steer_yaw = a;
+                        best_side = side;
+                    }
+                }
+                brain.steer_side = best_side;
+                brain.steer_side_until_tick = now_tick + 20;
+                float rel = angle_diff(brain.yaw, best_steer_yaw);
+                move_fwd = cosf(rel);
+                move_left = sinf(rel);
+                if (brain.dbg_whisker < 250)
+                    brain.dbg_whisker++;
+                // Turn look gently toward the clear path too so the bot rounds corners naturally (not while its
+                // eyes are on an enemy).
+                if (!best_enemy_unit) {
+                    float turn_step = clampf(angle_diff(brain.yaw, best_steer_yaw), -max_step * 0.6f, max_step * 0.6f);
+                    brain.yaw = wrap_yaw(brain.yaw + turn_step);
+                }
+            } else {
+                // Proactive side-shoulder scrape prevention (avoid rubbing along walls/crates at shallow angles).
+                real_vector3d l25 = { cosf(move_yaw + 0.44f) * 0.78f, sinf(move_yaw + 0.44f) * 0.78f, 0.0f };
+                real_vector3d r25 = { cosf(move_yaw - 0.44f) * 0.78f, sinf(move_yaw - 0.44f) * 0.78f, 0.0f };
+                bool hl = bot_ray_solid(chest, l25, me->unit_index, 0);
+                bool hr = bot_ray_solid(chest, r25, me->unit_index, 0);
+                if (hl && !hr)
+                    move_left = clampf(move_left - 0.55f, -1.0f, 1.0f);
+                else if (hr && !hl)
+                    move_left = clampf(move_left + 0.55f, -1.0f, 1.0f);
+                if (hl != hr && brain.dbg_scrape < 250)
+                    brain.dbg_scrape++;
+
+                // Cliff/pit guard: verify solid floor (structure OR Forge platform) exists ahead!
+                // (A leg of the route that goes down a drop is meant: the graph only has drops a player lands
+                // from. Otherwise a bot would shuffle along the top of a ledge its way led off.)
+                float guard_drop = (brain.route_step_node >= 0 && brain.route_step_node < g_nav.count &&
+                    g_nav.nodes[brain.route_step_node].pos.z < my_pos.z - 1.0f) ? 3.7f : 2.45f;
+                // A bigger drop than that with the way on down below it (a high place with no walk down: a sniper
+                // perch, somewhere a player spawns or was thrown onto): a player looks over the edge for a moment
+                // and hops down, so long as it is onto ground players walk on. Not off the map.
+                if (now_tick - brain.cliff_held_tick > 45)
+                    brain.cliff_held_ticks = 0;
+                bool at_drop = (brain.stuck_escape_ticks <= 0 && !ground_toward(move_yaw, 1.10f, guard_drop));
+                if (at_drop && nav_target.z < my_pos.z - 1.0f) {
+                    float deep = drop_toward(move_yaw, 1.10f, 6.5f);
+                    real_point3d land = { my_pos.x + cosf(move_yaw) * 1.10f, my_pos.y + sinf(move_yaw) * 1.10f,
+                        my_pos.z - deep };
+                    if (deep < 90.0f && nav_floor_known(land)) {
+                        brain.cliff_held_ticks++;
+                        brain.cliff_held_tick = now_tick;
+                        if (brain.cliff_held_ticks >= 12) {
+                            at_drop = false; // over it goes
+                        } else {
+                            at_drop = false;
+                            move_fwd = 0.0f; // the pause at the edge
+                            move_left = 0.0f;
+                        }
+                    }
+                }
+                if (at_drop) {
+                    if (brain.dbg_cliff < 250)
+                        brain.dbg_cliff++;
+                    if (bot_sim_enabled() && (now_tick % 30) == 0) {
+                        float deep = drop_toward(move_yaw, 1.10f, 6.5f);
+                        real_point3d land = { my_pos.x + cosf(move_yaw) * 1.10f, my_pos.y + sinf(move_yaw) * 1.10f,
+                            my_pos.z - deep };
+                        char line[200];
+                        csnzprintf(line, sizeof(line), "botsim C t=%ld p=%ld x=%d y=%d z=%d yaw=%d tx=%d ty=%d tz=%d step=%d deep=%d known=%d br=%d\n",
+                            now_tick, player_absolute_index, (int)(my_pos.x * 100.0f), (int)(my_pos.y * 100.0f),
+                            (int)(my_pos.z * 100.0f), (int)(move_yaw * 57.3f), (int)(nav_target.x * 100.0f),
+                            (int)(nav_target.y * 100.0f), (int)(nav_target.z * 100.0f), (int)brain.route_step_node,
+                            (int)(deep * 100.0f), nav_floor_known(land) ? 1 : 0, move_branch);
+                        port_write_error(line);
+                    }
+                    float side = (brain.strafe_dir > 0) ? 1.57f : -1.57f;
+                    float safe_yaw = wrap_yaw(move_yaw + side);
+                    bool safe = ground_toward(safe_yaw, 1.0f, 2.4f);
+                    if (!safe) {
+                        safe_yaw = wrap_yaw(move_yaw - side);
+                        safe = ground_toward(safe_yaw, 1.0f, 2.4f);
+                    }
+                    if (!safe) {
+                        safe_yaw = wrap_yaw(move_yaw + k_pi);
+                        safe = ground_toward(safe_yaw, 1.0f, 2.4f);
+                    }
+                    if (safe) {
+                        float rel = angle_diff(brain.yaw, safe_yaw);
+                        move_fwd = cosf(rel) * 0.6f;
+                        move_left = sinf(rel);
+                    } else {
+                        move_fwd = 0.0f;
+                        move_left = 0.0f;
+                    }
+                    brain.goal_node = -1;
+                    brain.hold_on_arrival = false;
+                    brain.route_tick = 0;
+                }
+            }
+        }
+    }
+    // In the air. A jump goes where it was aimed: that is where the bot looked for somewhere to come down, and
+    // players do not change their minds half way over a gap. And nobody, jumping or knocked off their feet, steers
+    // out over a drop: with floor under it and none ahead the bot pulls back, and with none under it either it
+    // makes for the nearest place there is some.
+    if (brain.jump_air && on_ground && now_tick - brain.last_jump_tick > 4)
+        brain.jump_air = false;
+    // (None of it when something has thrown the bot: faster than anyone runs, or higher than anyone jumps. A man
+    // cannon knows where it is sending people, and steering against it drops them short.)
+    if (on_ground || in_vehicle) {
+        brain.launched = false;
+    } else if (!brain.launched) {
+        float thrown = sqrtf(moved_vec.i * moved_vec.i + moved_vec.j * moved_vec.j);
+        if ((thrown > 0.105f && thrown < 2.0f) || my_pos.z > brain.ground_pos.z + 1.3f) {
+            brain.launched = true;
+            tele_event(now_tick, player_absolute_index, "launch", (long)(thrown * 1000.0f), 0);
+        }
+    }
+    bool in_air = (!on_ground && fabsf(moved_up) > 0.004f);
+    if (!in_vehicle && in_air && !brain.launched) {
+        if (brain.jump_air && now_tick - brain.last_jump_tick < 60) {
+            if (brain.jump_dir_valid) {
+                float rel = angle_diff(brain.yaw, brain.jump_dir_yaw);
+                move_fwd = cosf(rel);
+                move_left = sinf(rel);
+            } else {
+                move_fwd = 0.0f;
+                move_left = 0.0f;
+            }
+        }
+        real_point3d feet = { my_pos.x, my_pos.y, my_pos.z + 0.3f };
+        real_vector3d under = { 0.0f, 0.0f, -6.9f };
+        float tu = 1.0f;
+        bool floor_under = bot_ray_solid(feet, under, me->unit_index, &tu) &&
+            feet.z - tu * 6.9f >= nav_floor_bottom();
+        float vel = sqrtf(moved_vec.i * moved_vec.i + moved_vec.j * moved_vec.j);
+        if (floor_under) {
+            bool pushing = (fabsf(move_fwd) > 0.1f || fabsf(move_left) > 0.1f);
+            float going = pushing ? brain.yaw + atan2f(move_left, move_fwd) : atan2f(moved_vec.j, moved_vec.i);
+            if ((pushing || vel > 0.02f) && drop_toward(going, 0.7f, 6.6f) > 90.0f) {
+                move_fwd = 0.0f;
+                move_left = 0.0f;
+                if (vel > 0.02f && vel < 0.5f) {
+                    float rel = angle_diff(brain.yaw, atan2f(-moved_vec.j, -moved_vec.i));
+                    move_fwd = cosf(rel);
+                    move_left = sinf(rel);
+                }
+            }
+        } else if (g_nav.count >= 8 && g_nav.flood_cursor >= g_nav.count) {
+            int back = nav_find_nearest(my_pos);
+            if (back >= 0) {
+                const real_point3d &bp = g_nav.nodes[back].pos;
+                float rel = angle_diff(brain.yaw, atan2f(bp.y - my_pos.y, bp.x - my_pos.x));
+                move_fwd = cosf(rel);
+                move_left = sinf(rel);
+            }
+        }
+    }
+    // Last of all: whatever it is doing, a bot on its feet does not walk off the map. Nothing but a long fall the
+    // way it is about to go, and it stops and thinks again.
+    if (!in_vehicle && (fabsf(move_fwd) > 0.1f || fabsf(move_left) > 0.1f)) {
+        float going = brain.yaw + atan2f(move_left, move_fwd);
+        float lethal = (brain.stuck_escape_ticks > 0 && brain.stuck_streak >= 3) ? 8.0f
+            : (brain.cliff_held_ticks >= 12 && now_tick - brain.cliff_held_tick <= 45) ? 6.6f : 3.6f;
+        float drop = on_ground ? drop_toward(going, 0.75f, lethal) : 0.0f;
+        bool off_map = (drop > 90.0f);
+        // Standing somewhere players do not walk (up on a railing, out on the rim of the map): the only way to go
+        // is back toward where they do.
+        if (on_ground && !off_map && brain.stuck_escape_ticks <= 0 && !nav_floor_known(my_pos)) {
+            int back = nav_find_nearest(my_pos);
+            if (back >= 0) {
+                const real_point3d &bp = g_nav.nodes[back].pos;
+                float bx = bp.x - my_pos.x, by = bp.y - my_pos.y;
+                if (bx * cosf(going) + by * sinf(going) < 0.0f) {
+                    float rel = angle_diff(brain.yaw, atan2f(by, bx));
+                    move_fwd = cosf(rel);
+                    move_left = sinf(rel);
+                    going = brain.yaw + atan2f(move_left, move_fwd);
+                    drop = drop_toward(going, 0.75f, lethal);
+                    off_map = (drop > 90.0f);
+                }
+            }
+        }
+        // (And just in front of its feet: a gap narrower than that still swallows a player.)
+        bool far_miss = off_map;
+        bool near_miss = (on_ground && drop_toward(going, 0.4f, lethal) > 90.0f);
+        if (near_miss)
+            off_map = true;
+        // A crack in the floor is not the edge of it. With level floor carrying on a step beyond (nothing in the
+        // way, the same height as here), a gap the rays fall through at only one of the two points is narrower
+        // than a foot and is walked over, as players do without noticing it; a wider one is hopped at a run.
+        if (on_ground && off_map) {
+            auto floor_at = [&](float dist) -> bool {
+                real_point3d chest = { my_pos.x, my_pos.y, my_pos.z + 0.62f };
+                real_vector3d out = { cosf(going) * dist, sinf(going) * dist, 0.0f };
+                if (bot_ray_solid(chest, out, me->unit_index, 0))
+                    return false;
+                real_point3d ahead = { chest.x + out.i, chest.y + out.j, chest.z };
+                real_vector3d down = { 0.0f, 0.0f, -1.07f };
+                float t = 1.0f;
+                if (!bot_ray_solid(ahead, down, me->unit_index, &t))
+                    return false;
+                return t * 1.07f > 0.22f; // the floor is within a step of where the bot stands
+            };
+            if (floor_at(1.15f) && floor_at(1.55f)) {
+                float run = sqrtf(moved_vec.i * moved_vec.i + moved_vec.j * moved_vec.j);
+                if (!(near_miss && far_miss)) {
+                    off_map = false;
+                    drop = 0.0f;
+                } else if (run > 0.05f && run < 0.5f && now_tick >= brain.jump_cooldown_tick) {
+                    do_jump(_bot_jump_bump, 20, true);
+                    off_map = false;
+                    drop = 0.0f;
+                }
+            }
+        }
+        // Somewhere a bot has already fallen from this match, going the same way.
+        if (on_ground && !off_map && brain.stuck_escape_ticks <= 0) {
+            int falls = g_nav.fall_count < 16 ? g_nav.fall_count : 16;
+            float gx = cosf(going), gy = sinf(going);
+            for (int k = 0; k < falls && !off_map; k++) {
+                const real_point3d &fp = g_nav.fall_pos[k];
+                float dx = fp.x - my_pos.x, dy = fp.y - my_pos.y;
+                // Standing at it, or walking up to it, and heading the way that bot went.
+                if (fabsf(fp.z - my_pos.z) < 1.0f && dx * dx + dy * dy < 1.3f * 1.3f &&
+                    gx * g_nav.fall_dx[k] + gy * g_nav.fall_dy[k] > 0.5f &&
+                    (dx * dx + dy * dy < 0.5f * 0.5f || dx * gx + dy * gy > 0.0f))
+                {
+                    off_map = true;
+                }
+            }
+        }
+        // Sliding along something at an angle to where it is pushing: the way it is really going counts too.
+        float moved_len = sqrtf(moved_vec.i * moved_vec.i + moved_vec.j * moved_vec.j);
+        if (on_ground && !off_map && moved_len > 0.03f && moved_len < 0.5f) {
+            float moved_yaw = atan2f(moved_vec.j, moved_vec.i);
+            if (fabsf(angle_diff(going, moved_yaw)) > 0.35f && drop_toward(moved_yaw, 0.75f, lethal) > 90.0f)
+                off_map = true;
+        }
+        // A real step down: only onto somewhere players walk, unless the bot is getting itself unstuck.
+        bool known = true;
+        bool hopping_down = (brain.cliff_held_ticks >= 12 && now_tick - brain.cliff_held_tick <= 45);
+        if (on_ground && !off_map && drop > 0.9f && brain.stuck_escape_ticks <= 0 && !hopping_down) {
+            real_point3d land = { my_pos.x + cosf(going) * 0.75f, my_pos.y + sinf(going) * 0.75f, my_pos.z - drop };
+            known = nav_floor_known(land);
+            // And room to land: ground a stride further on as well, not a beam or the lip of something. (A drop
+            // that is a leg of the route being walked is taken on trust: the graph only has ones a player lands.)
+            bool leg_drop = (brain.route_step_node >= 0 && brain.route_from_node >= 0 &&
+                brain.route_step_node < g_nav.count &&
+                g_nav.nodes[brain.route_step_node].pos.z < my_pos.z - 0.9f);
+            if (known && !leg_drop) {
+                float beyond = drop_toward(going, 1.5f, lethal);
+                known = (beyond < 90.0f && beyond < drop + 1.2f);
+            }
+            off_map = !known;
+        }
+        if (on_ground) {
+            brain.dbg_ground_drop = (short)(drop * 100.0f);
+            brain.dbg_ground_known = known ? 1 : 0;
+        }
+        if (on_ground && off_map) {
+            move_fwd = 0.0f;
+            move_left = 0.0f;
+            brain.still_tick = now_tick;
+            brain.goal_node = -1;
+            brain.hold_on_arrival = false;
+            brain.route_tick = 0;
+            brain.stuck_escape_ticks = 0;
+            brain.fight_spot_node = -1;
+            if (running_to_cover)
+                brain.has_cover = false;
+            if (move_branch == 4)
+                brain.approach_route_until_tick = now_tick + 60;
+            // On the way up to a spot to fight from: forget about spots for a few seconds, or the same one is picked
+            // again and the bot stands at the edge.
+            if (move_branch == 3)
+                brain.fight_spot_check_tick = now_tick + 150;
+            if (brain.dbg_edge < 250)
+                brain.dbg_edge++;
+            if (now_tick - brain.edge_stop_tick > 30) {
+                // A leg of a route that leads off the map: the link is suspect. (When the bot is on that leg and going
+                // along it. Stopped at an edge on its way across to the leg, it is the short cut that was wrong.)
+                if (brain.route_step_node >= 0 && brain.route_from_node >= 0 &&
+                    bot_on_leg(my_pos, brain.route_from_node, brain.route_step_node, 0.8f))
+                {
+                    const real_point3d &la = g_nav.nodes[brain.route_from_node].pos;
+                    const real_point3d &lb = g_nav.nodes[brain.route_step_node].pos;
+                    float lx = lb.x - la.x, ly = lb.y - la.y;
+                    float ll = sqrtf(lx * lx + ly * ly);
+                    if (ll > 0.01f && (lx * cosf(going) + ly * sinf(going)) / ll > 0.5f)
+                        nav_strike_edge(brain.route_from_node, brain.route_step_node);
+                }
+                tele_event(now_tick, player_absolute_index, "edge", move_branch, brain.mode);
+                if (bot_sim_enabled()) {
+                    char line[192];
+                    csnzprintf(line, sizeof(line), "botsim G t=%ld p=%ld x=%d y=%d z=%d tx=%d ty=%d tz=%d from=%d step=%d br=%d\n",
+                        now_tick, player_absolute_index, (int)(my_pos.x * 100.0f), (int)(my_pos.y * 100.0f),
+                        (int)(my_pos.z * 100.0f), (int)(nav_target.x * 100.0f), (int)(nav_target.y * 100.0f),
+                        (int)(nav_target.z * 100.0f), brain.route_from_node, brain.route_step_node, move_branch);
+                    port_write_error(line);
+                }
+            }
+            brain.edge_stop_tick = now_tick;
+        }
+    }
+    if (now_tick < brain.gandhi_crouch_until_tick && !best_enemy_unit && !in_vehicle)
+        flags |= (1UL << 0); // crouch held in the air to clear a ledge
+    if (bot_sim_enabled()) {
+        int slot = (int)(now_tick % 26);
+        float cy = cosf(brain.yaw), sy = sinf(brain.yaw);
+        brain.dbg_tr_x[slot] = (short)(my_pos.x * 100.0f);
+        brain.dbg_tr_y[slot] = (short)(my_pos.y * 100.0f);
+        brain.dbg_tr_tx[slot] = (short)(nav_target.x * 100.0f);
+        brain.dbg_tr_ty[slot] = (short)(nav_target.y * 100.0f);
+        brain.dbg_tr_step[slot] = (short)brain.route_step_node;
+        brain.dbg_tr_mx[slot] = (signed char)((move_fwd * cy - move_left * sy) * 100.0f);
+        brain.dbg_tr_my[slot] = (signed char)((move_fwd * sy + move_left * cy) * 100.0f);
+        brain.dbg_tr_br[slot] = (unsigned char)move_branch;
+    }
+
+    // ---- 6. Firing, Shot-Melee Combos, Cover-Flush Grenades, Equipment, Reload & Pickups ----
+    float primary_trigger = 0.0f;
+
+    // Helper check: make sure no teammate is right next to a grenade target before tossing.
+    auto grenade_safe_from_allies = [&](const real_point3d &target_pt) -> bool {
+        if (!team_game)
+            return true;
+        c_data_iterator<player_datum> ait;
+        ait.begin(players);
+        while (ait.next()) {
+            player_datum *al = ait.get_datum();
+            if (!al || al == me || (al->flags & 2) != 0 || al->unit_index == NONE)
+                continue;
+            if (is_enemy_player(me, al, team_game))
+                continue;
+            object_datum *au = (object_datum *)object_try_and_get_unsafe_and_verify_type(al->unit_index, _object_mask_unit);
+            if (au && vec_dist(au->position, target_pt) < 2.2f)
+                return false;
+        }
+        return true;
+    };
+
+    if (best_enemy_unit) {
+        // How far the crosshair is from where the bot is trying to put it. Until the bot has reacted to this
+        // enemy it is not aiming at them at all.
+        float aim_err = reaction_ready
+            ? fabsf(angle_diff(brain.yaw, desired_yaw)) + fabsf(brain.pitch - desired_pitch)
+            : 9.0f;
+
+        // Melee / Sword lunge / Classic Halo 3 Shot-Melee Beatdown!
+        if (holding_melee_only && best_enemy_dist < 1.45f && aim_err < 0.45f) {
+            if (now_tick >= brain.melee_cooldown_tick) {
+                flags |= (1UL << 6); // Right-trigger melee / sword lunge
+                primary_trigger = 1.0f;
+                brain.melee_cooldown_tick = now_tick + 11;
+            }
+        } else if (best_enemy_dist < skill.melee_range && aim_err < 0.42f &&
+                   (best_enemy_unit->object.shield_vitality <= 0.55f || best_enemy_dist < 0.80f))
+        {
+            if (now_tick >= brain.melee_cooldown_tick) {
+                flags |= (1UL << 5); // Crisp Halo 3 beatdown finish!
+                brain.melee_cooldown_tick = now_tick + 20;
+                tele_event(now_tick, player_absolute_index, "melee", (long)(best_enemy_dist * 100.0f), 0);
+            }
+        }
+
+        // Pull the trigger once the crosshair is about on the target as the bot sees it: a cone the size of a
+        // player at that distance (wide up close, narrow far away), a little looser for the weaker tiers. The
+        // misses come from the bot's read of the target being behind, not from firing wildly.
+        float fire_cone = clampf(0.30f / (best_enemy_dist > 0.5f ? best_enemy_dist : 0.5f), 0.022f, 0.30f) *
+            (1.25f - 0.08f * (float)brain.skill_tier);
+        if (reaction_ready && !holding_melee_only && !primary_empty && !needs_reload && weapon_heat < 0.88f &&
+            aim_err < fire_cone)
+        {
+            // Fast trigger cycling: 5-on/1-off up close (max AR/SMG melt + instant BR/Magnum edge),
+            // 3-on/1-off at range (max ROF on BR/Carbine/Sniper/Magnum + controlled bursts on autos).
+            brain.burst_tick++;
+            int cycle = (best_enemy_dist < 5.5f) ? 6 : 4;
+            if ((brain.burst_tick % cycle) < (cycle - 1)) {
+                primary_trigger = 1.0f;
+                flags |= (1UL << 18);
+            }
+        }
+
+        // Scope in at long range with zoomable weapons when not taking heavy fire.
+        if (best_enemy_dist > 8.0f && !took_damage && can_zoom_wep && scoped_wep) {
+            short z = unit_rotate_zoom_level(me->unit_index, -1);
+            if (z >= 0)
+                desired_zoom = z;
+        }
+
+        // Purposeful combat grenades (open mid-range fights, punish clusters, bounce at feet!).
+        if (has_grenade && now_tick >= brain.grenade_cooldown_tick &&
+            best_enemy_dist > 2.4f && best_enemy_dist < 10.5f && aim_err < 0.22f &&
+            grenade_safe_from_allies(best_enemy_unit->object.position))
+        {
+            float chance = skill.grenade_chance * (enemies_visible_count >= 2 ? 0.14f : 0.055f);
+            // Breaking off a fight: a grenade thrown back at whoever is following buys the time to get away.
+            bool covering = (brain.cover_nade_pending && retreating && now_tick - brain.retreat_started_tick <= 45 &&
+                best_enemy_dist < 8.0f);
+            if (covering)
+                chance = skill.grenade_chance * 0.5f;
+            if (bot_rand_float() < chance) {
+                brain.cover_nade_pending = false;
+                // Verify no wall right in front of our face so we don't bounce a frag back at ourselves!
+                real_vector3d throw_check = { cosf(brain.yaw) * 1.4f, sinf(brain.yaw) * 1.4f, 0.0f };
+                if (!bot_ray_solid(my_eye, throw_check, me->unit_index, 0)) {
+                    brain.pitch = clampf(brain.pitch + best_enemy_dist * 0.030f, -1.15f, 1.15f);
+                    flags |= (1UL << 28); // Throw grenade (event 56)
+                    brain.grenade_cooldown_tick = now_tick + 65;
+                    tele_event(now_tick, player_absolute_index, "nade", 0, (long)(best_enemy_dist * 100.0f));
+                }
+            }
+        }
+
+        // Pop equipment (e.g. Bubble Shield / Regenerator / Power Drain) when shields break in a fight!
+        if (my_unit->unit.equipment_object_index != NONE && cur_shield <= 0.12f && best_enemy_dist < 10.0f) {
+            if (bot_rand_float() < 0.18f)
+                flags |= (1UL << 4);
+        }
+    } else if (wants_cover_flush) {
+        // Flush enemy hiding behind cover or inside a container with a grenade!
+        float aim_err = fabsf(angle_diff(brain.yaw, desired_yaw));
+        if (aim_err < 0.20f && grenade_safe_from_allies(brain.last_known_enemy_pos)) {
+            real_vector3d throw_check = { cosf(brain.yaw) * 1.3f, sinf(brain.yaw) * 1.3f, 0.15f };
+            if (!bot_ray_solid(my_eye, throw_check, me->unit_index, 0)) {
+                flags |= (1UL << 28); // Flush grenade!
+                brain.grenade_cooldown_tick = now_tick + 65;
+                brain.flushed_last_known = true;
+                tele_event(now_tick, player_absolute_index, "nade", 1, (long)(last_known_dist * 100.0f));
+            }
+        }
+    }
+
+    // Reload when mag is empty (or low while out of combat).
+    if ((needs_reload || (low_mag && !best_enemy_unit)) && now_tick >= brain.reload_cooldown_tick) {
+        button_flags |= (1 << 2); // Tap reload
+        flags |= (1UL << 29);
+        brain.reload_cooldown_tick = now_tick + 55;
+    }
+
+    // Swap to secondary weapon if primary is completely empty (or needs reload mid-close-fight).
+    if ((primary_empty || (needs_reload && best_enemy_unit && best_enemy_dist < 4.5f)) &&
+        now_tick >= brain.swap_cooldown_tick)
+    {
+        short next_w = unit_weapon_next_index(me->unit_index, -1, cur_wslot, 1);
+        if (next_w >= 0 && next_w != cur_wslot) {
+            desired_weapons.weapon_indices[0] = (signed char)next_w;
+            desired_weapons.weapon_indices[1] = -1;
+            brain.swap_cooldown_tick = now_tick + 45;
+        }
+    }
+
+    // In a vehicle: get out. Bots do not know how to drive or crew one, and a bot left sitting in a seat does
+    // nothing for the rest of the match. (The press is repeated until it is out.)
+    if (in_vehicle && (now_tick % 15) == 0)
+        button_flags |= (1 << 1);
+
+    // Populate action_context (allows weapon pickup / vehicle interaction / melee lunge cleanly).
+    player_find_action_context(my_player_index, &action->action_context);
+    if ((flags & ((1UL << 5) | (1UL << 6))) != 0 && best_enemy_unit_index != NONE &&
+        action->action_context.melee_target_unit == NONE)
+    {
+        action->action_context.melee_target_unit = best_enemy_unit_index;
+    }
+    // (Only when what the action button would do is take a weapon: next to a vehicle it would climb in.)
+    if (want_pickup && !in_vehicle && action->action_context.interaction.object_index != NONE &&
+        now_tick >= brain.pickup_cooldown_tick &&
+        object_try_and_get_unsafe_and_verify_type(action->action_context.interaction.object_index, _object_mask_weapon))
+    {
+        button_flags |= (1 << 1); // Hold Action to swap/pick up nearby weapon
+        brain.pickup_cooldown_tick = now_tick + 60;
+    }
+
+    // Clamp bit-packed fields to player_action_encode ranges so bitstream encoding & Theater films stay valid.
+    if (desired_weapons.set_identifier < -1) desired_weapons.set_identifier = -1;
+    if (desired_weapons.set_identifier > 30) desired_weapons.set_identifier = 30;
+    for (int wi = 0; wi < 2; wi++) {
+        if (desired_weapons.weapon_indices[wi] < -1) desired_weapons.weapon_indices[wi] = -1;
+        if (desired_weapons.weapon_indices[wi] > 6) desired_weapons.weapon_indices[wi] = 6;
+    }
+    if (desired_grenade < -1) desired_grenade = -1;
+    if (desired_grenade > 6) desired_grenade = 6;
+    if (desired_zoom < -1) desired_zoom = -1;
+    if (desired_zoom > 2) desired_zoom = 2;
+
+    // ---- 7. Simulation log: where this bot is and what it is doing, once a second ----
+    if (bot_sim_enabled()) {
+        brain.tele_distance += vec_dist_2d(my_pos, brain.tele_last_pos);
+        brain.tele_last_pos = my_pos;
+        if (now_tick >= brain.tele_next_tick) {
+            brain.tele_next_tick = now_tick + 30;
+            int near_node = nav_find_nearest(my_pos);
+            long vantage = (near_node >= 0 && vec_dist(my_pos, g_nav.nodes[near_node].pos) < 3.0f)
+                ? (long)(g_nav.nodes[near_node].vantage * 100.0f) : -999;
+            char line[224];
+            csnzprintf(line, sizeof(line),
+                "botsim S t=%ld p=%ld x=%ld y=%ld z=%ld sh=%ld m=%s tg=%ld vis=%d v=%ld d=%ld f=%d br=%d w=%d\n",
+                now_tick, player_absolute_index, (long)(my_pos.x * 100.0f), (long)(my_pos.y * 100.0f),
+                (long)(my_pos.z * 100.0f), (long)(cur_shield * 100.0f), k_bot_mode_names[brain.mode],
+                best_enemy_handle != NONE ? (best_enemy_handle & 0xFFFF) : -1L, enemies_visible_count, vantage,
+                (long)(brain.tele_distance * 100.0f), primary_trigger > 0.0f ? 1 : 0, move_branch,
+                holding_melee_only ? 2 : (scoped_wep ? 1 : 0));
+            port_write_error(line);
+            brain.tele_distance = 0.0f;
+        }
+    }
+
+    // ---- 8. Fill final player_action ----
+    action->unit_valid = 1;
+    action->unit_flags = (unsigned long)(my_unit->unit.unit_input_flags & 0xFu);
+    action->facing.yaw = brain.yaw;
+    action->facing.pitch = brain.pitch;
+    action->move.x = clampf(move_fwd, -1.0f, 1.0f);
+    action->move.y = clampf(move_left, -1.0f, 1.0f);
+    action->primary = primary_trigger;
+    action->secondary = 0.0f;
+    action->flags = flags;
+    action->action_flags = (unsigned short)(button_flags & 0x3FFFu);
+    action->weapons = desired_weapons;
+    action->grenade = desired_grenade;
+    action->zoom = desired_zoom;
+    action->velocity_exceeds_motion_tracker_threshold =
+        ((flags & (1UL << 0)) == 0 && (move_fwd * move_fwd + move_left * move_left) > 0.25f);
+
+    return true;
+}

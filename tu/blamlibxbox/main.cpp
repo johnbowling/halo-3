@@ -696,6 +696,8 @@ static __forceinline bool main_rasterizer_thread_owns_device()
 void render_interpolation_apply();
 // PC (port/probe/extra/ui_mouse.cpp): title-menu cursor mode and pointer navigation after user_interface_update.
 void port_ui_mouse_tick();
+// PC (port/sdk/online/mp_bots.cpp): in a bot simulation run (HALO3_BOT_SIM), opens Custom Games and starts matches.
+extern "C" void port_bot_sim_director_tick(void);
 // PC (port/sdk/d3d/null_device.cpp): whether frames between ticks are drawn (HALO3_FPS above 30).
 extern "C" unsigned long port_d3d_frames_between_ticks(void);
 #endif
@@ -2808,6 +2810,7 @@ void main_loop_body()
         user_interface_update(seconds_elapsed);
 #if !defined(_XBOX) || defined(__clang__)
         port_ui_mouse_tick();
+        port_bot_sim_director_tick();
 #endif
         closed_caption_update();
         bink_playback_update();

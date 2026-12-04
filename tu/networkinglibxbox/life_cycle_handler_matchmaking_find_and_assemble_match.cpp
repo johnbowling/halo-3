@@ -203,6 +203,10 @@ static __forceinline void life_cycle_handler_matchmaking_find_and_assemble_match
     join->request_join_squad_to_target_group = false;
     join->request_join_group_to_group = false;
 }
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" void port_bots_matchmaking_find_update(void *group_session, void *squad_session, long elapsed_ms);
+#endif
+
 // @address 0x3e5a38 ?update_gathering@c_life_cycle_state_handler_matchmaking_find_and_assemble_match@@AAAXXZ
 void c_life_cycle_state_handler_matchmaking_find_and_assemble_match::update_gathering()
 {
@@ -216,6 +220,9 @@ void c_life_cycle_state_handler_matchmaking_find_and_assemble_match::update_gath
             network_join_flush_join_queue();
         join->join_queue_mode = _network_join_process_queued_group_joins;
     }
+#if !defined(_XBOX) || defined(__clang__)
+    port_bots_matchmaking_find_update(group, squad, find_assemble_network_time_since(m_time));
+#endif
     if (group_membership->get_established_peer_count() > squad->get_session_membership()->get_peer_count() ||
         (group_membership->all_peers_established() && session_has_minimum_player_count_to_start_game_in_hopper(group))) {
         if (flags.test(4))

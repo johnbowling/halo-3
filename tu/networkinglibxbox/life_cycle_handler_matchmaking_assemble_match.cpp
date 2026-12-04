@@ -210,6 +210,7 @@ void c_life_cycle_state_handler_matchmaking_assemble_match::handle_missing_requi
 #if !defined(_XBOX) || defined(__clang__)
 extern "C" int port_config_bot_backfill(void);
 extern "C" bool network_session_group_has_bot_cluster_peers(const c_network_session *session);
+extern "C" void port_bots_matchmaking_assemble_update(void *group_session, long elapsed_ms);
 #endif
 
 // @address 0x3e7218 ?ready_to_lockdown@c_life_cycle_state_handler_matchmaking_assemble_match@@AAA_NXZ
@@ -358,6 +359,9 @@ void c_life_cycle_state_handler_matchmaking_assemble_match::update()
             }
             if (!(m_flag_bits.test(5)))
             {
+#if !defined(_XBOX) || defined(__clang__)
+                port_bots_matchmaking_assemble_update(group, network_time_since(m_start_time));
+#endif
                 s_matchmaking_gather_party_properties properties;
                 if (get_gather_party_properties(&properties) &&
                     memcmp(&properties.session_properties, &m_advertised_properties, sizeof(m_advertised_properties)))

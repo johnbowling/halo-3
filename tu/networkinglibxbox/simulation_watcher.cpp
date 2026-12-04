@@ -509,9 +509,17 @@ bool c_simulation_watcher::get_player_is_in_game(long index, const s_player_iden
 }
 
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" bool port_is_virtual_bot_machine_id(const void *machine_identifier);
+#endif
+
 bool c_simulation_watcher::get_machine_connectivity(struct s_machine_identifier const * machine_identifier) const
 {
     bool connected = false;
+#if !defined(_XBOX) || defined(__clang__)
+    if (machine_identifier && port_is_virtual_bot_machine_id(machine_identifier))
+        return true;
+#endif
     if (m_observer && this->get_machine_index_by_identifier(machine_identifier) != NONE)
     {
         long channel_index = m_observer->observer_channel_find_by_machine_identifier(_network_observer_owner_simulation,
@@ -623,6 +631,10 @@ void c_simulation_watcher::notify_channel_died(long observer_channel_index)
 }
 
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" bool port_is_virtual_bot_address(const void *secure_address);
+#endif
+
 // @address 0x3d63d8 ?maintain_simulation_authority@c_simulation_watcher@@AAA_NPAVc_network_session@@JV?$c_static_flags@$0BA@@@PBUs_network_session_peer@@@Z
 bool c_simulation_watcher::maintain_simulation_authority(c_network_session *, long local_peer_index, c_static_flags<16>,
     const s_network_session_peer *)
@@ -650,6 +662,10 @@ bool c_simulation_watcher::maintain_simulation_authority(c_network_session *, lo
         {
             if (peer_index == local_peer_index)
                 continue;
+#if !defined(_XBOX) || defined(__clang__)
+            if (port_is_virtual_bot_address(&membership->m_current_membership.peers[peer_index].secure_address))
+                continue;
+#endif
             if (membership->m_current_membership.peers[peer_index].connection_state != 8)
                 continue;
             if (((1 << peer_index) & live_machine_mask) != 0)

@@ -151,6 +151,8 @@ extern "C" {
 char *getenv(const char *name);
 void port_write_error(const char *text);
 bool network_session_peer_is_known_bot(const c_network_session_membership *membership, long peer_index);
+bool port_is_virtual_bot_address(const void *secure_address);
+bool port_session_has_virtual_bots(const void *network_session);
 }
 #endif
 
@@ -204,6 +206,10 @@ s_network_session_find_host c_network_session::find_good_peer_to_be_host(e_bandw
         unsigned long player_flags = 0;
         if (TEST_BIT(excluded_peer_mask, peer_index))
             continue;
+#if !defined(_XBOX) || defined(__clang__)
+        if (port_is_virtual_bot_address(&membership->get_peer(peer_index)->secure_address))
+            continue;
+#endif
         long observer_channel_index = membership->m_peer_channels[peer_index].observer_channel_index;
         if (observer_channel_index != NONE && m_observer->m_channel_observers[observer_channel_index].state != 7)
             continue;
@@ -559,6 +565,10 @@ bool c_network_session::has_multiple_potential_hosts()
     while (!first_host_result.host_fully_connected);
     if (first_host_index == NONE)
         result = zero;
+#if !defined(_XBOX) || defined(__clang__)
+    else if (port_session_has_virtual_bots(this))
+        result = one;
+#endif
     else if ((unsigned int)hopper->require_hosts_on_multiple_teams != 0)
     {
         first_machine = NONE;

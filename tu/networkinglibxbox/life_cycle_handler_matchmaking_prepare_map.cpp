@@ -217,6 +217,10 @@ static __forceinline long prepare_map_map_variant_download_status()
 }
 
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" bool port_is_virtual_bot_player_id(const void *player_identifier);
+#endif
+
 // 0x3e9cd0
 // @address 0x3e9cd0 ?request_next_game_and_map@c_life_cycle_state_handler_matchmaking_prepare_map@@AAAXPAUs_replicated_life_cycle_matchmaking_progress_configuring_match@@@Z
 void c_life_cycle_state_handler_matchmaking_prepare_map::request_next_game_and_map(s_replicated_life_cycle_matchmaking_progress_configuring_match *progress)
@@ -228,6 +232,18 @@ void c_life_cycle_state_handler_matchmaking_prepare_map::request_next_game_and_m
         c_network_session_membership *membership = group->get_session_membership_for_update();
         long player_count = membership->m_current_membership.player_count;
         progress->current_veto_count = 0;
+#if !defined(_XBOX) || defined(__clang__)
+        long human_veto_count = 0;
+        for (long pi = membership->get_first_player(); pi != NONE; pi = membership->get_next_player(pi)) {
+            const s_network_session_player *pl = membership->get_player(pi);
+            if (!port_is_virtual_bot_player_id(&pl->identifier)) {
+                human_veto_count++;
+                if (pl->configuration.client.ready)
+                    progress->current_veto_count++;
+            }
+        }
+        progress->max_veto_count = human_veto_count > 0 ? human_veto_count : player_count;
+#else
         progress->max_veto_count = player_count;
         long player_index = membership->get_first_player();
         if (player_index != NONE)
@@ -239,6 +255,7 @@ void c_life_cycle_state_handler_matchmaking_prepare_map::request_next_game_and_m
                 player_index = membership->get_next_player(player_index);
             } while (player_index != NONE);
         }
+#endif
         long countdown_start = m_time2;
         bool time_enabled = g_network_time_globals.enabled;
         long time;

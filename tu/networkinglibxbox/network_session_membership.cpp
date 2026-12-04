@@ -368,6 +368,10 @@ static __forceinline long network_session_membership_find_observer_channel(c_net
     return channel_index;
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" bool port_is_virtual_bot_address(const void *secure_address);
+#endif
+
 bool c_network_session_membership::add_peer_internal(long peer_index, e_network_session_peer_state connection_state, long peer_version,
     const s_transport_secure_address *secure_address, unsigned __int64 join_nonce, unsigned __int64 party_nonce, unsigned long join_start_time)
 {
@@ -380,7 +384,12 @@ bool c_network_session_membership::add_peer_internal(long peer_index, e_network_
     s_transport_secure_address own_address;
     if (!transport_secure_address_get(&own_address))
         memset(&own_address, 0, sizeof(own_address));
+#if !defined(_XBOX) || defined(__clang__)
+    if (network_session && !transport_secure_address_compare(secure_address, &own_address) &&
+        !port_is_virtual_bot_address(secure_address)) {
+#else
     if (network_session && !transport_secure_address_compare(secure_address, &own_address)) {
+#endif
         observer_index = network_session_membership_find_observer_channel(observer, network_session->observer_owner(), secure_address);
         if (observer_index == -1)
             observer_index = observer->allocate_observer(network_session->observer_owner(), secure_address);

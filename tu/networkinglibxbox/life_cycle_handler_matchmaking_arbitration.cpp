@@ -253,6 +253,10 @@ static __forceinline bool life_cycle_arbitration_missing_clear(const unsigned lo
         (result) = true; \
 } while (0)
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" bool port_is_virtual_bot_player_id(const void *player_identifier);
+#endif
+
 bool c_life_cycle_state_handler_matchmaking_arbitration::session_membership_matches_arbitration_registration_results()
 {
     bool result = true;
@@ -260,7 +264,17 @@ bool c_life_cycle_state_handler_matchmaking_arbitration::session_membership_matc
     c_network_session *session = manager->m_group_session;
     const c_network_session_membership *membership = session->get_session_membership_for_update();
     const s_network_session_matchmaking_hopper *hopper = life_cycle_arbitration_hopper(session);
+#if !defined(_XBOX) || defined(__clang__)
+    long expected_registrants = 0;
+    for (long pi = 0; pi < 16; ++pi) {
+        if (life_cycle_arbitration_player_valid(membership, pi) &&
+            !port_is_virtual_bot_player_id(&membership->m_current_membership.players[pi].identifier))
+            expected_registrants++;
+    }
+    if (hopper->is_ranked && expected_registrants != arbitration_result.registrant_count) {
+#else
     if (hopper->is_ranked && membership->m_current_membership.player_count != arbitration_result.registrant_count) {
+#endif
         result = false;
     } else {
         unsigned long missing_players[1];
@@ -270,6 +284,10 @@ bool c_life_cycle_state_handler_matchmaking_arbitration::session_membership_matc
         for (player_index = 0; player_index < 16; ++player_index) {
             if (life_cycle_arbitration_player_valid(membership, player_index)) {
                 const s_network_session_player *player = &membership->m_current_membership.players[player_index];
+#if !defined(_XBOX) || defined(__clang__)
+                if (port_is_virtual_bot_player_id(&player->identifier))
+                    continue;
+#endif
                 if (hopper->is_ranked || !life_cycle_arbitration_guest(&player->configuration.client.xuid)) {
                     const s_network_session_peer *peer = &membership->m_current_membership.peers[player->peer_index];
                     unsigned __int64 machine_id = 0;

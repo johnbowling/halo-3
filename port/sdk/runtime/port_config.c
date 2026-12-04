@@ -117,6 +117,8 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "4-player local and System Link campaign co-op: 1 on, 0 off" },
     { k_section_network, "bot_backfill", "HALO3_BOT_BACKFILL", k_kind_choice, 1, 0, 0, k_bot_backfill_modes, "normal",
       "matchmaking bot backfill when gathering: normal, delay (hold slots for humans 45s), or off (humans only)" },
+    { k_section_network, "custom_bots", "HALO3_CUSTOM_BOTS", k_kind_number, 1, 0, 15, 0, "0",
+      "number of built-in bots to add to your Custom Games lobby when hosting (0 to 15)" },
     { k_section_network, "upnp", "HALO3_UPNP", k_kind_flag, 1, 0, 0, 0, "1",
       "ask the router (UPnP IGD or NAT-PMP) to forward the online UDP port so peers connect directly: 1 on, 0 off" },
     { k_section_paths, "maps_dir", "HALO3_DISC", k_kind_path, 0, 0, 0, 0, "",
@@ -166,7 +168,8 @@ static int exported(int setting)
            setting != PORT_SETTING_DRAW_DISTANCE && setting != PORT_SETTING_ANISOTROPY &&
            setting != PORT_SETTING_SHADOW_RES && setting != PORT_SETTING_SPLITSCREEN_QUALITY &&
            setting != PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD && setting != PORT_SETTING_MIC_DEVICE &&
-           setting != PORT_SETTING_COOP_4P && setting != PORT_SETTING_BOT_BACKFILL && setting != PORT_SETTING_UPNP;
+           setting != PORT_SETTING_COOP_4P && setting != PORT_SETTING_BOT_BACKFILL &&
+           setting != PORT_SETTING_CUSTOM_BOTS && setting != PORT_SETTING_UPNP;
 }
 
 static const char k_file_comment[] =
@@ -1448,6 +1451,22 @@ PORT_MS_ABI int port_config_bot_backfill(void)
     if (same(value, "off"))
         return 2;
     return 0;
+}
+
+PORT_MS_ABI int port_config_custom_bots(void)
+{
+    char value[PORT_CONFIG_VALUE];
+    config_lock();
+    current(PORT_SETTING_CUSTOM_BOTS, value);
+    config_unlock();
+    int n = 0;
+    for (unsigned long i = 0; value[i] >= '0' && value[i] <= '9'; i++)
+        n = n * 10 + (value[i] - '0');
+    if (n < 0)
+        n = 0;
+    if (n > 15)
+        n = 15;
+    return n;
 }
 
 PORT_MS_ABI unsigned int port_config_mic_device(char *out, unsigned int capacity)

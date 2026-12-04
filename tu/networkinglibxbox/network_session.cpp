@@ -82,6 +82,9 @@ void port_write_error(const char *text);
 int port_config_bot_backfill(void);
 int port_bot_is_known(const unsigned short *gamertag);
 int port_bot_learn(const unsigned short *gamertag);
+bool port_is_virtual_bot_address(const void *secure_address);
+void port_bots_session_idle(void *network_session);
+void port_bots_make_room_for_join(void *network_session, long incoming_players);
 }
 char *csnzprintf(char *buffer, unsigned int size, const char *format, ...);
 
@@ -199,7 +202,7 @@ static void learn_bots_from_membership(const c_network_session_membership *membe
         port[p] = 0;
     }
     for (long p = membership->get_first_peer(); p != -1 && p < 16; p = membership->get_next_peer(p)) {
-        if (p == membership->local_peer_index())
+        if (p == membership->local_peer_index() || port_is_virtual_bot_address(&membership->get_peer(p)->secure_address))
             continue;
         ip[p] = extract_peer_ip(&membership->get_peer(p)->secure_address);
         port[p] = extract_peer_port(&membership->get_peer(p)->secure_address);
@@ -256,7 +259,8 @@ extern "C" bool network_session_group_has_bot_cluster_peers(const c_network_sess
         if (p == membership->local_peer_index())
             continue;
         unsigned long ip = extract_peer_ip(&membership->get_peer(p)->secure_address);
-        if (is_known_bot_cluster_ip(ip) || peer_has_known_bot(membership, p))
+        if (is_known_bot_cluster_ip(ip) || peer_has_known_bot(membership, p) ||
+            port_is_virtual_bot_address(&membership->get_peer(p)->secure_address))
             return true;
     }
     return false;
@@ -794,6 +798,20 @@ bool c_network_session::host_delegate_host(long peer_index, bool option1, bool o
 {
     bool result = false;
     if (host_established()) {
+#if !defined(_XBOX) || defined(__clang__)
+        if (peer_index == -1) {
+            bool has_remote_human = false;
+            const c_network_session_membership *m = &m_session_membership;
+            for (long p = m->get_first_peer(); p != -1; p = m->get_next_peer(p)) {
+                if (p != m->m_local_peer_index && !port_is_virtual_bot_address(&m->m_current_membership.peers[p].secure_address)) {
+                    has_remote_human = true;
+                    break;
+                }
+            }
+            if (!has_remote_human)
+                return false;
+        }
+#endif
         change_local_state_host_handoff(peer_index, false, option1, option2);
         result = true;
     }
@@ -1854,8 +1872,16 @@ e_network_join_refuse_reason c_network_session::can_accept_join_request(const s_
                 }
             }
         }
+#if !defined(_XBOX) || defined(__clang__)
+        if (result == 0 && session_is_full(peer_count, player_count)) {
+            port_bots_make_room_for_join(const_cast<c_network_session *>(this), player_count);
+            if (session_is_full(peer_count, player_count))
+                result = _network_join_refuse_reason_squad_full;
+        }
+#else
         if (result == 0 && session_is_full(peer_count, player_count))
             result = _network_join_refuse_reason_squad_full;
+#endif
 #if !defined(_XBOX) || defined(__clang__)
         // Bot backfill control (Start Menu > Settings > Audio & Network > Bot Backfill):
         //   0 (normal): allow bot clusters right away
@@ -2642,6 +2668,7 @@ __forceinline void c_network_session::idle()
         (*(c_network_session_parameters *)m_session_parameters).update();
 
 #if !defined(_XBOX) || defined(__clang__)
+        port_bots_session_idle(this);
         // Learn bot gamertags from bot servers in any online session (twice a second at most).
         // One timer per session type: the squad session idles first each frame and must not starve the group's.
         if (m_session_class == _network_session_class_xbox_live && established() && m_session_type >= 0 &&
@@ -2664,7 +2691,8 @@ __forceinline void c_network_session::idle()
                     g_gather_window_start_ms = now_ms;
                 }
                 for (long p = m_session_membership.get_first_peer(); p != -1; p = m_session_membership.get_next_peer(p)) {
-                    if (p != m_session_membership.local_peer_index())
+                    if (p != m_session_membership.local_peer_index() &&
+                        !port_is_virtual_bot_address(&m_session_membership.get_peer(p)->secure_address))
                         record_peer_endpoint(&m_session_membership.get_peer(p)->secure_address, now_ms);
                 }
                 if (port_config_bot_backfill() == 2) {

@@ -1035,6 +1035,10 @@ bool c_network_session_parameters::parameters_valid(unsigned __int64 mask) const
     return result;
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" bool port_is_virtual_bot_address(const void *secure_address);
+#endif
+
 // 0x3f8b20
 bool c_network_session_parameters::parameters_transmitted_to_peers(unsigned __int64 mask) const
 {
@@ -1045,6 +1049,10 @@ bool c_network_session_parameters::parameters_transmitted_to_peers(unsigned __in
     {
         if (peer_index == host_peer_index)
             continue;
+#if !defined(_XBOX) || defined(__clang__)
+        if (port_is_virtual_bot_address(&membership->get_peer(peer_index)->secure_address))
+            continue;
+#endif
         unsigned __int64 parameters_requiring_update = 0;
         for (long parameter_index = 0; parameter_index < k_network_session_parameter_type_count; parameter_index++)
         {
@@ -3151,6 +3159,10 @@ void c_network_session_parameters::check_to_send_updates()
     {
         if (peer_index == local_peer_index)
             continue;
+#if !defined(_XBOX) || defined(__clang__)
+        if (port_is_virtual_bot_address(&membership->get_peer(peer_index)->secure_address))
+            continue;
+#endif
         bool connected = membership->get_peer(peer_index)->connection_state >= 4;
         if (!connected)
             continue;

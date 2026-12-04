@@ -1487,6 +1487,10 @@ extern "C" void simulation_world_update_disconnected(c_simulation_world *world)
     world->change_state_joining(((c_simulation_watcher *)world->m_watcher)->m_machine_valid_mask);
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" bool port_is_virtual_bot_machine_id(const void *machine_identifier);
+#endif
+
 // @address 0x3be188 ?update_authority_join_progress@c_simulation_world@@AAAXXZ
 void c_simulation_world::update_authority_join_progress()
 {
@@ -1499,6 +1503,12 @@ void c_simulation_world::update_authority_join_progress()
     for (long machine_index = 0; machine_index < 16; machine_index++) {
         unsigned long bit = 1 << machine_index;
         if ((bit & join_flags) != 0 && machine_index != m_local_machine_index) {
+#if !defined(_XBOX) || defined(__clang__)
+            if (port_is_virtual_bot_machine_id(&((c_simulation_watcher *)m_watcher)->m_machine_identifiers[machine_index])) {
+                joined |= bit;
+                continue;
+            }
+#endif
             c_simulation_view *view = get_client_view_by_machine_index(machine_index);
             joining |= bit;
             if (view && !view->is_dead()) {
@@ -2021,6 +2031,20 @@ extern "C" void simulation_world_update_active(c_simulation_world *world)
     {
         bool aborted = false;
         unsigned long local_machine_mask = 1 << world->m_local_machine_index;
+#if !defined(_XBOX) || defined(__clang__)
+        {
+            c_simulation_watcher *bot_watcher = (c_simulation_watcher *)world->m_watcher;
+            if (bot_watcher) {
+                for (long m = 0; m < 16; m++) {
+                    if ((bot_watcher->m_machine_valid_mask & (1ul << m)) != 0 &&
+                        port_is_virtual_bot_machine_id(&bot_watcher->m_machine_identifiers[m]))
+                    {
+                        local_machine_mask |= (1ul << m);
+                    }
+                }
+            }
+        }
+#endif
         s_simulation_world_view_iterator iterator;
         c_simulation_view *view;
         iterator.type_mask = 20;

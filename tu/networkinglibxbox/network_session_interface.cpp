@@ -1140,6 +1140,10 @@ extern "C" bool network_squad_session_boot_player(long peer_index)
   return result;
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" bool port_is_virtual_bot_address(const void *secure_address);
+#endif
+
 // 0x3b24d8
 void network_session_calculate_peer_connectivity(c_network_session *session, s_network_session_peer_connectivity *connectivity)
 {
@@ -1155,7 +1159,12 @@ void network_session_calculate_peer_connectivity(c_network_session *session, s_n
       peer_index = membership->get_next_peer(peer_index))
   {
     bool connectable = false, probed = false;
+#if !defined(_XBOX) || defined(__clang__)
+    if (peer_index == membership->m_local_peer_index ||
+        port_is_virtual_bot_address(&membership->m_current_membership.peers[peer_index].secure_address)) {
+#else
     if (peer_index == membership->m_local_peer_index) {
+#endif
       connectable = true;
       probed = true;
     } else {
