@@ -144,7 +144,7 @@ def main():
     ap.add_argument("--exe", default="", help="game executable (default: build-pc/win64/probe/halo3_probe.exe)")
     ap.add_argument("--ab", type=int, default=0,
                     help="experiment: turn behaviours off for the odd-numbered players and compare the halves. "
-                         "Sum of 1 retreat, 2 grenade dodge, 4 evade jump, 8 high ground, 16 pursuit, 32 motion tracker")
+                         "Sum of 1 retreat, 2 grenade dodge, 4 evade jump, 8 high ground, 16 pursuit, 32 motion tracker, 64 adaptive routes")
     ap.add_argument("--teams", type=int, default=None, choices=(0, 1), help="1 = team game, 0 = free for all")
     ap.add_argument("--maps", default="",
                     help="map ids to play, one per match in turn, e.g. 30,320,390 (30 Last Resort, 300 Construct, "
