@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Halo 3 PC port: a self-hosted online server (accounts, matchmaking sessions, player statistics, the H3RL UDP relay
-// and the title storage that holds the matchmaking playlists). No dependencies beyond Node.js 18+.
+// Halo 3 PC port: a self-hosted online server (accounts, friends and game invites, matchmaking sessions, player
+// statistics, the H3RL UDP relay and the title storage that holds the matchmaking playlists). No dependencies beyond
+// Node.js 18+.
 //
 // The contract it implements is the one the game's client code expects (port/sdk/online/live.c and lan.c). Three
 // listeners:
@@ -12,7 +13,7 @@
 // Environment:
 //   PUBLIC_IP     the server's public IPv4, given to the game as the title-storage address (default: resolved from
 //                 the Host the game used)
-//   DATA_DIR      where accounts, player statistics (EXP) and the ticket key are kept (default ./data)
+//   DATA_DIR      where accounts, friends, player statistics (EXP) and the ticket key are kept (default ./data)
 //   STORAGE_DIR   title storage root (default ./title_storage)
 //   API_HOST      address the API listens on (default 127.0.0.1: behind the HTTPS proxy)
 //   MONTHLY_MB    outgoing data allowed a calendar month (0 = no limit). Past it the relay stops carrying game
@@ -136,12 +137,50 @@ function saveStats() {
     if (!statsTimer)
         statsTimer = setTimeout(writeStatsFiles, 1000);
 }
-// a restart (systemd sends SIGTERM) must not lose the results of the last second
+// Friends: who is friends with whom (always both ways) and the friend requests still waiting for an answer.
+const FRIENDS_FILE = path.join(DATA_DIR, 'friends.json');
+const MAX_FRIENDS = 100; // the console's own limit, and the most the game asks for
+const MAX_REQUESTS = 20; // waiting for one player's answer
+const friendsOf = new Map(); // xuid -> Set of xuids
+const requestsTo = new Map(); // xuid -> Map: the xuid that asked -> when
+try {
+    const kept = JSON.parse(fs.readFileSync(FRIENDS_FILE, 'utf8'));
+    for (const [xuid, list] of Object.entries(kept.friends || {}))
+        friendsOf.set(xuid, new Set(list));
+    for (const [xuid, asked] of Object.entries(kept.requests || {}))
+        requestsTo.set(xuid, new Map(Object.entries(asked)));
+} catch (e) {
+    if (e.code !== 'ENOENT')
+        throw e;
+}
+
+let friendsTimer = null;
+function writeFriendsFile() {
+    friendsTimer = null;
+    const value = {
+        friends: Object.fromEntries([...friendsOf].filter(([, set]) => set.size).map(([xuid, set]) => [xuid, [...set]])),
+        requests: Object.fromEntries([...requestsTo].filter(([, asked]) => asked.size)
+            .map(([xuid, asked]) => [xuid, Object.fromEntries(asked)])),
+    };
+    const tmp = FRIENDS_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
+    fs.renameSync(tmp, FRIENDS_FILE);
+}
+function saveFriends() {
+    if (!friendsTimer)
+        friendsTimer = setTimeout(writeFriendsFile, 1000);
+}
+
+// a restart (systemd sends SIGTERM) must not lose the results or the friends of the last second
 for (const signal of ['SIGTERM', 'SIGINT'])
     process.on(signal, () => {
         if (statsTimer) {
             clearTimeout(statsTimer);
             writeStatsFiles();
+        }
+        if (friendsTimer) {
+            clearTimeout(friendsTimer);
+            writeFriendsFile();
         }
         process.exit(0);
     });
@@ -707,6 +746,203 @@ function routeSearch(req, body) {
     return [200, { sessions: results.slice(0, maxResults).map((r) => r[2]) }];
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// friends and game invites. A refusal here is never a 404: the game takes a 404 on these routes to mean that the
+// server has none of them, and stops asking.
+
+const INVITE_TTL_MS = 10 * 60000; // a lobby an invite names does not wait long
+const MAX_INVITES = 8; // the game keeps the newest 8
+// xuid -> the game invites waiting for that player, oldest first:
+// { id, from, fromGamertag, sessionClass, session, expires }. Not kept across a restart.
+const invitesTo = new Map();
+
+const areFriends = (a, b) => friendsOf.has(a) && friendsOf.get(a).has(b);
+const friendCount = (xuid) => (friendsOf.has(xuid) ? friendsOf.get(xuid).size : 0);
+
+// A number that changes whenever a player's friends do (and with a restart of this server): the game reads its
+// friends list again when the poll shows another one. It fits 31 bits.
+const STAMP_BASE = (Math.floor(Date.now() / 1000) % 0x100000) * 0x400;
+const friendChanges = new Map(); // xuid -> how many times its friends changed since the start
+const friendsStamp = (xuid) => STAMP_BASE + ((friendChanges.get(xuid) || 0) % 0x400);
+const friendsChanged = (...xuids) => xuids.forEach((x) => friendChanges.set(x, (friendChanges.get(x) || 0) + 1));
+
+function makeFriends(a, b) {
+    for (const [x, y] of [[a, b], [b, a]]) {
+        if (!friendsOf.has(x))
+            friendsOf.set(x, new Set());
+        friendsOf.get(x).add(y);
+        if (requestsTo.has(x))
+            requestsTo.get(x).delete(y);
+    }
+    friendsChanged(a, b);
+    saveFriends();
+}
+
+function inMatch(xuid) {
+    for (const s of sessions.values())
+        if (s.state === 'in_game' && (s.hostXuid === xuid || s.members.has(xuid)))
+            return true;
+    return false;
+}
+
+const named = (xuid) => ({ xuid, gamertag: accounts.get(xuid).gamertag });
+
+// the friend requests waiting for `xuid`'s answer, newest first
+function requestsFor(xuid) {
+    return [...(requestsTo.get(xuid) || [])].filter(([from]) => accounts.has(from))
+        .sort((a, b) => b[1] - a[1]).map(([from]) => named(from));
+}
+
+function routeFriends(req) {
+    const me = authAccount(req).xuid;
+    const friends = [...(friendsOf.get(me) || [])].filter((x) => accounts.has(x)).map((x) => {
+        const on = !!online(x);
+        return { ...named(x), online: on, state: !on ? 'offline' : inMatch(x) ? 'in_game' : 'online' };
+    });
+    friends.sort((a, b) => (b.online - a.online) || a.gamertag.localeCompare(b.gamertag));
+    const sent = [];
+    for (const [to, asked] of requestsTo)
+        if (asked.has(me) && accounts.has(to))
+            sent.push(named(to));
+    return [200, { friends, requests: requestsFor(me), sent }];
+}
+
+// friend requests sent per account: 20 an hour
+const requestTimes = new Map();
+function requestAllowed(xuid) {
+    const list = (requestTimes.get(xuid) || []).filter((t) => now() - t < 3600000);
+    if (list.length >= 20)
+        return false;
+    list.push(now());
+    requestTimes.set(xuid, list);
+    return true;
+}
+
+// the account a body names, by "xuid" or by "gamertag"
+function namedAccount(body) {
+    if (typeof body.xuid === 'string' && HEX16.test(body.xuid))
+        return accounts.get(upper(body.xuid)) || null;
+    if (typeof body.gamertag === 'string')
+        return byName.get(body.gamertag.trim().toLowerCase()) || null;
+    return null;
+}
+
+function routeFriendAction(req, action, body) {
+    const me = authAccount(req);
+    const other = namedAccount(body);
+    if (!other)
+        throw new HttpError(422, 'unknown_player', 'No player has that gamertag.');
+    if (other.xuid === me.xuid)
+        throw new HttpError(422, 'self', 'That is your own gamertag.');
+    const answer = (status) => [200, { status, xuid: other.xuid, gamertag: other.gamertag }];
+    const asked = requestsTo.get(me.xuid); // who asked me
+    const room = () => {
+        if (friendCount(me.xuid) >= MAX_FRIENDS)
+            throw new HttpError(409, 'full', 'Your friends list is full.');
+        if (friendCount(other.xuid) >= MAX_FRIENDS)
+            throw new HttpError(409, 'full', `${other.gamertag}'s friends list is full.`);
+    };
+    switch (action) {
+    case 'request': {
+        if (areFriends(me.xuid, other.xuid))
+            return answer('friends');
+        room();
+        if (asked && asked.has(other.xuid)) { // they asked first: this is the answer
+            makeFriends(me.xuid, other.xuid);
+            log('friends', JSON.stringify(me.gamertag), 'and', JSON.stringify(other.gamertag));
+            return answer('friends');
+        }
+        if (!requestsTo.has(other.xuid))
+            requestsTo.set(other.xuid, new Map());
+        const theirs = requestsTo.get(other.xuid);
+        if (!theirs.has(me.xuid)) {
+            if (theirs.size >= MAX_REQUESTS)
+                throw new HttpError(409, 'busy', `${other.gamertag} has too many friend requests waiting.`);
+            if (!requestAllowed(me.xuid))
+                throw new HttpError(429, 'rate_limited', 'Too many friend requests. Try again later.');
+            theirs.set(me.xuid, now());
+            saveFriends();
+        }
+        return answer('requested');
+    }
+    case 'answer': {
+        if (!asked || !asked.has(other.xuid))
+            throw new HttpError(409, 'no_request', 'That friend request is no longer waiting.');
+        if (body.accepted !== true) {
+            asked.delete(other.xuid);
+            saveFriends();
+            return answer('declined');
+        }
+        room();
+        makeFriends(me.xuid, other.xuid);
+        log('friends', JSON.stringify(me.gamertag), 'and', JSON.stringify(other.gamertag));
+        return answer('friends');
+    }
+    case 'remove': { // a friend, or a request either of the two sent
+        for (const [x, y] of [[me.xuid, other.xuid], [other.xuid, me.xuid]]) {
+            if (friendsOf.has(x))
+                friendsOf.get(x).delete(y);
+            if (requestsTo.has(x))
+                requestsTo.get(x).delete(y);
+            if (invitesTo.has(x))
+                invitesTo.set(x, invitesTo.get(x).filter((i) => i.from !== y));
+        }
+        friendsChanged(me.xuid, other.xuid);
+        saveFriends();
+        return answer('removed');
+    }
+    default:
+        throw new HttpError(404, 'not_found', 'No such route.');
+    }
+}
+
+const waitingInvites = (xuid) => (invitesTo.get(xuid) || []).filter((i) => i.expires > now());
+
+function routeInvites(req, action, body) {
+    const me = authAccount(req);
+    switch (action) {
+    case 'send': {
+        const session = body.session || {};
+        const sessionClass = +body.sessionClass;
+        if (!HEX16.test(session.sessionId || '') || (sessionClass !== 1 && sessionClass !== 2) ||
+            typeof session.xnaddr !== 'string' || Buffer.from(session.xnaddr, 'base64').length !== 36 ||
+            typeof session.xnkey !== 'string' || Buffer.from(session.xnkey, 'base64').length !== 16)
+            throw new HttpError(400, 'invalid', 'The invite names no lobby.');
+        const to = new Set((Array.isArray(body.to) ? body.to : []).slice(0, 16)
+            .filter((x) => typeof x === 'string' && HEX16.test(x)).map(upper));
+        let sent = 0;
+        for (const xuid of to) {
+            if (!areFriends(me.xuid, xuid))
+                continue;
+            // one invite from a player at a time: a new one replaces the one before
+            const list = waitingInvites(xuid).filter((i) => i.from !== me.xuid);
+            list.push({
+                id: crypto.randomBytes(12).toString('hex'), from: me.xuid, fromGamertag: me.gamertag, sessionClass,
+                session: { sessionId: upper(session.sessionId), xnaddr: session.xnaddr, xnkey: session.xnkey },
+                expires: now() + INVITE_TTL_MS,
+            });
+            invitesTo.set(xuid, list.slice(-MAX_INVITES));
+            sent++;
+        }
+        if (!sent)
+            throw new HttpError(403, 'not_friends', 'Game invites go to friends only.');
+        return [200, { sent }];
+    }
+    case 'poll':
+        // what waits for this player: the game invites, and the friend requests (the game announces a new one)
+        return [200, {
+            invites: waitingInvites(me.xuid).map(({ expires, ...invite }) => invite), requests: requestsFor(me.xuid),
+            friendsStamp: friendsStamp(me.xuid),
+        }];
+    case 'ack':
+        if (invitesTo.has(me.xuid))
+            invitesTo.set(me.xuid, invitesTo.get(me.xuid).filter((i) => i.id !== body.id));
+        return [200, {}];
+    default:
+        throw new HttpError(404, 'not_found', 'No such route.');
+    }
+}
+
 function storageAddress(req) {
     if (PUBLIC_IP)
         return Promise.resolve(PUBLIC_IP);
@@ -783,7 +1019,16 @@ async function handleApi(req, res, raw) {
         if (sm[2] && m === 'POST')
             return routeSession(req, sid, sm[2].toLowerCase(), body);
     }
-    // friends and invites are not kept: the game treats 404 as "not supported"
+    if (m === 'GET' && p === '/xlive/v1/friends')
+        return routeFriends(req);
+    const fm = /^\/xlive\/v1\/friends\/(request|answer|remove)$/.exec(p);
+    if (fm && m === 'POST')
+        return routeFriendAction(req, fm[1], body);
+    if (m === 'GET' && p === '/xlive/v1/invites/poll')
+        return routeInvites(req, 'poll', body);
+    const im = /^\/xlive\/v1\/invites\/(send|ack)$/.exec(p);
+    if (im && m === 'POST')
+        return routeInvites(req, im[1], body);
     throw new HttpError(404, 'not_found', 'No such route.');
 }
 
@@ -984,6 +1229,16 @@ setInterval(() => {
     for (const [ip, list] of creations)
         if (!list.some((x) => t - x < 3600000))
             creations.delete(ip);
+    for (const [xuid, list] of requestTimes)
+        if (!list.some((x) => t - x < 3600000))
+            requestTimes.delete(xuid);
+    for (const [xuid, list] of invitesTo) {
+        const waiting = list.filter((i) => i.expires > t);
+        if (waiting.length)
+            invitesTo.set(xuid, waiting);
+        else
+            invitesTo.delete(xuid);
+    }
 }, 10000).unref();
 
 api.listen(API_PORT, API_HOST, () => log(`api on ${TLS_CERT ? 'https' : 'http'}://${API_HOST}:${API_PORT}`));

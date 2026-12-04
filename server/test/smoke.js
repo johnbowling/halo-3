@@ -235,14 +235,82 @@ async function main() {
     await write(a.token, b.xuid, 0, 1, 0, 0); // the next match in the same session, which b quits
     assert.deepStrictEqual((await read(b.xuid))[0], { ...won[0], 5: 1, 13: 2, 8: 1700000000 });
     [st, body] = await call('POST', '/xlive/v1/accounts', { gamertag: 'Charlie Three' });
-    [st] = await write(body.token, b.xuid, 9, 0, 1, 1);
+    const c = { name: 'Charlie Three', xuid: body.xuid, token: body.token };
+    [st] = await write(c.token, b.xuid, 9, 0, 1, 1);
     assert.strictEqual(st, 403, 'not in the session');
 
     // delete + unsupported routes
     [st, body] = await call('POST', `${T}/stats/read`, { xuids: [a.xuid], specs: [] }, a.token);
     assert.deepStrictEqual([st, body], [200, { views: [] }]);
-    [st] = await call('GET', '/xlive/v1/friends', undefined, a.token);
+    [st] = await call('GET', '/xlive/v1/messages', undefined, a.token);
     assert.strictEqual(st, 404);
+
+    // friends: a request by gamertag, seen by the other player, accepted; never a 404 for a refusal
+    const friends = async (who) => (await call('GET', '/xlive/v1/friends', undefined, who.token))[1];
+    assert.deepStrictEqual(await friends(a), { friends: [], requests: [], sent: [] });
+    [st, body] = await call('POST', '/xlive/v1/friends/request', { gamertag: 'nobody here' }, a.token);
+    assert.deepStrictEqual([st, body.error], [422, 'unknown_player']);
+    [st, body] = await call('POST', '/xlive/v1/friends/request', { gamertag: ' ALPHA one ' }, a.token);
+    assert.deepStrictEqual([st, body.error], [422, 'self']);
+    [st] = await call('POST', '/xlive/v1/friends/request', { gamertag: b.name });
+    assert.strictEqual(st, 401);
+    [st, body] = await call('POST', '/xlive/v1/friends/request', { gamertag: 'bravo TWO' }, a.token);
+    assert.deepStrictEqual([st, body], [200, { status: 'requested', xuid: b.xuid, gamertag: b.name }]);
+    await call('POST', '/xlive/v1/friends/request', { xuid: b.xuid }, a.token); // again: still one request
+    assert.deepStrictEqual((await friends(a)).sent, [{ xuid: b.xuid, gamertag: b.name }]);
+    assert.deepStrictEqual((await friends(b)).requests, [{ xuid: a.xuid, gamertag: a.name }]);
+    [st, body] = await call('GET', '/xlive/v1/invites/poll', undefined, b.token);
+    const stamp = body.friendsStamp;
+    assert.ok(Number.isInteger(stamp) && stamp >= 0 && stamp < 2 ** 31);
+    assert.deepStrictEqual([st, body],
+        [200, { invites: [], requests: [{ xuid: a.xuid, gamertag: a.name }], friendsStamp: stamp }]);
+    [st, body] = await call('POST', '/xlive/v1/friends/answer', { xuid: c.xuid, accepted: true }, b.token);
+    assert.deepStrictEqual([st, body.error], [409, 'no_request']);
+    [st, body] = await call('POST', '/xlive/v1/friends/answer', { xuid: a.xuid, accepted: true }, b.token);
+    assert.deepStrictEqual([st, body.status], [200, 'friends']);
+    assert.deepStrictEqual(await friends(a),
+        { friends: [{ xuid: b.xuid, gamertag: b.name, online: true, state: 'online' }], requests: [], sent: [] });
+    for (const who of [a, b])
+        assert.notStrictEqual((await call('GET', '/xlive/v1/invites/poll', undefined, who.token))[1].friendsStamp, stamp,
+            'the poll tells both that their friends changed');
+    assert.deepStrictEqual((await friends(b)).friends, [{ xuid: a.xuid, gamertag: a.name, online: true, state: 'online' }]);
+    // a request declined, and two players asking each other
+    await call('POST', '/xlive/v1/friends/request', { xuid: a.xuid }, c.token);
+    [st, body] = await call('POST', '/xlive/v1/friends/answer', { xuid: c.xuid, accepted: false }, a.token);
+    assert.deepStrictEqual([st, body.status], [200, 'declined']);
+    assert.deepStrictEqual((await friends(c)).sent, []);
+    await call('POST', '/xlive/v1/friends/request', { xuid: c.xuid }, b.token);
+    [st, body] = await call('POST', '/xlive/v1/friends/request', { xuid: b.xuid }, c.token);
+    assert.deepStrictEqual([st, body.status], [200, 'friends']);
+    assert.deepStrictEqual((await friends(c)).friends, [{ xuid: b.xuid, gamertag: b.name, online: true, state: 'online' }]);
+
+    // game invites: to friends only, delivered until answered, the newest from a player replacing the one before
+    const lobby = { sessionId: sid, xnaddr: b64(36, 8), xnkey: b64(16, 10) };
+    const invite = (from, to, session = lobby) => call('POST', '/xlive/v1/invites/send',
+        { to: [to.xuid], titleId: '4D5307E6', sessionClass: 2, session }, from.token);
+    [st, body] = await invite(a, c);
+    assert.deepStrictEqual([st, body.error], [403, 'not_friends']);
+    [st, body] = await invite(a, b, { sessionId: sid });
+    assert.strictEqual(st, 400);
+    await invite(a, b);
+    [st, body] = await invite(a, b);
+    assert.deepStrictEqual([st, body], [200, { sent: 1 }]);
+    await invite(c, b);
+    [st, body] = await call('GET', '/xlive/v1/invites/poll', undefined, b.token);
+    assert.deepStrictEqual(body.invites.map((i) => [i.from, i.fromGamertag, i.sessionClass, i.session]),
+        [[a.xuid, a.name, 2, lobby], [c.xuid, c.name, 2, lobby]]);
+    assert.match(body.invites[0].id, /^[0-9a-f]{24}$/);
+    [st] = await call('POST', '/xlive/v1/invites/ack', { id: body.invites[0].id, accepted: true }, b.token);
+    assert.strictEqual(st, 200);
+    [st, body] = await call('GET', '/xlive/v1/invites/poll', undefined, b.token);
+    assert.deepStrictEqual(body.invites.map((i) => i.from), [c.xuid]);
+    // a friend removed: both lists, and the invite they sent
+    [st, body] = await call('POST', '/xlive/v1/friends/remove', { xuid: c.xuid }, b.token);
+    assert.deepStrictEqual([st, body.status], [200, 'removed']);
+    assert.deepStrictEqual((await friends(c)).friends, []);
+    assert.deepStrictEqual((await call('GET', '/xlive/v1/invites/poll', undefined, b.token))[1].invites, []);
+    assert.deepStrictEqual((await friends(b)).friends.map((f) => f.gamertag), [a.name]);
+
     [st] = await call('DELETE', `${T}/sessions/${sid}`, undefined, b.token);
     assert.strictEqual(st, 200);
     [st] = await call('GET', `${T}/sessions/${sid}`, undefined, a.token);
@@ -263,6 +331,8 @@ async function main() {
     server = start();
     await new Promise((r) => setTimeout(r, 600));
     assert.deepStrictEqual(await read(b.xuid), stayed, 'kept across a restart');
+    assert.deepStrictEqual((await friends(b)).friends, [{ xuid: a.xuid, gamertag: a.name, online: false, state: 'offline' }],
+        'friends are kept across a restart (nobody has signed in again yet)');
     assert.deepStrictEqual((await read(a.xuid))[0], { 4: 0, 5: 1, 7: 1, 13: 1, 12: 0, 14: 0, 6: 1700000000, 8: 1700000000 });
     for (const t of [a.token, b.token])
         [st] = await write(t, a.xuid, 1, 0, 1, 1); // and ends after the restart

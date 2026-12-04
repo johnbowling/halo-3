@@ -5,6 +5,7 @@
 #include "invite.h"
 #include "lan_host.h"
 #include "live_host.h"
+#include "../xam/guide_ingame.h"
 #include "../xam/xam_profile.h"
 
 typedef unsigned char u8;
@@ -3880,14 +3881,24 @@ PORT_MS_ABI int port_live_session_search_by_id(const u8 xnkid[8], port_live_sear
 // ---- friends & game invites (invite.h's Live channel) ----
 //
 // Routes (halo-3-server's /xlive/v1, with the account's bearer token; the contract is in this lane's report):
-//   GET  /xlive/v1/friends        -> {"friends":[{"xuid":"<16 hex>","gamertag":"...","online":true}, ...]}
+//   GET  /xlive/v1/friends        -> {"friends":[{"xuid":"<16 hex>","gamertag":"...","online":true,
+//                                    "state":"offline"|"online"|"in_game"}, ...],
+//                                    "requests":[{"xuid","gamertag"}, ...]   (waiting for this user's answer)
+//                                    "sent":[{"xuid","gamertag"}, ...]}      (waiting for theirs)
+//   POST /xlive/v1/friends/request {"xuid":"<16 hex>"} or {"gamertag":"..."}
+//                                 -> {"status":"requested"|"friends","xuid","gamertag"} ("friends": they had asked)
+//   POST /xlive/v1/friends/answer {"xuid":"<16 hex>","accepted":true|false} -> {"status":"friends"|"declined",...}
+//   POST /xlive/v1/friends/remove {"xuid":"<16 hex>"} -> {"status":"removed",...}  (a friend, or a request)
 //   POST /xlive/v1/invites/send   {"to":["<16 hex>"],"titleId":"4D5307E6","sessionClass":1|2,
 //                                  "session":{"sessionId":"<16 hex>","xnaddr":"<base64>","xnkey":"<base64>"}}
 //   GET  /xlive/v1/invites/poll   -> {"invites":[{"id":"...","from":"<16 hex>","fromGamertag":"...","sessionClass":2,
-//                                    "session":{...as sent}}, ...]}  (until acknowledged; the client drops repeats)
+//                                    "session":{...as sent}}, ...]   (until acknowledged; the client drops repeats)
+//                                    "requests":[{"xuid","gamertag"}, ...], "friendsStamp":<a number that changes
+//                                    with this user's friends>}
 //   POST /xlive/v1/invites/ack    {"id":"...","accepted":true|false}
 // A server that does not have them answers 404: that is remembered (one log line), the Guide says the server keeps no
-// friends, and the poll stops. A server that cannot be reached is polled again later, each time twice as long after
+// friends, and the poll stops. A refusal (a gamertag nobody has, a full friends list) is another 4xx, with the reason
+// as "detail". A server that cannot be reached is polled again later, each time twice as long after
 // (LIVE_INVITE_POLL_MS up to LIVE_INVITE_POLL_MAX_MS), so nothing spins and nothing is logged per attempt.
 
 static void session_json(sbuf *b, const u8 session[PORT_INVITE_SESSION_SIZE])
@@ -3915,10 +3926,118 @@ static void live_unsupported(volatile int *flag, const char *what)
     }
 }
 
-int port_live_friends(port_live_friend *out, unsigned int capacity, unsigned int *count_out)
+// The friends of the user signed in (user 0), as the server last listed them: what XUserAreUsersFriends answers from,
+// with no round trip. Read when the Guide reads the friends list, when the poll says the list changed (the server's
+// friendsStamp) and after each friend action. Under its own lock, taken briefly; never with another held.
+#define LIVE_FRIENDS_MAX 128
+#define LIVE_REQUESTS_SEEN 32
+static struct {
+    volatile char busy;
+    u64 owner;                          // whose friends these are (user 0's XUID); 0: none read
+    u64 xuids[LIVE_FRIENDS_MAX];
+    unsigned int count;
+    u32 stamp;                          // the friendsStamp the list was read for
+    u64 requests_owner;                 // whose friend requests these are
+    u64 requests[LIVE_REQUESTS_SEEN];   // the friend requests waiting at the last poll (each announced once)
+    unsigned int request_count;
+} g_friends;
+
+static void friends_lock(void)
 {
-    *count_out = 0;
-    if (!port_live_signed_in())
+    while (__atomic_test_and_set(&g_friends.busy, __ATOMIC_ACQUIRE))
+        __builtin_ia32_pause();
+}
+static void friends_unlock(void) { __atomic_clear(&g_friends.busy, __ATOMIC_RELEASE); }
+
+// Under the lock: the index of friend `xuid`, -1 for none.
+static int friends_find(u64 xuid)
+{
+    for (unsigned int i = 0; i < g_friends.count; i++)
+        if (g_friends.xuids[i] == xuid)
+            return (int)i;
+    return -1;
+}
+
+// `xuid` became a friend of `owner` (`is_friend`) or is one no longer.
+static void friends_note(u64 owner, u64 xuid, int is_friend)
+{
+    friends_lock();
+    if (g_friends.owner == owner) {
+        const int at = friends_find(xuid);
+        if (is_friend && at < 0 && g_friends.count < LIVE_FRIENDS_MAX)
+            g_friends.xuids[g_friends.count++] = xuid;
+        else if (!is_friend && at >= 0)
+            g_friends.xuids[at] = g_friends.xuids[--g_friends.count];
+    }
+    friends_unlock();
+}
+
+PORT_MS_ABI int port_live_is_friend(unsigned long long xuid)
+{
+    const u64 owner = port_live_signed_in() ? port_live_xuid() : 0;
+    if (owner == 0 || xuid == 0)
+        return 0;
+    friends_lock();
+    const int is_friend = g_friends.owner == owner && friends_find(xuid) >= 0;
+    friends_unlock();
+    return is_friend;
+}
+
+int port_live_friend_requests(void)
+{
+    const u64 owner = port_live_signed_in() ? port_live_xuid() : 0;
+    friends_lock();
+    const int count = owner != 0 && g_friends.requests_owner == owner ? (int)g_friends.request_count : 0;
+    friends_unlock();
+    return count;
+}
+
+// A player object ({"xuid","gamertag",...}) of a friends list into *f, as `kind`. Returns 1 when it names a player.
+static int parse_friend(const char *object, port_live_friend *f, int kind)
+{
+    __builtin_memset(f, 0, sizeof(*f));
+    char xuid[24] = { 0 };
+    const char *v = json_find_key(object, "xuid");
+    if (v == 0 || !json_read_string(v, xuid, sizeof(xuid)) || !parse_hex_u64(xuid, &f->xuid) || f->xuid == 0)
+        return 0;
+    if ((v = json_find_key(object, "gamertag")) != 0)
+        json_read_string(v, f->gamertag, sizeof(f->gamertag));
+    f->kind = kind;
+    if (kind == PORT_LIVE_FRIEND) {
+        char state[12] = { 0 };
+        v = json_find_key(object, "online");
+        f->online = v != 0 && *skip_ws(v) == 't' ? PORT_LIVE_ONLINE : PORT_LIVE_OFFLINE;
+        if (f->online && (v = json_find_key(object, "state")) != 0 && json_read_string(v, state, sizeof(state)) &&
+            state[0] == 'i')
+            f->online = PORT_LIVE_IN_MATCH;
+    }
+    return 1;
+}
+
+// The players of the array `key` of the object `resp`, as `kind`, after the *count already in `out` (capacity in all).
+static void parse_friend_list(const char *resp, const char *key, int kind, port_live_friend *out, unsigned int capacity,
+    unsigned int *count)
+{
+    const char *list = json_find_key(resp, key);
+    if (list == 0 || *(list = skip_ws(list)) != '[')
+        return;
+    list = skip_ws(list + 1);
+    while (*list == '{' && *count < capacity) {
+        if (parse_friend(list, &out[*count], kind))
+            (*count)++;
+        list = skip_ws(json_skip_value(list));
+        if (*list == ',')
+            list = skip_ws(list + 1);
+    }
+}
+
+// Reads the friends list, for the cache (as read for `stamp`) and, when `out` is given, for the caller.
+static int read_friends(port_live_friend *out, unsigned int capacity, unsigned int *count_out, const u32 *stamp)
+{
+    if (count_out != 0)
+        *count_out = 0;
+    const u64 owner = port_live_signed_in() ? port_live_xuid() : 0;
+    if (owner == 0)
         return -1;
     if (__atomic_load_n(&g_live.friends_unsupported, __ATOMIC_ACQUIRE))
         return PORT_LIVE_UNSUPPORTED;
@@ -3932,31 +4051,148 @@ int port_live_friends(port_live_friend *out, unsigned int capacity, unsigned int
         result = PORT_LIVE_UNSUPPORTED;
     } else if (status == 200) {
         result = 0;
-        const char *list = json_find_key(resp, "friends");
-        unsigned int count = 0;
-        if (list != 0 && *(list = skip_ws(list)) == '[') {
-            list = skip_ws(list + 1);
-            while (*list == '{' && count < capacity) {
-                port_live_friend *f = &out[count];
-                __builtin_memset(f, 0, sizeof(*f));
-                char xuid[24] = { 0 };
-                const char *v = json_find_key(list, "xuid");
-                if (v != 0 && json_read_string(v, xuid, sizeof(xuid)) && parse_hex_u64(xuid, &f->xuid)) {
-                    if ((v = json_find_key(list, "gamertag")) != 0)
-                        json_read_string(v, f->gamertag, sizeof(f->gamertag));
-                    v = json_find_key(list, "online");
-                    f->online = v != 0 && *skip_ws(v) == 't';
-                    count++;
-                }
-                list = skip_ws(json_skip_value(list));
-                if (*list == ',')
-                    list = skip_ws(list + 1);
-            }
+        // every friend to the cache, whatever the caller has room for
+        static port_live_friend all[LIVE_FRIENDS_MAX]; // one read at a time fills it (reading, below)
+        static volatile char reading;
+        while (__atomic_test_and_set(&reading, __ATOMIC_ACQUIRE))
+            __builtin_ia32_pause();
+        unsigned int friends = 0;
+        parse_friend_list(resp, "friends", PORT_LIVE_FRIEND, all, LIVE_FRIENDS_MAX, &friends);
+        friends_lock();
+        g_friends.owner = owner;
+        g_friends.count = friends;
+        for (unsigned int i = 0; i < friends; i++)
+            g_friends.xuids[i] = all[i].xuid;
+        if (stamp != 0)
+            g_friends.stamp = *stamp;
+        friends_unlock();
+        if (out != 0) {
+            // the requests to answer first, then the friends, then the requests still waiting for their answer
+            unsigned int count = 0;
+            parse_friend_list(resp, "requests", PORT_LIVE_FRIEND_REQUEST, out, capacity, &count);
+            for (unsigned int i = 0; i < friends && count < capacity; i++)
+                out[count++] = all[i];
+            parse_friend_list(resp, "sent", PORT_LIVE_FRIEND_SENT, out, capacity, &count);
+            *count_out = count;
         }
-        *count_out = count;
+        __atomic_clear(&reading, __ATOMIC_RELEASE);
     }
     lan_host_pages_free(resp, LIVE_RESP_BUF_SIZE);
     return result;
+}
+
+int port_live_friends(port_live_friend *out, unsigned int capacity, unsigned int *count_out)
+{
+    return read_friends(out, capacity, count_out, 0);
+}
+
+int port_live_friend_action(int action, unsigned long long xuid, const char *gamertag, port_live_friend *who,
+    char *detail, unsigned int detail_capacity)
+{
+    static const char *const k_paths[] = {
+        "/xlive/v1/friends/request", "/xlive/v1/friends/answer", "/xlive/v1/friends/answer", "/xlive/v1/friends/remove",
+    };
+    if (detail != 0 && detail_capacity != 0)
+        detail[0] = 0;
+    if (who != 0)
+        __builtin_memset(who, 0, sizeof(*who));
+    const u64 owner = port_live_signed_in() ? port_live_xuid() : 0;
+    if (owner == 0 || action < PORT_LIVE_FRIEND_ADD || action > PORT_LIVE_FRIEND_REMOVE)
+        return -1;
+    if (__atomic_load_n(&g_live.friends_unsupported, __ATOMIC_ACQUIRE))
+        return PORT_LIVE_UNSUPPORTED;
+    char body[160];
+    sbuf b;
+    sb_init(&b, body, sizeof(body));
+    if (xuid != 0) {
+        sb_str(&b, "{\"xuid\":\"");
+        sb_hex64(&b, xuid);
+        sb_char(&b, '"');
+    } else {
+        sb_str(&b, "{\"gamertag\":");
+        sb_json_str(&b, gamertag);
+    }
+    if (action == PORT_LIVE_FRIEND_ACCEPT || action == PORT_LIVE_FRIEND_DECLINE)
+        sb_str(&b, action == PORT_LIVE_FRIEND_ACCEPT ? ",\"accepted\":true" : ",\"accepted\":false");
+    sb_char(&b, '}');
+    char resp[512];
+    resp[0] = 0;
+    const int status = live_http_request("POST", k_paths[action], body, resp, sizeof(resp));
+    if (status == 404) // a server with a friends list but no friend requests: the list still reads
+        return PORT_LIVE_UNSUPPORTED;
+    if (status >= 200 && status < 300) {
+        port_live_friend named;
+        char state[16] = { 0 };
+        if (!parse_friend(resp, &named, PORT_LIVE_FRIEND_NONE))
+            named.xuid = xuid;
+        const char *v = json_find_key(resp, "status");
+        if (v != 0)
+            json_read_string(v, state, sizeof(state));
+        named.kind = state[0] == 'f' ? PORT_LIVE_FRIEND : state[0] == 'r' && state[2] == 'q' ? PORT_LIVE_FRIEND_SENT
+                                                                                           : PORT_LIVE_FRIEND_NONE;
+        if (named.xuid != 0 && named.kind != PORT_LIVE_FRIEND_SENT)
+            friends_note(owner, named.xuid, named.kind == PORT_LIVE_FRIEND);
+        if (who != 0)
+            *who = named;
+        return 0;
+    }
+    if (status >= 400 && status < 500 && status != 401) {
+        if (detail != 0 && detail_capacity != 0 && !account_json_string(resp, "detail", detail, detail_capacity))
+            detail[0] = 0;
+        return PORT_LIVE_REFUSED;
+    }
+    return -1;
+}
+
+// What a poll's answer says of this user's friends (the heartbeat thread): a toast for the friend requests that were
+// not waiting at the poll before, and the friends list read again when the server's friendsStamp is not the one it was
+// read for (a request this user sent was accepted, a friend removed them, another sign-in).
+static void poll_friends(const char *resp)
+{
+    static port_live_friend waiting[LIVE_REQUESTS_SEEN]; // the heartbeat thread's
+    const u64 owner = port_live_xuid();
+    unsigned int count = 0, fresh = 0;
+    char name[sizeof(waiting[0].gamertag)] = { 0 };
+    parse_friend_list(resp, "requests", PORT_LIVE_FRIEND_REQUEST, waiting, LIVE_REQUESTS_SEEN, &count);
+    u32 stamp = 0;
+    const char *v = json_find_key(resp, "friendsStamp");
+    const int stamped = v != 0 && json_read_uint(v, &stamp);
+    friends_lock();
+    if (g_friends.requests_owner != owner)
+        g_friends.request_count = 0;
+    for (unsigned int i = 0; i < count; i++) {
+        int seen = 0;
+        for (unsigned int k = 0; k < g_friends.request_count && !seen; k++)
+            seen = g_friends.requests[k] == waiting[i].xuid;
+        if (!seen && fresh++ == 0)
+            __builtin_memcpy(name, waiting[i].gamertag, sizeof(name));
+    }
+    for (unsigned int i = 0; i < count; i++)
+        g_friends.requests[i] = waiting[i].xuid;
+    g_friends.request_count = count;
+    g_friends.requests_owner = owner;
+    const int stale = g_friends.owner != owner || (stamped && g_friends.stamp != stamp);
+    friends_unlock();
+    if (fresh != 0) {
+        char text[96];
+        sbuf s;
+        sb_init(&s, text, sizeof(text));
+        if (fresh == 1) {
+            sb_str(&s, name[0] != 0 ? name : "A player");
+            sb_str(&s, " wants to be your friend");
+        } else {
+            sb_u64(&s, fresh);
+            sb_str(&s, " players want to be your friend");
+        }
+        guide_toast_post(GUIDE_TOAST_FRIEND, fresh == 1 ? "Friend Request" : "Friend Requests", text, "",
+                         "Guide > Friends");
+    }
+    if (stale && read_friends(0, 0, 0, stamped ? &stamp : 0) == PORT_LIVE_UNSUPPORTED) {
+        friends_lock(); // no friends list to read: none, and not asked again for this user
+        g_friends.owner = owner;
+        g_friends.count = 0;
+        friends_unlock();
+    }
 }
 
 PORT_MS_ABI int port_live_invite_send(unsigned long long to_xuid, const unsigned char session[PORT_INVITE_SESSION_SIZE],
@@ -4054,6 +4290,7 @@ static int poll_invites(void)
                     list = skip_ws(list + 1);
             }
         }
+        poll_friends(resp);
     }
     lan_host_pages_free(resp, LIVE_RESP_BUF_SIZE);
     return result;

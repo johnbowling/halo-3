@@ -1,6 +1,6 @@
 // port/sdk/xam: the Guide (guide.c), the console's system UI over the title (the Xbox Guide; the player sees "Guide"):
-// the Guide button's menu (profiles and guests, achievements, friends, messages and game invites, recent players, lobby
-// codes, sign out) and the pages titles open through XShow* calls (sign-in panes, message boxes, the device selector,
+// the Guide button's menu (profiles and guests, achievements, friends and friend requests, messages and game invites,
+// recent players, lobby codes, sign out) and the pages titles open through XShow* calls (sign-in panes, message boxes, the device selector,
 // achievements, friends, game invites, gamercards, player review, ...). Game invites and lobby codes are
 // port/sdk/online/invite.h's; the host clipboard they use is clipboard.h.
 //
@@ -96,9 +96,10 @@ enum guide_page {
     GUIDE_PAGE_LOBBY_CODE, // the lobby's code
     GUIDE_PAGE_JOIN_CODE,  // a lobby code to join
     GUIDE_PAGE_INVITE,     // a game invite received
-    GUIDE_PAGE_FRIEND,     // a Live friend
+    GUIDE_PAGE_FRIEND,     // a Live friend, or a player with a friend request waiting either way
     GUIDE_PAGE_CATEGORY,   // Settings subpage
     GUIDE_PAGE_KEYBOARD,   // XShowKeyboardUI: in-game virtual keyboard
+    GUIDE_PAGE_ADD_FRIEND, // a gamertag to send a friend request to
 };
 
 enum guide_item_id {
@@ -136,6 +137,11 @@ enum guide_item_id {
     GUIDE_ITEM_KBM_RESET,  // the Keyboard & Mouse page's bindings back to the preset's
     GUIDE_ITEM_KEYBOARD_OK,     // XShowKeyboardUI: accept entered text
     GUIDE_ITEM_KEYBOARD_CANCEL, // XShowKeyboardUI: cancel
+    GUIDE_ITEM_ADD_FRIEND,      // the add friend page
+    GUIDE_ITEM_FRIEND_SEND,     // a friend request sent: to the field's gamertag, or to the friend request page's player
+    GUIDE_ITEM_FRIEND_ACCEPT,   // the friend page's friend request accepted
+    GUIDE_ITEM_FRIEND_DECLINE,  // ... declined
+    GUIDE_ITEM_FRIEND_REMOVE,   // the friend page's friend removed, or the request sent to them taken back
 };
 
 // How a request ended (guide_request::done).

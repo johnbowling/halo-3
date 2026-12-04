@@ -757,13 +757,16 @@ DWORD XTitleServerCreateEnumerator(LPCSTR pszServerInfo, DWORD cItem, PDWORD pcb
 
 // ---- users, profiles, friends, achievements, stats ----
 
+// Whether each of the players is a friend of user dwUserIndex: with Xbox Live, from the Live server's friends list as
+// the port last read it (live.h: no round trip here; the title asks while it draws a player's menu). Only the user
+// signed in to Live has friends; for any other, ERROR_NOT_LOGGED_ON and nobody is one.
 DWORD XUserAreUsersFriends(DWORD dwUserIndex, PXUID pXuids, DWORD dwXuidCount, PBOOL pfResult,
     PXOVERLAPPED pOverlapped)
 {
-    (void)dwUserIndex; (void)pXuids;
+    const bool live = dwUserIndex == 0 && XUserGetSigninState(dwUserIndex) == eXUserSigninState_SignedInToLive;
     for (DWORD i = 0; pfResult != 0 && i < dwXuidCount; i++)
-        pfResult[i] = FALSE;
-    return complete(pOverlapped, ERROR_NOT_LOGGED_ON);
+        pfResult[i] = live && pXuids != 0 && port_live_is_friend(pXuids[i]) ? TRUE : FALSE;
+    return complete(pOverlapped, live ? ERROR_SUCCESS : ERROR_NOT_LOGGED_ON);
 }
 
 DWORD XUserMuteListQuery(DWORD dwUserIndex, XUID XuidRemoteTalker, BOOL *pfOnMuteList)

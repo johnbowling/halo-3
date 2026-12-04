@@ -223,16 +223,43 @@ PORT_MS_ABI int port_live_on_worker(void);
 // received are polled for on the heartbeat thread once signed in (every 5 s), into invite.h's inbox.
 
 #define PORT_LIVE_UNSUPPORTED (-2)
+#define PORT_LIVE_REFUSED (-3) // the server refused it (a gamertag nobody has, a full friends list) and says why
+
+// What a player of the friends list is to this user (port_live_friend::kind).
+enum port_live_friend_kind {
+    PORT_LIVE_FRIEND = 0,         // a friend
+    PORT_LIVE_FRIEND_REQUEST = 1, // asked to be this user's friend: to accept or decline
+    PORT_LIVE_FRIEND_SENT = 2,    // this user asked them: waiting for their answer
+    PORT_LIVE_FRIEND_NONE = 3,    // neither (after a decline or a removal)
+};
+// port_live_friend::online
+enum { PORT_LIVE_OFFLINE = 0, PORT_LIVE_ONLINE = 1, PORT_LIVE_IN_MATCH = 2 };
 
 typedef struct port_live_friend {
     unsigned long long xuid;
     char gamertag[32];
-    int online;
-    int reserved;
+    int online; // PORT_LIVE_OFFLINE .. (a friend's; 0 for a request)
+    int kind;   // port_live_friend_kind
 } port_live_friend;
 typedef char port_live_friend_size_check[sizeof(port_live_friend) == 48 ? 1 : -1];
 
+// The friends list: the friend requests to answer first (the newest first), then the friends (those online first),
+// then the requests this user sent that still wait.
 int port_live_friends(port_live_friend *out, unsigned int capacity, unsigned int *count_out);
+// A change to the friends list. ADD names the player by `xuid`, or by `gamertag` when `xuid` is 0; the others by
+// `xuid`. On 0, *who (when given) is the player as the server names them, kind PORT_LIVE_FRIEND when the two are
+// friends now (a request accepted; or ADD of a player who had asked already), PORT_LIVE_FRIEND_SENT when a request
+// waits for their answer, PORT_LIVE_FRIEND_NONE after a decline or a removal. On PORT_LIVE_REFUSED, `detail` (when
+// given) holds the server's reason, a sentence. REMOVE also takes back a request sent.
+enum port_live_friend_action {
+    PORT_LIVE_FRIEND_ADD, PORT_LIVE_FRIEND_ACCEPT, PORT_LIVE_FRIEND_DECLINE, PORT_LIVE_FRIEND_REMOVE,
+};
+int port_live_friend_action(int action, unsigned long long xuid, const char *gamertag, port_live_friend *who,
+    char *detail, unsigned int detail_capacity);
+// Whether `xuid` is a friend of the user signed in to Live, from the friends list as last read (no round trip).
+PORT_MS_ABI int port_live_is_friend(unsigned long long xuid);
+// How many friend requests waited for this user's answer at the last poll.
+int port_live_friend_requests(void);
 // Sends a game invite for `session` (an XSESSION_INFO, 60 bytes, of class `session_class`: invite.h) to `to_xuid`.
 PORT_MS_ABI int port_live_invite_send(unsigned long long to_xuid, const unsigned char session[60], int session_class);
 // An invite received was accepted or declined: the server stops delivering it.
