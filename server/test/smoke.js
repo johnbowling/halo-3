@@ -17,11 +17,12 @@ const storageDir = path.join(dir, 'ts');
 fs.mkdirSync(path.join(storageDir, 'default_hoppers', '00109'), { recursive: true });
 fs.writeFileSync(path.join(storageDir, 'default_hoppers', '00109', 'game_set_006.bin'), 'GSET');
 
-const server = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+const start = () => spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
     env: { ...process.env, API_PORT: API, RELAY_PORT: RELAY, STORAGE_PORT: STORAGE, DATA_DIR: path.join(dir, 'data'),
         STORAGE_DIR: storageDir, PUBLIC_IP: '127.0.0.1' },
     stdio: ['ignore', 'inherit', 'inherit'],
 });
+let server = start();
 
 function call(method, p, body, token) {
     return new Promise((resolve, reject) => {
@@ -248,6 +249,28 @@ async function main() {
     assert.strictEqual(st, 404);
     [st] = await call('POST', '/xlive/v1/relay/ticket', {}, 'bogus');
     assert.strictEqual(st, 401);
+
+    // a result that arrives after its session is gone still counts, also across a restart of the server
+    const quit = await read(b.xuid);
+    await write(a.token, b.xuid, 1, 0, 1, 1);
+    const stayed = [{ ...quit[0], 4: 2, 5: 0, 12: 2, 14: 2, 8: 1700000001 }, { 4: 1, 2: 2, 1: 2, 3: 2 }, null];
+    assert.deepStrictEqual(await read(b.xuid), stayed, 'after the session was deleted');
+    await write(b.token, a.xuid, 0, 1, 0, 0); // a's match starts
+    await new Promise((r) => setTimeout(r, 1300));
+    const stopped = new Promise((r) => server.once('exit', r));
+    server.kill();
+    await stopped;
+    server = start();
+    await new Promise((r) => setTimeout(r, 600));
+    assert.deepStrictEqual(await read(b.xuid), stayed, 'kept across a restart');
+    assert.deepStrictEqual((await read(a.xuid))[0], { 4: 0, 5: 1, 7: 1, 13: 1, 12: 0, 14: 0, 6: 1700000000, 8: 1700000000 });
+    for (const t of [a.token, b.token])
+        [st] = await write(t, a.xuid, 1, 0, 1, 1); // and ends after the restart
+    assert.strictEqual(st, 200);
+    assert.deepStrictEqual((await read(a.xuid))[0], { 4: 1, 5: 0, 7: 1, 13: 1, 12: 1, 14: 1, 6: 1700000000, 8: 1700000001 });
+    [st] = await write(a.token, a.xuid, 1, 0, 1, 1);
+    [st] = await call('POST', `${T}/sessions/0000000000000001/stats`, { xuid: a.xuid, views: [] }, a.token);
+    assert.strictEqual(st, 404, 'a session nobody was in');
 
     console.log('smoke test passed');
 }

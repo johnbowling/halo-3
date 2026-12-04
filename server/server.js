@@ -104,16 +104,57 @@ try {
     if (e.code !== 'ENOENT')
         throw e;
 }
+
+// What each player of a session had before the match being played there, so that every machine's copy of a result
+// counts once. Kept on disk and apart from the sessions themselves: a result still counts when it arrives after its
+// session is gone (the host left first, or this server was restarted in the middle of the match).
+// session id -> { players: Set of xuids that were in it, stats: Map xuid -> { before, closed }, touched: time }
+const MATCHES_FILE = path.join(DATA_DIR, 'matches.json');
+const MATCH_KEEP_MS = 6 * 3600000;
+const matches = new Map();
+try {
+    for (const [sid, m] of Object.entries(JSON.parse(fs.readFileSync(MATCHES_FILE, 'utf8'))))
+        if (Date.now() - m.touched < MATCH_KEEP_MS)
+            matches.set(sid, { players: new Set(m.players), stats: new Map(Object.entries(m.stats)), touched: m.touched });
+} catch (e) {
+    if (e.code !== 'ENOENT')
+        throw e;
+}
+
 let statsTimer = null;
+function writeStatsFiles() {
+    statsTimer = null;
+    const kept = Object.fromEntries([...matches].map(([sid, m]) =>
+        [sid, { players: [...m.players], stats: Object.fromEntries(m.stats), touched: m.touched }]));
+    for (const [file, value] of [[STATS_FILE, Object.fromEntries(stats)], [MATCHES_FILE, kept]]) {
+        const tmp = file + '.tmp';
+        fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
+        fs.renameSync(tmp, file);
+    }
+}
 function saveStats() {
-    if (statsTimer)
-        return;
-    statsTimer = setTimeout(() => {
-        statsTimer = null;
-        const tmp = STATS_FILE + '.tmp';
-        fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(stats)), { mode: 0o600 });
-        fs.renameSync(tmp, STATS_FILE);
-    }, 1000);
+    if (!statsTimer)
+        statsTimer = setTimeout(writeStatsFiles, 1000);
+}
+// a restart (systemd sends SIGTERM) must not lose the results of the last second
+for (const signal of ['SIGTERM', 'SIGINT'])
+    process.on(signal, () => {
+        if (statsTimer) {
+            clearTimeout(statsTimer);
+            writeStatsFiles();
+        }
+        process.exit(0);
+    });
+
+function matchPlayers(sid, xuids) {
+    let match = matches.get(sid);
+    if (!match)
+        matches.set(sid, match = { players: new Set(), stats: new Map(), touched: 0 });
+    match.touched = Date.now();
+    for (const xuid of xuids)
+        if (match.players.size < 64)
+            match.players.add(xuid);
+    saveStats();
 }
 
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
@@ -371,11 +412,10 @@ function routeCreate(req, body) {
         privateSlots: Math.min(32, Math.max(0, +body.privateSlots || 0)),
         members: new Map(), properties: propsMap(body.properties), contexts: propsMap(body.contexts),
         qosEnabled: false, state: 'lobby', created: now(),
-        played: new Set(), // everyone who joined, also after they left: their match results may still come in
-        matchStats: new Map(), // xuid -> { before: their statistics before the match being played, closed: time }
     };
     hostFields(s, body);
     sessions.set(sid, s); // a session with this id from an earlier run is replaced
+    matchPlayers(sid, [hostXuid, account.xuid]);
     if (VERBOSE)
         log('session', sid, 'created by', account.gamertag, 'flags', s.flags, 'slots', s.publicSlots);
     return [200, {}];
@@ -437,7 +477,7 @@ function statView(v) {
 // Every machine in a match writes every player's numbers, twice: at the start (a game played, and the quit penalty
 // up front) and at the end for those who stayed (a game completed, EXP for the winners, no penalty). So a write
 // replaces what the same match wrote for that player before; only what was there before the match is added to.
-function writeStats(s, xuid, body) {
+function writeStats(session, xuid, body) {
     const views = (Array.isArray(body.views) ? body.views : []).slice(0, 16).map(statView)
         .filter((v) => statRules(v.viewId));
     if (!views.length)
@@ -445,16 +485,18 @@ function writeStats(s, xuid, body) {
     const global = views.find((v) => v.viewId === 1);
     const opening = !!global && !(global.properties.get('1000000A') > 0) && !(global.properties.get('1000000D') > 0);
     const t = now();
-    let match = s.matchStats.get(xuid);
+    session.touched = t;
+    let match = session.stats.get(xuid);
     if (!match || (match.closed && (opening || t - match.closed > STATS_REPEAT_MS))) {
         match = { before: {}, closed: 0 }; // the next match played in this session
-        s.matchStats.set(xuid, match);
+        session.stats.set(xuid, match);
     }
     if (!opening && !match.closed)
         match.closed = t;
     let mine = stats.get(xuid);
     if (!mine)
         stats.set(xuid, mine = {});
+    const was = JSON.stringify(mine);
     for (const v of views) {
         if (!(v.viewId in match.before))
             match.before[v.viewId] = { ...mine[v.viewId] };
@@ -477,9 +519,20 @@ function writeStats(s, xuid, body) {
         mine[v.viewId] = columns;
     }
     saveStats();
-    if (VERBOSE)
-        log('stats', xuid, opening ? 'start of match' : 'end of match', 'exp', (mine[1] || {})[4] || 0, '-',
-            (mine[1] || {})[5] || 0);
+    if (JSON.stringify(mine) !== was) // every machine sends the same numbers: say it once
+        log('stats', JSON.stringify(accounts.get(xuid).gamertag), opening ? 'started a match:' : 'finished a match:',
+            'exp', (mine[1] || {})[4] || 0, 'penalty', (mine[1] || {})[5] || 0);
+}
+
+// a result that could not be kept, once per session and reason (the journal is how a lost result gets explained)
+const refusals = new Set();
+function statsRefused(sid, account, why) {
+    if (refusals.size > 500)
+        refusals.clear();
+    if (!refusals.has(sid + why)) {
+        refusals.add(sid + why);
+        log('stats refused: session', sid, why, 'from', JSON.stringify(account.gamertag));
+    }
 }
 
 function routeStatsRead(body) {
@@ -545,11 +598,10 @@ function routeSession(req, sid, action, body) {
         }
         if (pub > s.publicSlots || priv > s.privateSlots)
             throw new HttpError(409, 'full', 'The session is full.');
-        for (const p of incoming) {
+        for (const p of incoming)
             if (!s.members.has(upper(p.xuid)))
                 s.members.set(upper(p.xuid), !!p.private);
-            s.played.add(upper(p.xuid));
-        }
+        matchPlayers(sid, incoming.map((p) => upper(p.xuid)));
         return [200, {}];
     }
     case 'leave': {
@@ -573,6 +625,7 @@ function routeSession(req, sid, action, body) {
         hostFields(s, body);
         s.hostXuid = hostXuid;
         s.ownerXuid = account.xuid;
+        matchPlayers(sid, [hostXuid, account.xuid]);
         return [200, {}];
     }
     case 'arbitration': {
@@ -592,13 +645,17 @@ function routeSession(req, sid, action, body) {
         return [200, { totalPlayers: out.reduce((n, m) => n + m.players.length, 0), machines: out }];
     }
     case 'stats': {
-        const s = sessionFor(sid);
-        if (account.xuid !== s.hostXuid && account.xuid !== s.ownerXuid && !s.played.has(account.xuid))
-            throw new HttpError(403, 'forbidden', 'Not your session.');
+        // the session itself may be gone by now; what counts is who was in it
+        const match = matches.get(sid);
+        if (!match || !match.players.has(account.xuid)) {
+            statsRefused(sid, account, match ? 'was not in that session' : 'session not known');
+            throw match ? new HttpError(403, 'forbidden', 'Not your session.')
+                : new HttpError(404, 'not_found', 'No such session.');
+        }
         // only people with an account here who were in this session: not guests, not the host's bots
         const xuid = upper(body.xuid || '');
-        if (accounts.has(xuid) && (s.played.has(xuid) || xuid === s.hostXuid))
-            writeStats(s, xuid, body);
+        if (accounts.has(xuid) && match.players.has(xuid))
+            writeStats(match, xuid, body);
         return [200, {}];
     }
     default:
@@ -916,6 +973,11 @@ setInterval(() => {
     for (const [xuid, p] of players)
         if (t - p.lastSeen > PLAYER_TIMEOUT_MS * 5)
             players.delete(xuid);
+    for (const [sid, m] of matches)
+        if (t - m.touched > MATCH_KEEP_MS) {
+            matches.delete(sid);
+            saveStats();
+        }
     for (const [mac, r] of relayByMac)
         if (r.expires <= t)
             relayByMac.delete(mac);
