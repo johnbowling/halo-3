@@ -10,15 +10,15 @@ No SDKs, MCC files, or redistributed assets are required — building and runnin
 - **Vulkan 1.3 Renderer:** Ahead-of-time shader compilation (`xenos_spirv` / `shaderpack`), `VK_EXT_graphics_pipeline_library`, persistent pipeline caches, 4K & ultrawide resolutions, up to 240+ Hz / uncapped frame interpolation, Cleanroom HD Fonts, shadows up to 2048, draw distance up to 4×, and 16× anisotropic filtering.
 - **Native PC Settings & Input:** PC settings integrated directly into the in-game Start Menu (`F1` / Start → Settings), full rebindable keyboard & mouse with dynamic KBM prompts and raw mouse-look, plus 1–4P gamepad with rumble.
 - **Audio & Voice:** Native WASAPI (Windows) and PulseAudio/ALSA (Linux) stereo/5.1 output, XMA2 decoding, reverb/EQ/limiter DSP, and microphone voice chat.
-- **Co-op & Multiplayer:** 1–4P local split-screen, 4P Campaign co-op, System Link LAN over UDP, and online multiplayer via **SlopBoxLive** (or a self-hosted server) with NAT hole-punching, UDP relay fallback, and host migration.
+- **Co-op & Multiplayer:** 1–4P local split-screen, 4P Campaign co-op, System Link LAN over UDP, and online multiplayer via **Halo 3 Online**, this project's own server (or a self-hosted one, see [`server/`](server/)) with NAT hole-punching, UDP relay fallback, and host migration.
 - **Retail Assets & DLC:** Load-time conversion of unmodified retail `.map` files and STFS DLC packages.
 
 ## Prebuilt Releases
 
-Download from [Releases](https://github.com/summers-aaron/halo-3/releases):
+Download from [Releases](https://github.com/madebyjordan/halo-3/releases):
 
-- **Windows (`x86_64`):** `Halo3-Setup.exe` (per-user installer) or `Halo3-Windows-Portable.zip` (extract and run `Halo3.exe`).
-- **Linux (`x86_64`):**
+- **Windows (`x86_64`):** `Halo3-Windows-Portable.zip` (extract and run `Halo3.exe`). Updates install themselves when the game starts.
+- **Linux (`x86_64`):** not yet published for this fork; build from source (below). The commands for packages built with `port/build/container/build.sh`:
   ```bash
   # AppImage
   chmod +x Halo3-x86_64.AppImage
