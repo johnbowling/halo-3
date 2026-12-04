@@ -1,39 +1,85 @@
 # Halo 3 PC Port
 
-Native 64-bit (`x86_64`) PC port of retail **Halo 3 (2007)** built from a 100% byte-matching decompilation of the original retail image (`default.xex`, Title ID `4D5307E6`).
+Play the original **Halo 3 (2007)** natively on your PC, with online matchmaking on **Halo 3 Online**.
 
-No SDKs, MCC files, or redistributed assets are required — building and running requires only this repository and your own retail Halo 3 Xbox 360 disc.
+<p align="center">
+  <a href="https://github.com/madebyjordan/halo-3/releases/latest/download/Halo3-Windows-Portable.zip"><b>⬇ Download for Windows</b></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/madebyjordan/halo-3/releases/latest">Release notes</a>
+</p>
 
-## Highlights
+> You need your own copy of Halo 3 for Xbox 360 (as a disc image). No game files are included here.
 
-- **Native 64-Bit PC Runtime:** Pure `x86_64` Linux (Wayland/X11, `GLIBC 2.31+`) and Windows executables with zero function stubs and zero third-party DLL dependencies.
-- **Vulkan 1.3 Renderer:** Ahead-of-time shader compilation (`xenos_spirv` / `shaderpack`), `VK_EXT_graphics_pipeline_library`, persistent pipeline caches, 4K & ultrawide resolutions, up to 240+ Hz / uncapped frame interpolation, Cleanroom HD Fonts, shadows up to 2048, draw distance up to 4×, and 16× anisotropic filtering.
-- **Native PC Settings & Input:** PC settings integrated directly into the in-game Start Menu (`F1` / Start → Settings), full rebindable keyboard & mouse with dynamic KBM prompts and raw mouse-look, plus 1–4P gamepad with rumble.
-- **Audio & Voice:** Native WASAPI (Windows) and PulseAudio/ALSA (Linux) stereo/5.1 output, XMA2 decoding, reverb/EQ/limiter DSP, and microphone voice chat.
-- **Co-op & Multiplayer:** 1–4P local split-screen, 4P Campaign co-op, System Link LAN over UDP, and online multiplayer via **Halo 3 Online**, this project's own server (or a self-hosted one, see [`server/`](server/)) with NAT hole-punching, UDP relay fallback, and host migration.
-- **Retail Assets & DLC:** Load-time conversion of unmodified retail `.map` files and STFS DLC packages.
+---
 
-## Prebuilt Releases
+## Get playing
 
-Download from [Releases](https://github.com/madebyjordan/halo-3/releases):
+### What you need
 
-- **Windows (`x86_64`):** `Halo3-Windows-Portable.zip` (extract and run `Halo3.exe`). Updates install themselves when the game starts.
-- **Linux (`x86_64`):** not yet published for this fork; build from source (below). The commands for packages built with `port/build/container/build.sh`:
-  ```bash
-  # AppImage
-  chmod +x Halo3-x86_64.AppImage
-  ./Halo3-x86_64.AppImage [/path/to/Halo3.iso]
+- **Windows 10 or 11** (64-bit)
+- **A graphics card that supports Vulkan 1.3**. Most cards from the last several years do. Update your graphics drivers first.
+- **Your Halo 3 disc image**: a `.iso` file, or a folder with the disc's files in it
+- **About 12 GB** of free space
+- *Optional:* the **Halo 3: ODST Disc 2** `.iso`. It adds the 13 extra multiplayer maps, which many online playlists need.
 
-  # Flatpak
-  flatpak install --user Halo3-x86_64.flatpak
-  flatpak run io.github.summers_aaron.Halo3
-  ```
+### Install
 
-On first launch, point the launcher at your retail Halo 3 `.iso` (XGD2/Redump, XGD3, or raw XISO) or extracted disc folder. It unpacks the disc, builds the local Vulkan shader pack, and boots the game.
+1. **[Download the game](https://github.com/madebyjordan/halo-3/releases/latest/download/Halo3-Windows-Portable.zip)** (`Halo3-Windows-Portable.zip`).
+2. **Unzip it** somewhere you'll find it again, for example `Documents\Halo 3`.
+3. **Open `Halo3.exe`.**
+   If Windows shows a blue "Windows protected your PC" box, click **More info → Run anyway**. This appears because the game isn't signed by a paid certificate.
+4. **Choose your Halo 3 `.iso`** when asked.
+   For the extra maps, choose the ODST Disc 2 `.iso` first, then your Halo 3 one.
+5. **Wait for the one-time setup** (a few minutes). After that, the game starts straight away.
 
-## Building from Source
+Updates install themselves when you start the game, so there's nothing else to download.
 
-Provide an extracted retail Halo 3 disc (`default.xex`, `maps/`, `bink/`). No copyrighted assets, maps, shaders, or binaries are stored in this repository.
+### Play online
+
+1. Open the **Guide**: the Guide button on your controller, or the **Home** key on the keyboard.
+2. Choose **Sign in to Halo 3 Online** and pick a gamertag.
+3. Go to **Matchmaking** and pick a playlist, just like on Xbox Live.
+
+You can invite friends into your party too. You don't need to set up your router.
+
+### Controls and settings
+
+- **Controllers** work out of the box. Up to 4 players can play split-screen on one PC.
+- **Keyboard and mouse** are fully supported, and every key can be changed.
+- **Settings:** press **F1** (or Start) and open **Settings** for graphics, controls and audio.
+
+### Help
+
+| Problem | What to try |
+| --- | --- |
+| The game won't start or shows a graphics error | Update your graphics drivers. Your card must support Vulkan 1.3. |
+| It says the disc is bad or not found | Make sure it's a full Halo 3 `.iso` copied from your own disc, not a partial download. |
+| Matchmaking doesn't find a game | Try a busier playlist, or invite a friend. Some playlists need the ODST extra maps. |
+| Where are my saves? | `%LOCALAPPDATA%\halo3`. Settings are in `%APPDATA%\Halo3\halo3.ini`. |
+| How do I uninstall? | Delete the folder you unzipped. To remove saves too, also delete `%LOCALAPPDATA%\halo3`. |
+
+**Can I play with people on Xbox 360?** No. Halo 3 Online is only for players using this PC version.
+
+---
+
+## About this project
+
+This is a native 64-bit PC port of retail Halo 3, built from a 100% byte-matching decompilation of the original game (`default.xex`, Title ID `4D5307E6`). It doesn't use any SDKs, MCC files or bundled game assets. Everything comes from this repository plus your own disc.
+
+It began as a fork of [summers-aaron/halo-3](https://github.com/summers-aaron/halo-3) and is now developed on its own, with its own online service.
+
+### Features
+
+- **Native 64-bit PC runtime:** pure `x86_64` Windows and Linux (Wayland/X11, `GLIBC 2.31+`) executables with zero function stubs and no third-party DLLs.
+- **Vulkan 1.3 renderer:** ahead-of-time shader compilation (`xenos_spirv` / `shaderpack`), `VK_EXT_graphics_pipeline_library`, persistent pipeline caches, 4K and ultrawide resolutions, 240+ Hz or uncapped frame interpolation, cleanroom HD fonts, shadows up to 2048, draw distance up to 4×, and 16× anisotropic filtering.
+- **PC settings and input:** settings built into the in-game Start Menu (`F1` / Start → Settings), fully rebindable keyboard and mouse with matching on-screen prompts and raw mouse-look, plus 1–4 gamepads with rumble.
+- **Audio and voice:** WASAPI (Windows) and PulseAudio/ALSA (Linux) stereo or 5.1 output, XMA2 decoding, reverb/EQ/limiter DSP, and microphone voice chat.
+- **Co-op and multiplayer:** 1–4 player split-screen, 4-player Campaign co-op, System Link LAN over UDP, and online matchmaking on **Halo 3 Online** with NAT hole-punching, relay fallback and host migration.
+- **Retail assets and DLC:** unmodified retail `.map` files and STFS DLC packages are converted at load time.
+
+### Building from source
+
+You need an extracted retail Halo 3 disc (`default.xex`, `maps/`, `bink/`). No copyrighted assets, maps, shaders or binaries are stored in this repository.
 
 Build inside the pinned container image (Debian 11 + LLVM 22 + MinGW-w64 + Odin) using `podman` or `docker`:
 
@@ -45,23 +91,42 @@ HALO3_DISC=/path/to/halo3-disc ./port/build/container/build.sh release
 
 Individual package targets: `appimage`, `flatpak`, `windows-exe`, `windows-zip`. Pass `CLEAN=1` for a full rebuild.
 
-## Configuration
+**Linux:** no prebuilt Linux release yet. Packages you build yourself run like this:
 
-Settings are saved in `halo3.ini` and editable in-game under **Start Menu → Settings** (or the in-game Guide). Common launch flags (run with `--help` for the full list):
+```bash
+# AppImage
+chmod +x Halo3-x86_64.AppImage
+./Halo3-x86_64.AppImage [/path/to/Halo3.iso]
 
-- `--iso PATH` / `--disc PATH` — Retail `.iso` or extracted disc directory (`HALO3_DISC`)
-- `--data PATH` — Saves, profiles, `dlc/`, and caches (`%LOCALAPPDATA%\halo3` on Windows, `~/.local/share/halo3` on Linux)
-- `--res WxH` / `--window-mode windowed|borderless|fullscreen` / `--fps N`
-- `--players 1..4` / `--coop-4p` — Local split-screen and 4-player Campaign co-op
-- `--live URL` / `--lan` — Online server URL or System Link LAN
+# Flatpak
+flatpak install --user Halo3-x86_64.flatpak
+flatpak run io.github.summers_aaron.Halo3
+```
 
-## Repository Layout
+### Launch options
+
+Most settings are in-game under **Start Menu → Settings** and saved to `halo3.ini`. Run with `--help` for the full list of flags.
+
+| Flag | What it does |
+| --- | --- |
+| `--iso PATH` / `--disc PATH` | Retail `.iso` (XGD2/Redump, XGD3, raw XISO) or extracted disc folder (`HALO3_DISC`) |
+| `--data PATH` | Saves, profiles, `dlc/` and caches (`%LOCALAPPDATA%\halo3` on Windows, `~/.local/share/halo3` on Linux) |
+| `--res WxH`, `--window-mode windowed\|borderless\|fullscreen`, `--fps N` | Display |
+| `--players 1..4`, `--coop-4p` | Local split-screen and 4-player Campaign co-op |
+| `--live URL`, `--lan` | Online server address, or System Link LAN |
+
+### Running your own server
+
+The Halo 3 Online server is in [`server/`](server/). It's a single Node.js file with no dependencies and runs on a free cloud VM. See [`server/README.md`](server/README.md) for setup.
+
+### Repository layout
 
 ```text
 halo-3/
 ├── tu/               # Decompiled Halo 3 C++ translation units
 ├── include/          # Game C++ headers
 ├── metadata/         # Link-time symbol and data-owner tables
+├── server/           # Halo 3 Online server (accounts, matchmaking, relay, playlists)
 └── port/
     ├── build/        # CMake build, toolchains, link scripts, container build
     ├── probe/        # PC port runtime hooks and UI/input extensions
@@ -71,3 +136,7 @@ halo-3/
     ├── packaging/    # Linux/Windows GUI launchers, AppImage, Flatpak, NSIS installer
     └── tools/        # Build and asset tools (xiso, xex2pe, shaderpack, xenos_spirv, stubgen, datagen)
 ```
+
+### License
+
+See [LICENSE](LICENSE). This is a fan project and isn't affiliated with or endorsed by Microsoft, Xbox Game Studios, Bungie or 343 Industries. Halo is a trademark of Microsoft.
