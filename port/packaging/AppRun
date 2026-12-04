@@ -50,7 +50,7 @@ check_and_apply_update() {
   fi
   original_id="$(stat -Lc '%d:%i' -- "$APPIMAGE" 2>/dev/null)" || return 0
 
-  local repo="${HALO3_UPDATE_REPO:-summers-aaron/halo-3}"
+  local repo="${HALO3_UPDATE_REPO:-madebyjordan/halo-3}"
   local api_url="${HALO3_UPDATE_API_URL:-https://api.github.com/repos/${repo}/releases/latest}"
   local token="${HALO3_UPDATE_TOKEN:-${HALO3_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}}"
   local protocols='=https' asset_url_key=browser_download_url
