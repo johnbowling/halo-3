@@ -15,7 +15,17 @@ const float k_bitstream_epsilon = 0.0001f;
 // '\0', '0'-'9', 'a'-'z', 'A'-'Z', '('-')', ' ').
 // @address 0x358b0 k_bitstream_remapped_char_ranges
 // @rdata 0x820358b0..0x820358bc
+#if !defined(_XBOX) || defined(__clang__)
+// PC: one more range, '[' to ']', added after the original six so every original character keeps its code. The built-in
+// bots are named "[BOT] Name", and a name with a character outside these ranges is sent as an empty name: other
+// players saw the bots with no names, and so did the host once a match rewrote its own players from the encoded form.
+#define k_bitstream_remapped_char_range_count 7
+static const signed char k_bitstream_remapped_char_ranges[k_bitstream_remapped_char_range_count][2] =
+    { { 0, 0 }, { '0', '9' }, { 'a', 'z' }, { 'A', 'Z' }, { '(', ')' }, { ' ', ' ' }, { '[', ']' } };
+#else
+#define k_bitstream_remapped_char_range_count 6
 static const signed char k_bitstream_remapped_char_ranges[6][2] = { { 0, 0 }, { '0', '9' }, { 'a', 'z' }, { 'A', 'Z' }, { '(', ')' }, { ' ', ' ' } };
+#endif
 // @rdata-end
 
 static __forceinline bool bitstream_state_is_reading(long state)
@@ -104,7 +114,7 @@ void c_bitstream::write_string_wchar_remapped(const char *name, const unsigned s
     for (long index = 0; index < max_string_length; index++) {
         unsigned short character = string[index];
         bool found = false;
-        for (unsigned long range_index = 0; range_index < 6; range_index++) {
+        for (unsigned long range_index = 0; range_index < k_bitstream_remapped_char_range_count; range_index++) {
             if (character >= k_bitstream_remapped_char_ranges[range_index][0] && character <= k_bitstream_remapped_char_ranges[range_index][1]) {
                 found = true;
                 break;
@@ -121,7 +131,7 @@ void c_bitstream::write_string_wchar_remapped(const char *name, const unsigned s
             long base = 0;
             long range_index = 0;
             const signed char *range = &k_bitstream_remapped_char_ranges[0][0];
-            for (; range_index < 6; range_index++, range += 2) {
+            for (; range_index < k_bitstream_remapped_char_range_count; range_index++, range += 2) {
                 if (character >= range[0] && character <= range[1]) {
                     character = (unsigned short)(character - k_bitstream_remapped_char_ranges[range_index][0] + base);
                     break;
@@ -267,7 +277,7 @@ void c_bitstream::read_string_wchar_remapped(const char *name, unsigned short *s
     long base = 0;
     long range_index = 0;
     const signed char *range = &k_bitstream_remapped_char_ranges[0][0];
-    for (; range_index < 6; range_index++, range += 2) {
+    for (; range_index < k_bitstream_remapped_char_range_count; range_index++, range += 2) {
       long range_size = range[1] - range[0];
       if (character - base < range_size + 1) {
         character = (unsigned short)(k_bitstream_remapped_char_ranges[range_index][0] - base + character);
