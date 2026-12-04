@@ -8,3 +8,4 @@ live_account*.json
 *.obj
 *.pe
 *.log
+__pycache__/
