@@ -1,0 +1,782 @@
+#!/usr/bin/env node
+// Halo 3 PC port: a self-hosted online server (accounts, matchmaking sessions, the H3RL UDP relay and the title
+// storage that holds the matchmaking playlists). No dependencies beyond Node.js 18+.
+//
+// The contract it implements is the one the game's client code expects (port/sdk/online/live.c and lan.c). Three
+// listeners:
+//   API        HTTP /xlive/v1/...      API_PORT (default 8080); put HTTPS in front of it (Caddy), because the game
+//                                      only uses the relay with an https:// server
+//   relay      UDP                     RELAY_PORT (default 3075); must be on the same public IPv4 as the API's name
+//   storage    plain HTTP/1.0 over TCP STORAGE_PORT (default 8000); serves STORAGE_DIR/default_hoppers/...
+//
+// Environment:
+//   PUBLIC_IP     the server's public IPv4, given to the game as the title-storage address (default: resolved from
+//                 the Host the game used)
+//   DATA_DIR      where accounts and the ticket key are kept (default ./data)
+//   STORAGE_DIR   title storage root (default ./title_storage)
+//   API_HOST      address the API listens on (default 127.0.0.1: behind the HTTPS proxy)
+//   MONTHLY_MB    outgoing data allowed a calendar month (0 = no limit). Past it the relay stops carrying game
+//                 traffic (only players who cannot connect directly need that); everything else keeps working.
+//   LOG           1 = log every API request
+//   TLS_CERT, TLS_KEY  PEM files: serve the API over HTTPS itself (local testing; production uses Caddy)
+'use strict';
+
+const crypto = require('crypto');
+const dgram = require('dgram');
+const dns = require('dns');
+const fs = require('fs');
+const http = require('http');
+const net = require('net');
+const path = require('path');
+
+const API_PORT = +(process.env.API_PORT || 8080);
+const API_HOST = process.env.API_HOST || '127.0.0.1';
+const RELAY_PORT = +(process.env.RELAY_PORT || 3075);
+const STORAGE_PORT = +(process.env.STORAGE_PORT || 8000);
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
+const STORAGE_DIR = path.resolve(process.env.STORAGE_DIR || path.join(__dirname, 'title_storage'));
+const PUBLIC_IP = process.env.PUBLIC_IP || '';
+const VERBOSE = process.env.LOG === '1';
+// TLS_CERT / TLS_KEY (PEM files): serve the API over HTTPS directly, for testing without a proxy
+const TLS_CERT = process.env.TLS_CERT || '';
+const TLS_KEY = process.env.TLS_KEY || '';
+
+const TITLE = '4D5307E6';
+const PROTOCOL_VERSION = 1;
+const PLAYER_TIMEOUT_MS = 60000; // the game heartbeats every 15 s
+const RELAY_REGISTRATION_MS = 20000; // the game re-registers every 5 s
+const TICKET_TTL_S = 3600;
+const MONTHLY_BYTES = +(process.env.MONTHLY_MB || 0) * 1024 * 1024;
+
+function log(...args) { console.log(new Date().toISOString(), ...args); }
+
+// ---------------------------------------------------------------------------------------------------------------
+// persistent state: accounts and the relay ticket key
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+const ACCOUNTS_FILE = path.join(DATA_DIR, 'accounts.json');
+const KEY_FILE = path.join(DATA_DIR, 'ticket.key');
+
+let ticketKey;
+try {
+    ticketKey = fs.readFileSync(KEY_FILE);
+} catch {
+    ticketKey = crypto.randomBytes(32);
+    fs.writeFileSync(KEY_FILE, ticketKey, { mode: 0o600 });
+}
+
+// xuid (16 uppercase hex) -> { xuid, gamertag, tokenHash, created }
+const accounts = new Map();
+try {
+    for (const a of JSON.parse(fs.readFileSync(ACCOUNTS_FILE, 'utf8')))
+        accounts.set(a.xuid, a);
+} catch (e) {
+    if (e.code !== 'ENOENT')
+        throw e;
+}
+const byToken = new Map(); // tokenHash -> account
+const byName = new Map(); // lower-case gamertag -> account
+for (const a of accounts.values()) {
+    byToken.set(a.tokenHash, a);
+    byName.set(a.gamertag.toLowerCase(), a);
+}
+
+let saveTimer = null;
+function saveAccounts() {
+    if (saveTimer)
+        return;
+    saveTimer = setTimeout(() => {
+        saveTimer = null;
+        const tmp = ACCOUNTS_FILE + '.tmp';
+        fs.writeFileSync(tmp, JSON.stringify([...accounts.values()], null, 1), { mode: 0o600 });
+        fs.renameSync(tmp, ACCOUNTS_FILE);
+    }, 200);
+}
+
+const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
+
+function newXuid() {
+    // real-Live style 0x0009xxxxxxxxxxxx: bits 54-55 stay clear (the game puts guest numbers there)
+    for (;;) {
+        const low = crypto.randomBytes(6).toString('hex').toUpperCase();
+        const xuid = '0009' + low;
+        if (!accounts.has(xuid))
+            return xuid;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// outgoing data this calendar month (kept across restarts), for MONTHLY_MB
+const USAGE_FILE = path.join(DATA_DIR, 'usage.json');
+const month = () => new Date().toISOString().slice(0, 7);
+let usage = { month: month(), bytes: 0 };
+try {
+    const u = JSON.parse(fs.readFileSync(USAGE_FILE, 'utf8'));
+    if (u.month === usage.month && Number.isFinite(u.bytes))
+        usage = u;
+} catch { /* a new month or a new server */ }
+let usageDirty = false;
+let relayCapLogged = false;
+function countOut(bytes) {
+    if (usage.month !== month()) {
+        usage = { month: month(), bytes: 0 };
+        relayCapLogged = false;
+    }
+    usage.bytes += bytes + 28; // + IP and UDP/TCP headers, roughly
+    usageDirty = true;
+}
+function relayAllowed() {
+    if (!MONTHLY_BYTES || usage.month !== month() || usage.bytes < MONTHLY_BYTES)
+        return true;
+    if (!relayCapLogged) {
+        relayCapLogged = true;
+        log(`monthly data limit reached (${Math.round(usage.bytes / 1048576)} MB): relay forwarding off until next month`);
+    }
+    return false;
+}
+setInterval(() => {
+    if (usageDirty) {
+        usageDirty = false;
+        fs.writeFile(USAGE_FILE, JSON.stringify(usage), () => {});
+    }
+}, 30000).unref();
+
+// ---------------------------------------------------------------------------------------------------------------
+// in-memory state: online consoles, sessions, relay registrations
+
+// xuid -> { xuid, gamertag, machineId, mac, lastSeen, sponsor }
+const players = new Map();
+// SID -> session (see createSession)
+const sessions = new Map();
+// mac (12 hex) -> { xuid, address, port, expires }
+const relayByMac = new Map();
+
+const now = () => Date.now();
+const online = (xuid) => {
+    const p = players.get(xuid);
+    return p && now() - p.lastSeen < PLAYER_TIMEOUT_MS;
+};
+
+const HEX16 = /^[0-9A-Fa-f]{16}$/;
+const HEX12 = /^[0-9A-Fa-f]{12}$/;
+const HEX8 = /^[0-9A-Fa-f]{8}$/;
+const upper = (s) => String(s).toUpperCase();
+const guestNumber = (xuid) => Number((BigInt('0x' + xuid) >> 54n) & 3n);
+const sponsorOf = (xuid) => (BigInt('0x' + xuid) & ~(3n << 54n)).toString(16).toUpperCase().padStart(16, '0');
+
+// ---------------------------------------------------------------------------------------------------------------
+// HTTP API
+
+class HttpError extends Error {
+    constructor(status, error, detail) {
+        super(detail || error);
+        this.status = status;
+        this.body = { error, detail: detail || error };
+    }
+}
+
+function authAccount(req, required = true) {
+    const h = req.headers.authorization || '';
+    const m = /^Bearer (\S+)$/.exec(h);
+    if (!m) {
+        if (required)
+            throw new HttpError(401, 'unauthorized', 'Sign in again.');
+        return null;
+    }
+    const account = byToken.get(sha256(m[1]));
+    if (!account && required)
+        throw new HttpError(401, 'unauthorized', 'Your sign-in was not recognised.');
+    return account || null;
+}
+
+const GAMERTAG = /^[A-Za-z0-9][A-Za-z0-9 ]{0,14}$/;
+
+// account creation limit per address: 10 an hour
+const creations = new Map();
+function creationAllowed(ip) {
+    const list = (creations.get(ip) || []).filter((t) => now() - t < 3600000);
+    if (list.length >= 10)
+        return false;
+    list.push(now());
+    creations.set(ip, list);
+    return true;
+}
+
+function routeAccounts(req, body) {
+    const presented = authAccount(req, false);
+    if (req.headers.authorization && !presented)
+        throw new HttpError(401, 'unauthorized', 'Your sign-in was not recognised.');
+    const wanted = typeof body.gamertag === 'string' ? body.gamertag.trim() : '';
+    if (presented) {
+        // resume; a different name is a rename when it is free
+        if (wanted && wanted.toLowerCase() !== presented.gamertag.toLowerCase() && GAMERTAG.test(wanted) &&
+            !byName.has(wanted.toLowerCase())) {
+            byName.delete(presented.gamertag.toLowerCase());
+            presented.gamertag = wanted;
+            byName.set(wanted.toLowerCase(), presented);
+            saveAccounts();
+        }
+        return [200, { xuid: presented.xuid, gamertag: presented.gamertag }];
+    }
+    if (!GAMERTAG.test(wanted))
+        throw new HttpError(400, 'invalid', 'Gamertags are 1-15 letters, digits or spaces.');
+    if (byName.has(wanted.toLowerCase()))
+        throw new HttpError(409, 'taken', 'That gamertag is taken.');
+    if (!creationAllowed(req.clientIp))
+        throw new HttpError(429, 'rate_limited', 'Too many new accounts from this address. Try again later.');
+    const token = crypto.randomBytes(36).toString('base64url');
+    const account = { xuid: newXuid(), gamertag: wanted, tokenHash: sha256(token), created: new Date().toISOString() };
+    accounts.set(account.xuid, account);
+    byToken.set(account.tokenHash, account);
+    byName.set(wanted.toLowerCase(), account);
+    saveAccounts();
+    log('account created', account.xuid, JSON.stringify(account.gamertag));
+    return [201, { xuid: account.xuid, gamertag: account.gamertag, token }];
+}
+
+function routePlayers(req, body) {
+    const xuid = upper(body.xuid || '');
+    const machineId = upper(body.machineId || '');
+    if (!HEX16.test(xuid) || !HEX16.test(machineId))
+        throw new HttpError(400, 'invalid', 'xuid and machineId are required.');
+    const account = authAccount(req, false);
+    const guest = guestNumber(xuid);
+    if (guest === 0) {
+        if (!account || account.xuid !== xuid)
+            throw new HttpError(401, 'unauthorized', 'Sign in again.');
+    } else {
+        // a guest: its sponsor must be online from the same console
+        const sponsor = players.get(sponsorOf(xuid));
+        if (!sponsor || sponsor.machineId !== machineId || !online(sponsor.xuid))
+            throw new HttpError(403, 'forbidden', 'The guest\'s sponsor is not signed in on this console.');
+    }
+    if (body.newInstance === true) {
+        // a new run of this console: what an earlier run left behind goes
+        for (const [sid, s] of sessions)
+            if (s.hostXuid === xuid)
+                deleteSession(sid, 'host restarted');
+    }
+    const gamertag = guest === 0 ? account.gamertag : String(body.gamertag || '').slice(0, 31);
+    players.set(xuid, {
+        xuid, gamertag, machineId, mac: upper(body.macAddress || ''), lastSeen: now(),
+        sponsor: guest === 0 ? null : sponsorOf(xuid),
+    });
+    return [200, {}];
+}
+
+function relayTicket(xuid) {
+    const expires = Math.floor(now() / 1000) + TICKET_TTL_S;
+    const payload = `${xuid}.${expires}`;
+    const mac = crypto.createHmac('sha256', ticketKey).update(payload).digest('base64url').slice(0, 32);
+    return `rt.${payload}.${mac}`;
+}
+
+function checkTicket(ticket, xuid) {
+    const m = /^rt\.([0-9A-F]{16})\.(\d+)\.([A-Za-z0-9_-]{32})$/.exec(ticket);
+    if (!m || m[1] !== xuid || +m[2] < now() / 1000)
+        return false;
+    const want = crypto.createHmac('sha256', ticketKey).update(`${m[1]}.${m[2]}`).digest('base64url').slice(0, 32);
+    return crypto.timingSafeEqual(Buffer.from(want), Buffer.from(m[3]));
+}
+
+function routeRelayTicket(req) {
+    const account = authAccount(req);
+    return [200, { ticket: relayTicket(account.xuid), ttlSeconds: TICKET_TTL_S }];
+}
+
+// ---- sessions ----
+
+function propsMap(list, map = new Map()) {
+    if (Array.isArray(list))
+        for (const p of list)
+            if (p && HEX8.test(p.id || ''))
+                map.set(upper(p.id), { id: upper(p.id), type: p.type, value: p.value });
+    return map;
+}
+
+function filled(s) {
+    let pub = 0, priv = 0;
+    for (const isPrivate of s.members.values())
+        isPrivate ? priv++ : pub++;
+    return { pub, priv };
+}
+
+function summary(s) {
+    const f = filled(s);
+    return {
+        sessionId: s.sid, xnaddr: s.xnaddr, xnkey: s.xnkey,
+        openPublicSlots: Math.max(0, s.publicSlots - f.pub), openPrivateSlots: Math.max(0, s.privateSlots - f.priv),
+        filledPublicSlots: f.pub, filledPrivateSlots: f.priv,
+    };
+}
+
+function full(s) {
+    return {
+        ...summary(s), hostXuid: s.hostXuid, flags: s.flags, state: s.state,
+        members: [...s.members].map(([xuid, isPrivate]) => ({ xuid, private: isPrivate })),
+        properties: [...s.properties.values()], contexts: [...s.contexts.values()],
+    };
+}
+
+function deleteSession(sid, why) {
+    if (sessions.delete(sid) && VERBOSE)
+        log('session', sid, 'removed:', why);
+}
+
+function hostFields(s, body) {
+    if (typeof body.xnaddr !== 'string' || Buffer.from(body.xnaddr, 'base64').length !== 36 ||
+        typeof body.xnkey !== 'string' || Buffer.from(body.xnkey, 'base64').length !== 16)
+        throw new HttpError(400, 'invalid', 'xnaddr and xnkey are required.');
+    s.xnaddr = body.xnaddr;
+    s.xnkey = body.xnkey;
+    s.hostAddress = String(body.hostAddress || '');
+    s.port = +body.port || 0;
+    s.macAddress = upper(body.macAddress || '');
+}
+
+function routeCreate(req, body) {
+    const account = authAccount(req);
+    const sid = upper(body.sessionId || '');
+    if (!HEX16.test(sid))
+        throw new HttpError(400, 'invalid', 'sessionId is required.');
+    const hostXuid = upper(body.hostXuid || account.xuid);
+    if (hostXuid !== account.xuid && sponsorOf(hostXuid) !== account.xuid)
+        throw new HttpError(403, 'forbidden', 'Not your session.');
+    const s = {
+        sid, ownerXuid: account.xuid, hostXuid, flags: +body.flags || 0,
+        publicSlots: Math.min(32, Math.max(0, +body.publicSlots || 0)),
+        privateSlots: Math.min(32, Math.max(0, +body.privateSlots || 0)),
+        members: new Map(), properties: propsMap(body.properties), contexts: propsMap(body.contexts),
+        qosEnabled: false, state: 'lobby', created: now(),
+    };
+    hostFields(s, body);
+    sessions.set(sid, s); // a session with this id from an earlier run is replaced
+    if (VERBOSE)
+        log('session', sid, 'created by', account.gamertag, 'flags', s.flags, 'slots', s.publicSlots);
+    return [200, {}];
+}
+
+function sessionFor(sid) {
+    const s = sessions.get(sid);
+    if (!s)
+        throw new HttpError(404, 'not_found', 'No such session.');
+    return s;
+}
+
+function requireHost(account, s) {
+    if (account.xuid !== s.hostXuid && account.xuid !== s.ownerXuid && !s.members.has(account.xuid))
+        throw new HttpError(403, 'forbidden', 'Not your session.');
+}
+
+function routeSession(req, sid, action, body) {
+    const account = authAccount(req);
+    switch (action) {
+    case 'modify': {
+        const s = sessionFor(sid);
+        requireHost(account, s);
+        if (body.flags !== undefined)
+            s.flags = +body.flags || 0;
+        if (body.publicSlots !== undefined)
+            s.publicSlots = Math.min(32, Math.max(0, +body.publicSlots || 0));
+        if (body.privateSlots !== undefined)
+            s.privateSlots = Math.min(32, Math.max(0, +body.privateSlots || 0));
+        if (typeof body.qosEnabled === 'boolean')
+            s.qosEnabled = body.qosEnabled;
+        return [200, {}];
+    }
+    case 'properties': {
+        const s = sessionFor(sid);
+        requireHost(account, s);
+        propsMap(body.properties, s.properties);
+        propsMap(body.contexts, s.contexts);
+        return [200, {}];
+    }
+    case 'join': {
+        const s = sessionFor(sid);
+        const incoming = (Array.isArray(body.players) ? body.players : [])
+            .filter((p) => p && HEX16.test(p.xuid || '')).slice(0, 32);
+        const f = filled(s);
+        let pub = f.pub, priv = f.priv;
+        for (const p of incoming) {
+            const xuid = upper(p.xuid);
+            if (s.members.has(xuid))
+                continue;
+            p.private ? priv++ : pub++;
+        }
+        if (pub > s.publicSlots || priv > s.privateSlots)
+            throw new HttpError(409, 'full', 'The session is full.');
+        for (const p of incoming)
+            if (!s.members.has(upper(p.xuid)))
+                s.members.set(upper(p.xuid), !!p.private);
+        return [200, {}];
+    }
+    case 'leave': {
+        const s = sessions.get(sid);
+        if (s && Array.isArray(body.xuids))
+            for (const x of body.xuids)
+                s.members.delete(upper(x));
+        return [200, {}];
+    }
+    case 'start':
+    case 'end': {
+        const s = sessionFor(sid);
+        requireHost(account, s);
+        s.state = action === 'start' ? 'in_game' : 'lobby';
+        return [200, {}];
+    }
+    case 'migrate': {
+        const s = sessionFor(sid);
+        requireHost(account, s);
+        const hostXuid = upper(body.hostXuid || account.xuid);
+        hostFields(s, body);
+        s.hostXuid = hostXuid;
+        s.ownerXuid = account.xuid;
+        return [200, {}];
+    }
+    case 'arbitration': {
+        const s = sessionFor(sid);
+        const machines = new Map();
+        for (const xuid of s.members.keys()) {
+            const p = players.get(xuid) || players.get(sponsorOf(xuid));
+            if (!p)
+                continue; // never emit a machine id of zero
+            if (!machines.has(p.machineId))
+                machines.set(p.machineId, []);
+            const list = machines.get(p.machineId);
+            if (list.length < 16)
+                list.push(xuid);
+        }
+        const out = [...machines].slice(0, 16).map(([machineId, list]) => ({ machineId, players: list }));
+        return [200, { totalPlayers: out.reduce((n, m) => n + m.players.length, 0), machines: out }];
+    }
+    case 'stats':
+        return [200, {}];
+    default:
+        throw new HttpError(404, 'not_found', 'No such route.');
+    }
+}
+
+// Matchmaking search: same hopper and game type/mode, room for the searching party, a host that is online and
+// answering QoS probes. Fullest lobbies first, so players gather instead of spreading over many lobbies.
+function routeSearch(req, body) {
+    const account = authAccount(req);
+    const want = propsMap(body.properties);
+    const wantCtx = propsMap(body.contexts);
+    const numUsers = Math.max(1, +body.numUsers || 1);
+    let maxResults = +body.maxResults || 50;
+    if (maxResults < 1 || maxResults > 50)
+        maxResults = 50;
+    const exclude = upper(body.excludeXuid || account.xuid);
+    const EXACT = ['10000015', '10000030', '10000037', '10000038', '10000039'];
+    const results = [];
+    for (const s of sessions.values()) {
+        if (!(s.flags & 0x08) || !s.qosEnabled || !online(s.hostXuid))
+            continue;
+        if (s.hostXuid === exclude || s.members.has(exclude))
+            continue;
+        if (s.state === 'in_game' && (s.flags & 0x400))
+            continue;
+        const sum = summary(s);
+        if (sum.openPublicSlots < numUsers)
+            continue;
+        let ok = true;
+        for (const [id, c] of wantCtx) {
+            const have = s.contexts.get(id);
+            if (have && +have.value !== +c.value)
+                ok = false;
+        }
+        for (const id of EXACT) {
+            const w = want.get(id), have = s.properties.get(id);
+            if (w && have && +w.value !== +have.value)
+                ok = false;
+        }
+        // the hopper must match exactly: a session without one is not a matchmaking lobby for it
+        if (want.has('10000015') && !s.properties.has('10000015'))
+            ok = false;
+        if (ok)
+            results.push([sum.filledPublicSlots + sum.filledPrivateSlots, Math.random(), sum]);
+    }
+    results.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
+    return [200, { sessions: results.slice(0, maxResults).map((r) => r[2]) }];
+}
+
+function storageAddress(req) {
+    if (PUBLIC_IP)
+        return Promise.resolve(PUBLIC_IP);
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').replace(/:\d+$/, '');
+    if (net.isIPv4(host))
+        return Promise.resolve(host);
+    return new Promise((resolve) => dns.lookup(host, { family: 4 }, (err, address) => resolve(err ? '' : address)));
+}
+
+async function handleApi(req, res, raw) {
+    const url = new URL(req.url, 'http://x');
+    const p = url.pathname;
+    const P = p.toUpperCase();
+    let body = {};
+    if (raw.length) {
+        try {
+            body = JSON.parse(raw);
+        } catch {
+            throw new HttpError(400, 'invalid', 'Malformed JSON.');
+        }
+        if (!body || typeof body !== 'object')
+            body = {};
+    }
+    const version = +(req.headers['x-halo3-protocol-version'] || PROTOCOL_VERSION);
+    const T = `/xlive/v1/titles/${TITLE}`;
+    const m = req.method;
+
+    if (m === 'GET' && p === '/status')
+        return [200, {
+            playersOnline: [...players.values()].filter((x) => online(x.xuid)).length,
+            sessions: sessions.size, relayConsoles: relayByMac.size, accounts: accounts.size,
+            dataThisMonthMB: Math.round(usage.bytes / 10485.76) / 100, monthlyLimitMB: MONTHLY_BYTES / 1048576,
+        }];
+    if (m === 'POST' && p === '/xlive/v1/accounts') {
+        if (version > PROTOCOL_VERSION)
+            throw new HttpError(426, 'upgrade', 'This server is older than your game.');
+        return routeAccounts(req, body);
+    }
+    if (m === 'POST' && p === '/xlive/v1/players')
+        return routePlayers(req, body);
+    if (m === 'POST' && p === '/xlive/v1/relay/ticket')
+        return routeRelayTicket(req);
+    if (m === 'GET' && P === `${T}/SERVERS`.toUpperCase()) {
+        authAccount(req);
+        const address = await storageAddress(req);
+        if (!address)
+            throw new HttpError(503, 'unavailable', 'Title storage address unknown.');
+        return [200, { servers: [{ address, port: STORAGE_PORT, flags: 0, description: '' }] }];
+    }
+    if (m === 'POST' && P === `${T}/SESSIONS`.toUpperCase())
+        return routeCreate(req, body);
+    if (m === 'POST' && P === `${T}/SESSIONS/SEARCH`.toUpperCase())
+        return routeSearch(req, body);
+    if (m === 'POST' && P === `${T}/STATS/READ`.toUpperCase()) {
+        authAccount(req);
+        return [200, { views: [] }];
+    }
+    const sm = new RegExp(`^${T}/sessions/([0-9A-Fa-f]{16})(?:/([a-z]+))?$`, 'i').exec(p);
+    if (sm) {
+        const sid = upper(sm[1]);
+        if (!sm[2] && m === 'GET') {
+            authAccount(req);
+            return [200, full(sessionFor(sid))];
+        }
+        if (!sm[2] && m === 'DELETE') {
+            const account = authAccount(req);
+            const s = sessions.get(sid);
+            if (s) {
+                requireHost(account, s);
+                deleteSession(sid, 'deleted by host');
+            }
+            return [200, {}];
+        }
+        if (sm[2] && m === 'POST')
+            return routeSession(req, sid, sm[2].toLowerCase(), body);
+    }
+    // friends and invites are not kept: the game treats 404 as "not supported"
+    throw new HttpError(404, 'not_found', 'No such route.');
+}
+
+const apiHandler = (req, res) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+        size += c.length;
+        if (size > 65536)
+            req.destroy();
+        else
+            chunks.push(c);
+    });
+    req.on('end', async () => {
+        req.clientIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+        let status, body;
+        try {
+            [status, body] = await handleApi(req, res, Buffer.concat(chunks).toString('utf8'));
+        } catch (e) {
+            if (e instanceof HttpError) {
+                status = e.status;
+                body = e.body;
+            } else {
+                log('error', req.method, req.url, e.stack);
+                status = 500;
+                body = { error: 'server_error', detail: 'Server error.' };
+            }
+        }
+        const text = JSON.stringify(body);
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) });
+        res.end(text);
+        countOut(text.length + 120);
+        if (VERBOSE)
+            log('api', req.clientIp, req.method, req.url, status);
+    });
+};
+const api = TLS_CERT
+    ? require('https').createServer({ cert: fs.readFileSync(TLS_CERT), key: fs.readFileSync(TLS_KEY) }, apiHandler)
+    : http.createServer(apiHandler);
+api.keepAliveTimeout = 30000;
+api.headersTimeout = 35000;
+
+// ---------------------------------------------------------------------------------------------------------------
+// H3RL UDP relay (big-endian): REGISTER/ACK tells each console its public address; PUNCH_REQUEST introduces two
+// consoles so they can connect directly; DATA is forwarded unchanged when they cannot.
+
+const RELAY_MAGIC = 0x4833524c;
+const relay = dgram.createSocket('udp4');
+const macHex = (b, off) => b.subarray(off, off + 6).toString('hex').toUpperCase();
+
+function relayHeader(type, macBuf) {
+    const b = Buffer.alloc(12);
+    b.writeUInt32BE(RELAY_MAGIC, 0);
+    b[4] = 1;
+    b[5] = type;
+    if (macBuf)
+        macBuf.copy(b, 6);
+    return b;
+}
+
+function ipv4ToU32(ip) {
+    return ip.split('.').reduce((n, x) => (n * 256) + (+x), 0);
+}
+
+function sendPunchPeer(to, aboutMac, about) {
+    const b = Buffer.concat([relayHeader(4, Buffer.from(aboutMac, 'hex')), Buffer.alloc(6)]);
+    b.writeUInt32BE(ipv4ToU32(about.address), 12);
+    b.writeUInt16BE(about.port, 16);
+    relay.send(b, to.port, to.address);
+    countOut(b.length);
+}
+
+const registered = (mac, rinfo) => {
+    const r = relayByMac.get(mac);
+    return r && r.expires > now() && r.address === rinfo.address && r.port === rinfo.port ? r : null;
+};
+
+relay.on('message', (msg, rinfo) => {
+    if (msg.length < 12 || msg.readUInt32BE(0) !== RELAY_MAGIC || msg[4] !== 1 || rinfo.family !== 'IPv4')
+        return;
+    const type = msg[5];
+    const mac = macHex(msg, 6);
+    if (type === 1 && msg.length >= 30) { // REGISTER
+        const xuid = msg.subarray(12, 20).toString('hex').toUpperCase();
+        const n = msg.readUInt16BE(28);
+        if (n > 128 || msg.length < 30 + n)
+            return;
+        if (!checkTicket(msg.subarray(30, 30 + n).toString('latin1'), xuid))
+            return;
+        relayByMac.set(mac, { xuid, address: rinfo.address, port: rinfo.port, expires: now() + RELAY_REGISTRATION_MS });
+        const ack = Buffer.alloc(20);
+        ack.writeUInt32BE(RELAY_MAGIC, 0);
+        ack[4] = 1;
+        ack[5] = 2;
+        ack.writeUInt32BE(ipv4ToU32(rinfo.address), 6);
+        ack.writeUInt16BE(rinfo.port, 10);
+        msg.copy(ack, 12, 20, 28);
+        relay.send(ack, rinfo.port, rinfo.address);
+        countOut(ack.length);
+    } else if (type === 3 && msg.length >= 18) { // PUNCH_REQUEST
+        const from = registered(mac, rinfo);
+        const targetMac = macHex(msg, 12);
+        const target = relayByMac.get(targetMac);
+        if (!from || !target || target.expires <= now() || targetMac === mac)
+            return;
+        sendPunchPeer(from, targetMac, target);
+        sendPunchPeer(target, mac, from);
+    } else if (type === 7 && msg.length > 18) { // DATA
+        if (!registered(mac, rinfo))
+            return;
+        const target = relayByMac.get(macHex(msg, 12));
+        if (target && target.expires > now() && relayAllowed()) {
+            relay.send(msg, target.port, target.address);
+            countOut(msg.length);
+        }
+    }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// title storage: the game's own HTTP/1.0 client (no Host header, needs an exact "Content-Length: n" header)
+
+const TITLE_PREFIX = /^\/storage\/title\/tracked\/\d+\/[^/]+\/(.+)$/;
+const storageCache = new Map(); // relative path -> Buffer | null
+
+function storageFile(rel) {
+    if (storageCache.has(rel))
+        return storageCache.get(rel);
+    let data = null;
+    if (!rel.split('/').some((part) => part === '..' || part === '' || part.startsWith('.'))) {
+        try {
+            data = fs.readFileSync(path.join(STORAGE_DIR, 'default_hoppers', ...rel.split('/')));
+        } catch { /* 404 */ }
+    }
+    storageCache.set(rel, data);
+    return data;
+}
+
+function storageReply(sock, status, body) {
+    countOut(body.length + 80);
+    const reason = { 200: 'OK', 404: 'Not Found', 400: 'Bad Request' }[status] || 'Error';
+    sock.end(Buffer.concat([
+        Buffer.from(`HTTP/1.1 ${status} ${reason}\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n`),
+        body,
+    ]));
+}
+
+const storage = net.createServer((sock) => {
+    let buf = Buffer.alloc(0);
+    sock.setTimeout(15000, () => sock.destroy());
+    sock.on('error', () => {});
+    sock.on('data', (c) => {
+        buf = Buffer.concat([buf, c]);
+        if (buf.length > 1 << 20)
+            return sock.destroy();
+        const end = buf.indexOf('\r\n\r\n');
+        if (end < 0)
+            return;
+        const head = buf.subarray(0, end).toString('latin1');
+        const [method, target] = head.split('\r\n')[0].split(' ');
+        const length = +((/\r\ncontent-length:\s*(\d+)/i.exec(head) || [])[1] || 0);
+        if (buf.length < end + 4 + length)
+            return; // wait for the whole POST body
+        sock.removeAllListeners('data');
+        const p = (target || '').split('?')[0];
+        if (method === 'GET') {
+            const m = TITLE_PREFIX.exec(p);
+            const data = m ? storageFile(m[1]) : null;
+            storageReply(sock, data ? 200 : 404, data || Buffer.alloc(0));
+        } else if (method === 'POST' && /^\/upload_server\/stats\.ashx$/i.test(p)) {
+            storageReply(sock, 200, Buffer.from('DONE'));
+        } else {
+            storageReply(sock, 404, Buffer.alloc(0));
+        }
+        if (VERBOSE)
+            log('storage', method, p);
+    });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// housekeeping: consoles that stopped heartbeating take their sessions with them
+
+setInterval(() => {
+    const t = now();
+    for (const [sid, s] of sessions)
+        if (!online(s.hostXuid) && t - s.created > PLAYER_TIMEOUT_MS)
+            deleteSession(sid, 'host offline');
+    for (const [xuid, p] of players)
+        if (t - p.lastSeen > PLAYER_TIMEOUT_MS * 5)
+            players.delete(xuid);
+    for (const [mac, r] of relayByMac)
+        if (r.expires <= t)
+            relayByMac.delete(mac);
+    for (const [ip, list] of creations)
+        if (!list.some((x) => t - x < 3600000))
+            creations.delete(ip);
+}, 10000).unref();
+
+api.listen(API_PORT, API_HOST, () => log(`api on ${TLS_CERT ? 'https' : 'http'}://${API_HOST}:${API_PORT}`));
+relay.bind(RELAY_PORT, () => log(`relay on udp ${RELAY_PORT}`));
+storage.listen(STORAGE_PORT, () => log(`title storage on tcp ${STORAGE_PORT} from ${STORAGE_DIR}`));
+for (const s of [api, storage])
+    s.on('error', (e) => { log('fatal', e.message); process.exit(1); });
+relay.on('error', (e) => { log('fatal', e.message); process.exit(1); });

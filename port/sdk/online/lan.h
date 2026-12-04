@@ -131,6 +131,14 @@ PORT_MS_ABI int port_lan_relay_rtt(unsigned int *min_ms, unsigned int *med_ms);
 // Observed NAT type from relay port mapping and direct-vs-relayed peer reachability: 1=Open, 2=Moderate, 3=Strict.
 PORT_MS_ABI int port_lan_nat_type(void);
 
+// ---- automatic port forwarding (portmap.c) ----
+
+// Keeps internal_port (the host UDP port) forwarded on the router by UPnP IGD or NAT-PMP while [network] upnp is on,
+// from a background thread; 0 removes the mapping. Never blocks.
+void port_portmap_request(unsigned short internal_port);
+// 1 while a mapping is held: the router's public address and the external port forwarded to the host port.
+PORT_MS_ABI int port_portmap_status(unsigned int *external_ip, unsigned short *external_port);
+
 #ifdef __cplusplus
 }
 #endif

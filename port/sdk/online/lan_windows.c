@@ -256,6 +256,27 @@ int lan_host_interfaces(lan_host_interface *interfaces, int capacity)
     return count;
 }
 
+int lan_host_default_gateway(unsigned int *gateway)
+{
+    // GetBestRoute (iphlpapi.dll, loaded at run time) toward a public address: MIB_IPFORWARDROW's dwForwardNextHop is
+    // its fourth DWORD, in network order.
+    static int(__stdcall *get_best_route)(unsigned long destination, unsigned long source, void *row);
+    if (get_best_route == 0) {
+        void *iphlpapi = host_LoadLibraryA("iphlpapi.dll");
+        if (iphlpapi == 0 || (*(void **)&get_best_route = host_GetProcAddress(iphlpapi, "GetBestRoute")) == 0)
+            return -1;
+    }
+    unsigned long row[14];
+    __builtin_memset(row, 0, sizeof(row));
+    if (get_best_route(__builtin_bswap32(0x08080808u), 0, row) != 0)
+        return -1;
+    unsigned int next_hop = __builtin_bswap32((unsigned int)row[3]);
+    if (next_hop == 0 || next_hop == 0xffffffffu)
+        return -1;
+    *gateway = next_hop;
+    return 0;
+}
+
 unsigned long long lan_host_microseconds(void)
 {
     static long long g_frequency;

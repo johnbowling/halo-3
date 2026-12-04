@@ -87,6 +87,11 @@ c_gui_squad_roster_data::c_gui_squad_roster_data(e_controller_index controller_i
 {
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" int port_bot_is_known(const unsigned short *gamertag);
+extern "C" void port_bot_mark_name(unsigned short *name);
+#endif
+
 // @address 0x4e9028 ?add_player_internal@c_gui_roster_data@@IAAPAUs_player_row@1@W4e_player_row_type@1@JPBUs_player_identifier@@PBUs_player_configuration@@W4e_controller_index@@W4e_voice_talking_state@1@J_N@Z
 c_gui_roster_data::s_player_row *c_gui_roster_data::add_player_internal(
     e_player_row_type row_type, long player_index, const s_player_identifier *identifier,
@@ -108,6 +113,12 @@ c_gui_roster_data::s_player_row *c_gui_roster_data::add_player_internal(
         if (configuration) {
             row->configuration = *configuration;
             row->configuration_valid = true;
+#if !defined(_XBOX) || defined(__clang__)
+            // PC: lobby rosters show known matchmaking bots as "name[bot]" (port/sdk/online/bot_registry.c)
+            if (row->configuration.host.name[0] != 0 &&
+                port_bot_is_known(reinterpret_cast<const unsigned short *>(row->configuration.client.name)))
+                port_bot_mark_name(reinterpret_cast<unsigned short *>(row->configuration.host.name));
+#endif
             if (use_team_overrides) {
                 row->team_index = configuration->host.hopper_stats_valid ? configuration->host.hopper_skill_display : -1;
                 row->game_team_index = configuration->host.global_stats_valid ? configuration->host.global_experience : -1;

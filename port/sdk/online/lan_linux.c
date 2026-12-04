@@ -5,6 +5,7 @@
 // same way so that none can bind to a game definition.
 #define _GNU_SOURCE
 #include "lan_host.h"
+#include "live_host.h"
 #include "../runtime/port_runtime.h"
 
 #include <dlfcn.h>
@@ -168,6 +169,53 @@ int lan_host_interfaces(lan_host_interface *interfaces, int capacity)
     }
     g_host.freeifaddrs(list);
     return count;
+}
+
+static int hex_value(char c)
+{
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+// /proc/net/route: "Iface Destination Gateway Flags ...", addresses as the kernel's 32-bit values in hex (network
+// byte order read as a little-endian number). The default route has destination 0 and RTF_GATEWAY (0x2).
+int lan_host_default_gateway(unsigned int *gateway)
+{
+    static char table[8192];
+    int size = live_host_read_file("/proc/net/route", table, sizeof(table));
+    if (size <= 0)
+        return -1;
+    table[size] = 0;
+    const char *line = table;
+    while (*line != 0) {
+        const char *next = line;
+        while (*next != 0 && *next != '\n')
+            next++;
+        unsigned int fields[4] = { 0, 0, 0, 0 };
+        int field = 0, in_token = 0, bad = 0;
+        for (const char *p = line; p < next && field <= 3; p++) {
+            if (*p == ' ' || *p == '\t') {
+                if (in_token)
+                    field++;
+                in_token = 0;
+                continue;
+            }
+            in_token = 1;
+            if (field >= 1) {
+                int v = hex_value(*p);
+                if (v < 0) {
+                    bad = 1; // the header line
+                    break;
+                }
+                fields[field] = (fields[field] << 4) | (unsigned int)v;
+            }
+        }
+        if (!bad && field >= 3 && fields[1] == 0 && (fields[3] & 0x2u) != 0 && fields[2] != 0) {
+            *gateway = __builtin_bswap32(fields[2]);
+            return 0;
+        }
+        line = *next != 0 ? next + 1 : next;
+    }
+    return -1;
 }
 
 unsigned long long lan_host_microseconds(void)

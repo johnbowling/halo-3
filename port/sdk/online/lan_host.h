@@ -45,6 +45,8 @@ int lan_host_receive(lan_host_socket socket, void *buffer, unsigned int size, un
 
 // The host's IPv4 interfaces that are up, can broadcast and are not loopback: how many were written.
 int lan_host_interfaces(lan_host_interface *interfaces, int capacity);
+// The next hop of the host's default IPv4 route (the home router), host order. 0 on success.
+int lan_host_default_gateway(unsigned int *gateway);
 
 // A monotonic clock.
 unsigned long long lan_host_microseconds(void);

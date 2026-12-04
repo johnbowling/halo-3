@@ -1952,6 +1952,8 @@ int port_lan_startup(const unsigned char *params)
     }
     if (g_lan.relay.port != 0)
         relay_register(now_us());
+    if (g_lan.live_enabled)
+        port_portmap_request(g_lan.host_port); // ask the router to forward the port (portmap.c, its own thread)
     text_add(&t, "system link: ");
     text_endpoint(&t, load32(g_lan.xnaddr + XNADDR_INA), g_lan.host_port);
     text_add(&t, " mac ");
@@ -1978,6 +1980,7 @@ void port_lan_cleanup(void)
     __atomic_store_n(&g_lan.running, 0, __ATOMIC_RELEASE);
     g_lan.stopping = 1; // until the thread is joined and the tables reset: XNetStartup waits
     lan_host_unlock();
+    port_portmap_request(0);
     lan_host_thread_join();
     lan_host_lock();
     lan_host_close(g_lan.host);
@@ -2704,7 +2707,15 @@ PORT_MS_ABI int port_lan_nat_type(void)
     }
     int port_remapped = g_lan.relay.ready && g_lan.relay.observed_port != 0
         && g_lan.host_port != 0 && g_lan.relay.observed_port != g_lan.host_port;
+    // The router forwards the port (portmap.c) and the relay sees this console at exactly that public endpoint:
+    // anyone can reach it unsolicited, whatever a peer's own NAT does.
+    unsigned int mapped_ip = 0;
+    unsigned short mapped_port = 0;
+    int forwarded = g_lan.relay.ready && port_portmap_status(&mapped_ip, &mapped_port)
+        && mapped_port == g_lan.relay.observed_port && mapped_ip == load32(g_lan.xnaddr + XNADDR_INA_ONLINE);
     lan_host_unlock();
+    if (forwarded)
+        return 1; // XONLINE_NAT_OPEN
     if (relayed_remote > 0 && direct_remote == 0)
         return 3; // XONLINE_NAT_STRICT: remote peers cannot reach us directly
     if (relayed_remote > 0 || port_remapped)

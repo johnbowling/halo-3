@@ -81,6 +81,8 @@ char *getenv(const char *name);
 void port_write_error(const char *text);
 int _snprintf(char *buffer, size_t count, const char *format, ...);
 int port_config_bot_backfill(void);
+int port_bot_is_known(const unsigned short *gamertag);
+int port_bot_learn(const unsigned short *gamertag);
 }
 
 namespace {
@@ -99,13 +101,14 @@ static bool g_gather_window_active = false;
 
 static unsigned long extract_peer_ip(const s_transport_secure_address *addr)
 {
+    // The port's XNADDR holds addresses and ports as host-order (little-endian) numbers (port/sdk/online/lan.c).
     const unsigned char *raw = reinterpret_cast<const unsigned char *>(addr);
-    unsigned long online_ip = ((unsigned long)raw[4] << 24) | ((unsigned long)raw[5] << 16)
-        | ((unsigned long)raw[6] << 8) | (unsigned long)raw[7];
+    unsigned long online_ip = ((unsigned long)raw[7] << 24) | ((unsigned long)raw[6] << 16)
+        | ((unsigned long)raw[5] << 8) | (unsigned long)raw[4];
     if (online_ip != 0)
         return online_ip;
-    return ((unsigned long)raw[0] << 24) | ((unsigned long)raw[1] << 16)
-        | ((unsigned long)raw[2] << 8) | (unsigned long)raw[3];
+    return ((unsigned long)raw[3] << 24) | ((unsigned long)raw[2] << 16)
+        | ((unsigned long)raw[1] << 8) | (unsigned long)raw[0];
 }
 
 static bool is_known_bot_cluster_ip(unsigned long ip)
@@ -165,6 +168,81 @@ static void record_peer_endpoint(const s_transport_secure_address *addr, unsigne
             g_bot_cluster_ips[g_bot_cluster_ip_count++] = ip;
     }
 }
+
+static unsigned short extract_peer_port(const s_transport_secure_address *addr)
+{
+    const unsigned char *raw = reinterpret_cast<const unsigned char *>(addr);
+    return (unsigned short)(((unsigned)raw[9] << 8) | raw[8]);
+}
+
+// Whether any player on the peer has a gamertag in the known-bots list (port/sdk/online/bot_registry.c).
+static bool peer_has_known_bot(const c_network_session_membership *membership, long peer_index)
+{
+    for (long user = 0; user < 4; user++) {
+        const s_network_session_player *player = membership->get_player_from_peer(peer_index, user);
+        if (player && player->configuration.client.name[0] != 0 &&
+            port_bot_is_known(reinterpret_cast<const unsigned short *>(player->configuration.client.name)))
+            return true;
+    }
+    return false;
+}
+
+// A bot server: 3+ consoles behind one public address, all on game ports just above 3074 (one machine running many
+// instances, HALO3_LAN_SLOTS). Players behind a shared home or carrier NAT arrive on remapped, scattered ports instead.
+// Every gamertag from such a server joins the known-bots list, so the same bot is recognised when it plays alone.
+static void learn_bots_from_membership(const c_network_session_membership *membership)
+{
+    unsigned long ip[16];
+    unsigned short port[16];
+    for (long p = 0; p < 16; p++) {
+        ip[p] = 0;
+        port[p] = 0;
+    }
+    for (long p = membership->get_first_peer(); p != -1 && p < 16; p = membership->get_next_peer(p)) {
+        if (p == membership->local_peer_index())
+            continue;
+        ip[p] = extract_peer_ip(&membership->get_peer(p)->secure_address);
+        port[p] = extract_peer_port(&membership->get_peer(p)->secure_address);
+    }
+    for (long p = 0; p < 16; p++) {
+        if (ip[p] == 0)
+            continue;
+        // consecutive instance ports: all within one 64-port window (a carrier NAT scatters its users' ports)
+        long same = 0;
+        unsigned short low = 0xffff, high = 0;
+        for (long q = 0; q < 16; q++) {
+            if (ip[q] != ip[p])
+                continue;
+            same++;
+            if (port[q] < low)
+                low = port[q];
+            if (port[q] > high)
+                high = port[q];
+        }
+        // ...or an address already seen sending 3+ distinct consoles in the last few minutes (the roster's "bot-cluster")
+        if (!(same >= 3 && high - low < 64) && !is_known_bot_cluster_ip(ip[p]))
+            continue;
+        for (long user = 0; user < 4; user++) {
+            const s_network_session_player *player = membership->get_player_from_peer(p, user);
+            if (player && player->configuration.client.name[0] != 0 &&
+                port_bot_learn(reinterpret_cast<const unsigned short *>(player->configuration.client.name)))
+            {
+                char line[160];
+                char name[16];
+                int ni = 0;
+                for (; ni < 15 && player->configuration.client.name[ni] != 0; ni++)
+                    name[ni] = (player->configuration.client.name[ni] >= 32 && player->configuration.client.name[ni] < 127)
+                        ? (char)player->configuration.client.name[ni] : '?';
+                name[ni] = 0;
+                _snprintf(line, sizeof(line) - 1, "net-bots: learned \"%s\" (%ld consoles on %lu.%lu.%lu.%lu, ports %u-%u)\n",
+                    name, same, ip[p] >> 24, (ip[p] >> 16) & 0xff, (ip[p] >> 8) & 0xff, ip[p] & 0xff, (unsigned)low,
+                    (unsigned)high);
+                line[sizeof(line) - 1] = 0;
+                port_write_error(line);
+            }
+        }
+    }
+}
 } // namespace
 
 extern "C" bool network_session_group_has_bot_cluster_peers(const c_network_session *session)
@@ -178,10 +256,16 @@ extern "C" bool network_session_group_has_bot_cluster_peers(const c_network_sess
         if (p == membership->local_peer_index())
             continue;
         unsigned long ip = extract_peer_ip(&membership->get_peer(p)->secure_address);
-        if (is_known_bot_cluster_ip(ip))
+        if (is_known_bot_cluster_ip(ip) || peer_has_known_bot(membership, p))
             return true;
     }
     return false;
+}
+
+// Host selection (network_session_host.cpp): whether the peer is a known bot by gamertag.
+extern "C" bool network_session_peer_is_known_bot(const c_network_session_membership *membership, long peer_index)
+{
+    return membership && peer_has_known_bot(membership, peer_index);
 }
 #endif
 
@@ -2558,6 +2642,17 @@ __forceinline void c_network_session::idle()
         (*(c_network_session_parameters *)m_session_parameters).update();
 
 #if !defined(_XBOX) || defined(__clang__)
+        // Learn bot gamertags from bot servers in any online session (twice a second at most).
+        // One timer per session type: the squad session idles first each frame and must not starve the group's.
+        if (m_session_class == _network_session_class_xbox_live && established() && m_session_type >= 0 &&
+            m_session_type < 4) {
+            static unsigned long s_last_learn_ms[4] = { 0, 0, 0, 0 };
+            unsigned long now_ms = network_time_get();
+            if (now_ms - s_last_learn_ms[m_session_type] >= 500) {
+                s_last_learn_ms[m_session_type] = now_ms;
+                learn_bots_from_membership(&m_session_membership);
+            }
+        }
         // Track matchmaking gather window & enforce Humans Only (bot_backfill = off) for any initial bots
         // that slipped in before the 3rd distinct MAC on their IP triggered cluster detection.
         if (m_session_class == _network_session_class_xbox_live && m_session_type == _network_session_type_group) {
@@ -2576,7 +2671,8 @@ __forceinline void c_network_session::idle()
                     for (long p = m_session_membership.get_first_peer(); p != -1;) {
                         long next_p = m_session_membership.get_next_peer(p);
                         if (p != m_session_membership.local_peer_index() &&
-                            is_known_bot_cluster_ip(extract_peer_ip(&m_session_membership.get_peer(p)->secure_address))) {
+                            (is_known_bot_cluster_ip(extract_peer_ip(&m_session_membership.get_peer(p)->secure_address)) ||
+                             peer_has_known_bot(&m_session_membership, p))) {
                             boot_peer(p, _network_session_boot_reason_recreating_session);
                         }
                         p = next_p;
@@ -2604,6 +2700,84 @@ __forceinline void c_network_session::idle()
                 {
                     s_last_stat_time[m_session_type] = now;
                     char line[384];
+                    // Who is in the session (on change): names, public IPs, and whether a peer shares its IP with
+                    // 2+ others (the SlopBox bot box). Tells a human-hosted lobby from an all-bot one in the log.
+                    {
+                        static unsigned long s_roster_signature[4] = { 0, 0, 0, 0 };
+                        unsigned long peer_ip[16];
+                        char peer_name[16][16];
+                        char player_name[16][16];
+                        unsigned __int64 player_xuid[16];
+                        unsigned long signature = (unsigned long)m_session_membership.host_peer_index() * 2654435761ul;
+                        for (long p = 0; p < 16; p++)
+                        {
+                            peer_ip[p] = 0;
+                            peer_name[p][0] = 0;
+                            player_name[p][0] = 0;
+                            player_xuid[p] = 0;
+                        }
+                        for (long p = m_session_membership.get_first_peer(); p != -1 && p < 16; p = m_session_membership.get_next_peer(p))
+                        {
+                            const s_network_session_peer *peer = m_session_membership.get_peer(p);
+                            peer_ip[p] = extract_peer_ip(&peer->secure_address);
+                            int ni = 0;
+                            for (; ni < 15 && peer->properties.name[ni] != 0; ni++)
+                                peer_name[p][ni] = (peer->properties.name[ni] >= 32 && peer->properties.name[ni] < 127) ? (char)peer->properties.name[ni] : '?';
+                            peer_name[p][ni] = 0;
+                            for (long ui = 0; ui < 4 && player_name[p][0] == 0; ui++)
+                            {
+                                const s_network_session_player *pl = m_session_membership.get_player_from_peer(p, ui);
+                                if (!pl)
+                                    continue;
+                                const wchar_t *gt = pl->configuration.client.name;
+                                int gi = 0;
+                                for (; gi < 15 && gt[gi] != 0; gi++)
+                                    player_name[p][gi] = (gt[gi] >= 32 && gt[gi] < 127) ? (char)gt[gi] : '?';
+                                player_name[p][gi] = 0;
+                                player_xuid[p] = pl->configuration.client.xuid;
+                            }
+                            for (int c = 0; player_name[p][c] != 0; c++)
+                                signature = signature * 131ul + (unsigned char)player_name[p][c];
+                            signature = signature * 31ul + (unsigned long)(p + 1) * 7919ul + peer_ip[p];
+                            for (int c = 0; peer_name[p][c] != 0; c++)
+                                signature = signature * 131ul + (unsigned char)peer_name[p][c];
+                        }
+                        if (signature != s_roster_signature[m_session_type])
+                        {
+                            s_roster_signature[m_session_type] = signature;
+                            long humans = 0, bots = 0;
+                            for (long p = 0; p < 16; p++)
+                            {
+                                if (peer_ip[p] == 0 && peer_name[p][0] == 0)
+                                    continue;
+                                long same_ip = 0;
+                                for (long q = 0; q < 16; q++)
+                                    if (peer_ip[p] != 0 && peer_ip[q] == peer_ip[p])
+                                        same_ip++;
+                                bool bot_like = same_ip >= 3 || is_known_bot_cluster_ip(peer_ip[p]) ||
+                                    peer_has_known_bot(&m_session_membership, p);
+                                if (bot_like)
+                                    bots++;
+                                else
+                                    humans++;
+                                _snprintf(line, sizeof(line) - 1,
+                                    "net-roster: type=%d peer=%ld%s%s name=\"%s\" player=\"%s\" xuid=%016llx ip=%lu.%lu.%lu.%lu:%u %s%s\n",
+                                    (int)m_session_type, p, p == m_session_membership.local_peer_index() ? "[L]" : "",
+                                    p == m_session_membership.host_peer_index() ? "[H]" : "", peer_name[p],
+                                    player_name[p], (unsigned long long)player_xuid[p],
+                                    peer_ip[p] >> 24, (peer_ip[p] >> 16) & 0xff, (peer_ip[p] >> 8) & 0xff, peer_ip[p] & 0xff,
+                                    (unsigned)extract_peer_port(&m_session_membership.get_peer(p)->secure_address),
+                                    bot_like ? "bot-cluster" : "human?",
+                                    peer_has_known_bot(&m_session_membership, p) ? " known-bot" : "");
+                                line[sizeof(line) - 1] = 0;
+                                port_write_error(line);
+                            }
+                            _snprintf(line, sizeof(line) - 1, "net-roster: type=%d total=%ld likely_humans=%ld bot_cluster=%ld\n",
+                                (int)m_session_type, humans + bots, humans, bots);
+                            line[sizeof(line) - 1] = 0;
+                            port_write_error(line);
+                        }
+                    }
                     long mode = (*(c_network_session_parameters *)m_session_parameters).m_parameters.session_mode.get();
                     long host_ch = m_session_membership.get_host_observer_channel_index();
                     long hrtt = -1, hloss = -1, hbw = -1;

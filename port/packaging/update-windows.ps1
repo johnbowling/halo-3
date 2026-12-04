@@ -5,7 +5,7 @@ param(
     [string]$InstallDir,
 
     [string]$CurrentVersion = "unknown",
-    [string]$Repo = "summers-aaron/halo-3",
+    [string]$Repo = "madebyjordan/halo-3",
     [switch]$Force
 )
 

@@ -1060,7 +1060,7 @@ static const wchar_t *rebrand_xbox_live_text(const wchar_t *src, wchar_t *dst, l
     {
         if ((*p == L'X' || *p == L'x') && match_xbox_live_at(p))
         {
-            // "an Xbox Live" -> "a SlopBox Live" ("An" -> "A", "AN" -> "A")
+            // "an Xbox Live" -> "a Halo 3 Online" ("An" -> "A", "AN" -> "A")
             if (out >= 3 &&
                 (dst[out - 1] == L' ' || dst[out - 1] == (wchar_t)0x00A0) &&
                 (dst[out - 2] == L'n' || dst[out - 2] == L'N') &&
@@ -1071,7 +1071,7 @@ static const wchar_t *rebrand_xbox_live_text(const wchar_t *src, wchar_t *dst, l
                 dst[out - 2] = space;
                 out -= 1;
             }
-            const wchar_t *repl = (p[1] == L'B') ? L"SLOPBOX LIVE" : L"SlopBox Live";
+            const wchar_t *repl = (p[1] == L'B') ? L"HALO 3 ONLINE" : L"Halo 3 Online";
             while (*repl != 0 && out + 1 < dst_cap)
                 dst[out++] = *repl++;
             p += 9;

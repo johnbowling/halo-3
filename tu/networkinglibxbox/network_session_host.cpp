@@ -151,6 +151,7 @@ extern "C" {
 char *getenv(const char *name);
 void port_write_error(const char *text);
 int _snprintf(char *buffer, size_t count, const char *format, ...);
+bool network_session_peer_is_known_bot(const c_network_session_membership *membership, long peer_index);
 }
 #endif
 
@@ -275,6 +276,10 @@ s_network_session_find_host c_network_session::find_good_peer_to_be_host(e_bandw
                 }
                 if (same_ip >= 3)
                     peer_clustered[p] = true;
+            }
+            if (peer_ip[p] != 0 && network_session_peer_is_known_bot(membership, p))
+            {
+                peer_clustered[p] = true; // a known bot by gamertag, even alone on its own address
             }
             if (peer_valid[p])
             {

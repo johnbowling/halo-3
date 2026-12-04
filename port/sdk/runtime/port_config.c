@@ -52,6 +52,9 @@ enum { k_kind_choice, k_kind_number, k_kind_rate, k_kind_flag, k_kind_text, k_ki
 enum { k_section_display, k_section_audio, k_section_network, k_section_paths, k_section_input, k_section_bindings,
        k_section_count };
 
+// The Live server a new halo3.ini names: Halo 3 Online. A file still naming the old default (SlopBox Live, written by
+// earlier builds as their default) is taken as this one.
+#define PORT_CONFIG_DEFAULT_LIVE_SERVER "https://34-68-131-83.sslip.io"
 static const char *const k_sections[k_section_count] = { "display", "audio", "network", "paths", "input", "bindings" };
 static const char *const k_window_modes[] = { "windowed", "borderless", "fullscreen", 0 };
 static const char *const k_vsync_modes[] = { "auto", "1", "0", 0 };
@@ -108,12 +111,14 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "the first UDP port System Link uses" },
     { k_section_network, "lan_peer", "HALO3_LAN_PEER", k_kind_text, 0, 0, 0, 0, "",
       "other PCs to reach directly when broadcasts do not (a VPN): ip[:port], comma-separated" },
-    { k_section_network, "live_server", "HALO3_LIVE_SERVER", k_kind_text, 0, 0, 0, 0, "https://slopboxlive.com",
+    { k_section_network, "live_server", "HALO3_LIVE_SERVER", k_kind_text, 0, 0, 0, 0, PORT_CONFIG_DEFAULT_LIVE_SERVER,
       "a Live server (https://host or http://host:port); empty: Live is off" },
     { k_section_network, "coop_4p", "HALO3_COOP_4P", k_kind_flag, 1, 0, 0, 0, "1",
       "4-player local and System Link campaign co-op: 1 on, 0 off" },
     { k_section_network, "bot_backfill", "HALO3_BOT_BACKFILL", k_kind_choice, 1, 0, 0, k_bot_backfill_modes, "normal",
       "matchmaking bot backfill when gathering: normal, delay (hold slots for humans 45s), or off (humans only)" },
+    { k_section_network, "upnp", "HALO3_UPNP", k_kind_flag, 1, 0, 0, 0, "1",
+      "ask the router (UPnP IGD or NAT-PMP) to forward the online UDP port so peers connect directly: 1 on, 0 off" },
     { k_section_paths, "maps_dir", "HALO3_DISC", k_kind_path, 0, 0, 0, 0, "",
       "the game folder (with maps/ and bink/ in it), or its maps folder" },
     { k_section_paths, "shaders_pack", "HALO3_SHADER_PACK", k_kind_path, 0, 0, 0, 0, "",
@@ -161,7 +166,7 @@ static int exported(int setting)
            setting != PORT_SETTING_DRAW_DISTANCE && setting != PORT_SETTING_ANISOTROPY &&
            setting != PORT_SETTING_SHADOW_RES && setting != PORT_SETTING_SPLITSCREEN_QUALITY &&
            setting != PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD && setting != PORT_SETTING_MIC_DEVICE &&
-           setting != PORT_SETTING_COOP_4P && setting != PORT_SETTING_BOT_BACKFILL;
+           setting != PORT_SETTING_COOP_4P && setting != PORT_SETTING_BOT_BACKFILL && setting != PORT_SETTING_UPNP;
 }
 
 static const char k_file_comment[] =
@@ -876,6 +881,13 @@ static unsigned long write_file(const char values[][PORT_CONFIG_VALUE], int crea
 
 // The variable's value for `value` of setting `setting` in `out`; 0 when the variable stays unset (the setting's
 // automatic value: the subsystem decides, or finds the file, itself).
+// halo3.ini still naming SlopBox Live, the old default
+static int is_old_default_live_server(const char *value)
+{
+    return same(value, "https://slopboxlive.com") || same(value, "http://slopboxlive.com") ||
+           same(value, "https://slopboxlive.com/") || same(value, "http://slopboxlive.com/");
+}
+
 static int variable_value(int setting, const char *value, char out[PORT_STORAGE_PATH])
 {
     if ((setting == PORT_SETTING_VSYNC || setting == PORT_SETTING_RENDERER || setting == PORT_SETTING_AUDIO_BACKEND) &&
@@ -885,6 +897,10 @@ static int variable_value(int setting, const char *value, char out[PORT_STORAGE_
         return 0;
     if (value[0] == 0)
         return 0;
+    if (setting == PORT_SETTING_LIVE_SERVER && is_old_default_live_server(value)) {
+        copy_string(out, PORT_STORAGE_PATH, PORT_CONFIG_DEFAULT_LIVE_SERVER);
+        return 1;
+    }
     if (k_settings[setting].kind != k_kind_path) {
         copy_string(out, PORT_STORAGE_PATH, value);
         return 1;
@@ -1418,6 +1434,8 @@ PORT_MS_ABI int port_config_splitscreen_full_quality(void) { return flag_now(POR
 PORT_MS_ABI int port_config_splitscreen_symmetric_hud(void) { return flag_now(PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD, 1); }
 
 PORT_MS_ABI int port_config_coop_4p(void) { return flag_now(PORT_SETTING_COOP_4P, 1); }
+
+PORT_MS_ABI int port_config_upnp(void) { return flag_now(PORT_SETTING_UPNP, 1); }
 
 PORT_MS_ABI int port_config_bot_backfill(void)
 {

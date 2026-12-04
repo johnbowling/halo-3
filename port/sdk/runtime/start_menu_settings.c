@@ -52,6 +52,9 @@ static const port_setting_descriptor k_audio_network_rows[] = {
     { PORT_SETTING_BOT_BACKFILL, "Bot Backfill",
       "Normal: allow bots right away. Delay 45s: hold open slots for humans first. Humans Only: block bot clusters.",
       { "normal", "delay", "off" }, { "Normal", "Delay 45s", "Humans Only" } },
+    { PORT_SETTING_UPNP, "Automatic Port Forwarding",
+      "Asks your router (UPnP / NAT-PMP) to open the game's UDP port so other players connect to you directly.",
+      { "1", "0" }, { "On", "Off" } },
 };
 
 // The Keyboard & Mouse page's settings ([input]): what the mouse does, the crouch key's mode and the preset the

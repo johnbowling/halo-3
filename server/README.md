@@ -1,0 +1,46 @@
+# Halo 3 online server
+
+A self-hosted replacement for the Live service the PC port talks to: accounts, matchmaking sessions, the UDP relay
+that lets players behind home routers connect, and the title storage that holds the matchmaking playlists.
+One file (`server.js`), no dependencies beyond Node.js 18+.
+
+| Listener | Port | Purpose |
+|---|---|---|
+| API (HTTP, behind HTTPS) | 8080 local, 443 public via Caddy | `/xlive/v1/...` accounts, sessions, search |
+| Relay | UDP 3075 | public-address discovery, hole-punch introductions, relayed game traffic |
+| Title storage | TCP 8000 | playlists (`title_storage/default_hoppers/...`), served to the game's own HTTP/1.0 client |
+
+The game uses the relay only when the server URL is `https://`, so the API must be behind HTTPS on the same IPv4
+address as the relay.
+
+## Running it
+
+```sh
+node server.js                       # API on 127.0.0.1:8080, relay on 3075, storage on 8000
+LOG=1 PUBLIC_IP=203.0.113.7 node server.js
+```
+
+Environment: `API_PORT`, `API_HOST`, `RELAY_PORT`, `STORAGE_PORT`, `PUBLIC_IP` (address handed to the game for title
+storage), `DATA_DIR` (accounts, ticket key), `STORAGE_DIR` (default `./title_storage`), `TLS_CERT`/`TLS_KEY` (serve
+HTTPS directly, for testing), `LOG=1`.
+
+`GET /status` shows players online, sessions and relay registrations.
+
+## Deploying (Ubuntu 24.04, e.g. Oracle Cloud Always Free)
+
+1. Open the ports in the cloud firewall (Oracle: the subnet's security list): TCP 80, 443, 8000 and UDP 3075.
+2. Copy this folder, with `title_storage/` filled in, to the machine and run `sudo sh deploy/setup.sh [domain]`.
+   Without a domain it uses `<ip-with-dashes>.sslip.io`. Caddy fetches the HTTPS certificate itself.
+3. Players set **Live server** to the `https://` address it prints (`halo3.ini` `[network] live_server = ...`, or
+   `--live <url>`).
+
+## Title storage
+
+`title_storage/default_hoppers/` mirrors the game's `/storage/title/tracked/11855/default_hoppers/` tree: the
+manifest, network configuration, map signature list, playlist list and descriptions, and one folder per playlist
+with its game set, game variants and map variants. Files are Bungie BLF files; the game checks variant hashes against
+the game set and playlist files, not signatures. It is not kept in git.
+
+## Testing
+
+`node test/smoke.js` runs two simulated consoles against a temporary server.
