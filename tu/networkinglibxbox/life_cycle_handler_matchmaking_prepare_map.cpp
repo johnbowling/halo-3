@@ -44,6 +44,12 @@ struct utf8;
 #include "game/multiplayer_game_hopper_download_storage.h"
 #include "game/multiplayer_game_hopper.h"
 #include "networking/network_configuration.h"
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" void port_matchmaking_note_disband(const char *where, int line);
+#define PORT_NOTE_DISBAND(where) port_matchmaking_note_disband(where, __LINE__),
+#else
+#define PORT_NOTE_DISBAND(where)
+#endif
 
 typedef char prepare_map_game_downloader_offset[(sizeof(void *) != 4 || ((offsetof(s_hopper_update_globals, game_variant_downloader) == 0xf878))) ? 1 : -1];
 typedef char prepare_map_map_downloader_offset[(sizeof(void *) != 4 || (offsetof(s_hopper_update_globals, map_variant_downloader) == 0x10a1c)) ? 1 : -1];
@@ -292,7 +298,7 @@ void c_life_cycle_state_handler_matchmaking_prepare_map::request_next_game_and_m
                 memcpy(&quality->m_vetoed_game, vetoed_game, sizeof(s_game_hopper_picked_game));
                 long next_game_index = game_index + 1;
                 if (next_game_index >= 4)
-                    disband_group_session();
+                    PORT_NOTE_DISBAND("prepare map") disband_group_session();
                 else
                 {
                     progress->game_map_index = next_game_index;
@@ -482,7 +488,7 @@ void c_life_cycle_state_handler_matchmaking_prepare_map::update_game_and_map_dow
         long next_game_index = progress->game_map_index + 1;
         if (next_game_index >= 4)
         {
-            disband_group_session();
+            PORT_NOTE_DISBAND("prepare map") disband_group_session();
         }
         else
         {
@@ -537,7 +543,7 @@ void c_life_cycle_state_handler_matchmaking_prepare_map::update_loading(s_replic
         {
             long next_game = progress->game_map_index + 1;
             if (next_game >= 4)
-                disband_group_session();
+                PORT_NOTE_DISBAND("prepare map") disband_group_session();
             else
             {
                 progress->game_map_index = next_game;
@@ -585,7 +591,7 @@ void c_life_cycle_state_handler_matchmaking_prepare_map::update_loading(s_replic
                 {
                     long next_game = progress->game_map_index + 1;
                     if (next_game >= 4)
-                        disband_group_session();
+                        PORT_NOTE_DISBAND("prepare map") disband_group_session();
                     else
                     {
                         progress->game_map_index = next_game;
@@ -600,7 +606,7 @@ void c_life_cycle_state_handler_matchmaking_prepare_map::update_loading(s_replic
                     if (failed_peers & (1 << membership->local_peer_index()))
                     {
                         group->host_boot_machine(membership->local_peer_index(), _network_session_boot_reason_prepare_map_failed);
-                        disband_group_session();
+                        PORT_NOTE_DISBAND("prepare map") disband_group_session();
                     }
                     else
                     {

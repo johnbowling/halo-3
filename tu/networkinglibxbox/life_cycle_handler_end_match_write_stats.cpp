@@ -48,6 +48,12 @@
 #include "networking/session/network_session_interface_types.h"
 #include "networking/network_configuration.h"
 #include "networking/network_configuration_types.h"
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" void port_matchmaking_note_disband(const char *where, int line);
+#define PORT_NOTE_DISBAND(where) port_matchmaking_note_disband(where, __LINE__),
+#else
+#define PORT_NOTE_DISBAND(where)
+#endif
 // @address 0x3eb120 ?update_for_state_transition@c_life_cycle_state_handler_end_match_write_stats@@UAA?AW4e_life_cycle_state_transition_type@@XZ
 // @address 0x3eb258 ?exit@c_life_cycle_state_handler_end_match_write_stats@@UAAXPAVc_life_cycle_state_handler@@@Z
 // @address 0x3eb2b8 ?update_write_stats@c_life_cycle_state_handler_end_match_write_stats@@AAAXXZ
@@ -256,7 +262,7 @@ void c_life_cycle_state_handler_end_match_write_stats::update()
             if (!end_match_write_stats_peer_stats_written(*membership->get_peer(membership->local_peer_index())))
             {
                 group_session->host_boot_machine(membership->local_peer_index(), _network_session_boot_reason_stats_write_failed);
-                disband_group_session();
+                PORT_NOTE_DISBAND("end match") disband_group_session();
                 return;
             }
             unsigned long failed_peer_mask = 0;

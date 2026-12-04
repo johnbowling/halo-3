@@ -63,6 +63,12 @@ extern "C" {
 #include "networking/logic/network_banhammer_controller_types.h"
 
 #include "networking/logic/logic_matchmaking_composition_data_types.h"
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" void port_matchmaking_note_disband(const char *where, int line);
+#define PORT_NOTE_DISBAND(where) port_matchmaking_note_disband(where, __LINE__),
+#else
+#define PORT_NOTE_DISBAND(where)
+#endif
 
 static __forceinline void life_cycle_arbitration_flag_set(unsigned int *flags, unsigned int bit)
 {
@@ -255,6 +261,7 @@ static __forceinline bool life_cycle_arbitration_missing_clear(const unsigned lo
 
 #if !defined(_XBOX) || defined(__clang__)
 extern "C" bool port_is_virtual_bot_player_id(const void *player_identifier);
+extern "C" bool port_is_virtual_bot_address(const void *secure_address);
 #endif
 
 bool c_life_cycle_state_handler_matchmaking_arbitration::session_membership_matches_arbitration_registration_results()
@@ -468,7 +475,7 @@ void c_life_cycle_state_handler_matchmaking_arbitration::update_start_match()
     }
     if (((const c_network_session *)(group_session))->is_host() &&
         membership->peer_property_flag_test_any_peer(_network_session_peer_properties_status_start_match_failed_bit))
-        disband_group_session();
+        PORT_NOTE_DISBAND("arbitration") disband_group_session();
 }
 
 void c_life_cycle_state_handler_matchmaking_arbitration::update_initial_stats_write()
@@ -514,7 +521,7 @@ void c_life_cycle_state_handler_matchmaking_arbitration::update_initial_stats_wr
     }
     if (((const c_network_session *)(group_session))->is_host() &&
         membership->peer_property_flag_test_any_peer(_network_session_peer_properties_status_initial_stats_write_failed_bit))
-        disband_group_session();
+        PORT_NOTE_DISBAND("arbitration") disband_group_session();
 }
 
 struct s_network_banhammer_globals;
@@ -608,6 +615,13 @@ static __forceinline bool life_cycle_handler_matchmaking_arbitration_peers_regis
             bool remote = true;
             if (members->m_current_membership.host_peer_index == peer)
                 remote = false;
+#if !defined(_XBOX) || defined(__clang__)
+            // A built-in bot is played by the host and has no machine of its own to register. Its status only ever
+            // copies the host's, and the host registers last, after everyone else: waiting for a bot here waits
+            // for ever, until the time limit breaks the group up and the search starts again.
+            if (port_is_virtual_bot_address(&members->m_current_membership.peers[peer].secure_address))
+                remote = false;
+#endif
             if (remote
                 && !life_cycle_arbitration_update_test((const unsigned int *)&members->m_current_membership.peers[peer].properties.status_flags.m_storage, 2)) {
                 result = false;
@@ -646,19 +660,19 @@ void c_life_cycle_state_handler_matchmaking_arbitration::update()
         parameters->m_parameters.matchmaking_progress.set(&progress);
     }
     if (((const c_network_session *)(group_session))->is_host() && !life_cycle_arbitration_flag_test(arbitration_flags, 0)) {
-        disband_group_session();
+        PORT_NOTE_DISBAND("arbitration") disband_group_session();
     } else if (((const c_network_session *)(group_session))->is_host() && !life_cycle_arbitration_flag_test(arbitration_flags, 18) &&
         arbitration_network_time_since(arbitration_start_time) >= g_network_configuration.matchmaking_arbitration_registration_timeout_seconds * 1000) {
-        disband_group_session();
+        PORT_NOTE_DISBAND("arbitration") disband_group_session();
     } else if (((const c_network_session *)(group_session))->is_host() && life_cycle_arbitration_flag_test(arbitration_flags, 18) &&
         arbitration_network_time_since(completion_start_time) >= g_network_configuration.matchmaking_arbitration_completion_timeout_seconds * 1000) {
-        disband_group_session();
+        PORT_NOTE_DISBAND("arbitration") disband_group_session();
     } else if (!(((const c_network_session *)(group_session))->is_host() && !membership->all_peers_established())
         && !(((const c_network_session *)(group_session))->is_host() && !network_session_membership_is_synchronized(membership))) {
         if (((const c_network_session *)(group_session))->is_host() && !life_cycle_handler_matchmaking_arbitration_composition_valid(group_session)) {
-        disband_group_session();
+        PORT_NOTE_DISBAND("arbitration") disband_group_session();
     } else if (((const c_network_session *)(group_session))->is_host() && !pick_teams_for_group_internal(false, 0)) {
-        disband_group_session();
+        PORT_NOTE_DISBAND("arbitration") disband_group_session();
     } else {
         c_network_session_parameters *parameters = group_session->get_session_parameters();
         if (!life_cycle_arbitration_flag_test(arbitration_flags, 3) && !((const c_network_session *)(group_session))->is_host())
@@ -669,22 +683,22 @@ void c_life_cycle_state_handler_matchmaking_arbitration::update()
                 life_cycle_handler_matchmaking_arbitration_begin_completion(&completion_start_time, &arbitration_flags);
             }
             if (membership->peer_property_flag_test_any_peer(_network_session_peer_properties_status_arbitration_failed_bit))
-                disband_group_session();
+                PORT_NOTE_DISBAND("arbitration") disband_group_session();
             else if (life_cycle_handler_matchmaking_arbitration_peers_registered(membership))
                 update_arbitration();
         }
         flags = arbitration_flags;
         if (life_cycle_arbitration_flag_test(flags, 4) && ((const c_network_session *)(group_session))->is_host()) {
             if (life_cycle_arbitration_flag_test(flags, 8)) {
-                disband_group_session();
+                PORT_NOTE_DISBAND("arbitration") disband_group_session();
             } else if (!life_cycle_arbitration_flag_test(flags, 5)) {
                 if (!session_membership_matches_arbitration_registration_results()) {
-                    disband_group_session();
+                    PORT_NOTE_DISBAND("arbitration") disband_group_session();
                 } else if (!pick_teams_for_group_internal(true, 0)) {
-                    disband_group_session();
+                    PORT_NOTE_DISBAND("arbitration") disband_group_session();
                 } else if (!((c_network_session *)group_session)->has_multiple_potential_hosts()) {
                     arbitration_flags |= 1UL << 16;
-                    disband_group_session();
+                    PORT_NOTE_DISBAND("arbitration") disband_group_session();
                 } else {
                     g_network_session_interface_globals.peer.flags |= 16;
                     arbitration_flags |= 1UL << 5;
@@ -701,7 +715,7 @@ void c_life_cycle_state_handler_matchmaking_arbitration::update()
                 }
                 if (coefficients_ready) {
                     if (!setup_initial_participants((c_network_session *)group_session))
-                        disband_group_session();
+                        PORT_NOTE_DISBAND("arbitration") disband_group_session();
                     else
                         arbitration_flags |= 1UL << 7;
                 }

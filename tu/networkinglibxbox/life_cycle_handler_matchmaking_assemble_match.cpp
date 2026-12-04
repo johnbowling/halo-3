@@ -43,6 +43,12 @@ extern "C" {
 }
 
 #include "game/hopper_configuration.h"
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" void port_matchmaking_note_disband(const char *where, int line);
+#define PORT_NOTE_DISBAND(where) port_matchmaking_note_disband(where, __LINE__),
+#else
+#define PORT_NOTE_DISBAND(where)
+#endif
 
 
 // @address 0x609b50 XNetQosGetListenStats
@@ -204,7 +210,7 @@ void c_life_cycle_state_handler_matchmaking_assemble_match::handle_missing_requi
         return;
     }
     if (network_session_type == _network_session_type_group)
-        this->disband_group_session();
+        PORT_NOTE_DISBAND("assemble match") this->disband_group_session();
 }
 
 #if !defined(_XBOX) || defined(__clang__)
@@ -339,7 +345,7 @@ void c_life_cycle_state_handler_matchmaking_assemble_match::update()
     if (group->is_host())
     {
         if (!continue_assembling())
-            this->disband_group_session();
+            PORT_NOTE_DISBAND("assemble match") this->disband_group_session();
         else
         {
             life_cycle_update_session_qos_address((c_life_cycle_state_handler *)this, &m_address_state);
@@ -395,7 +401,7 @@ void c_life_cycle_state_handler_matchmaking_assemble_match::update()
                         {
                             assemble_match_set_join_mode(4);
                             if (!pick_games())
-                                this->disband_group_session();
+                                PORT_NOTE_DISBAND("assemble match") this->disband_group_session();
                             else
                                 m_flag_bits.set(3, true);
                         }

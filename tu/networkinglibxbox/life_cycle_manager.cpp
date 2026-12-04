@@ -361,10 +361,38 @@ long c_hopper_configuration::get_maximum_team_size() const
     return result;
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+// The port's log (halo3.log) keeps every change of the network life cycle state, and why a matchmaking group was
+// broken up: "it found players and then restarted the search" can then be read off a player's log.
+extern "C" void port_write_error(const char *text);
+static const char *const k_port_life_cycle_state_names[k_life_cycle_state_count] = {
+    "none", "pre-game lobby", "start game", "in game", "end game (write stats)", "leaving", "joining",
+    "matchmaking: start", "matchmaking: find match (client)", "matchmaking: find match",
+    "matchmaking: find and assemble match", "matchmaking: assemble match", "matchmaking: arbitration",
+    "matchmaking: select host", "matchmaking: prepare map", "in match", "end match (write stats)", "post-match",
+};
+extern "C" void port_matchmaking_note_disband(const char *where, int line)
+{
+    char text[160];
+    csnzprintf(text, sizeof(text), "port: matchmaking: group broken up in %s (check %d); the search starts again\n", where, line);
+    port_write_error(text);
+}
+#endif
+
 void c_life_cycle_state_manager::set_current_state(e_life_cycle_state state, long entry_data_size, void *entry_data)
 {
     if (m_current_state != state)
     {
+#if !defined(_XBOX) || defined(__clang__)
+        {
+            char text[160];
+            long from = (long)get_current_state();
+            csnzprintf(text, sizeof(text), "port: life cycle: %s -> %s\n",
+                (from >= 0 && from < k_life_cycle_state_count) ? k_port_life_cycle_state_names[from] : "?",
+                ((long)state >= 0 && (long)state < k_life_cycle_state_count) ? k_port_life_cycle_state_names[state] : "?");
+            port_write_error(text);
+        }
+#endif
         c_life_cycle_state_handler *from_handler = m_handlers[get_current_state()];
         c_life_cycle_state_handler *to_handler = m_handlers[state];
         from_handler->exit(to_handler);
