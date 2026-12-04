@@ -150,7 +150,6 @@ static __forceinline void network_session_host_log_score_key(const s_bandwidth_h
 extern "C" {
 char *getenv(const char *name);
 void port_write_error(const char *text);
-int _snprintf(char *buffer, size_t count, const char *format, ...);
 bool network_session_peer_is_known_bot(const c_network_session_membership *membership, long peer_index);
 }
 #endif
@@ -472,7 +471,7 @@ s_network_session_find_host c_network_session::find_good_peer_to_be_host(e_bandw
         if (s_net_log)
         {
             char line[384];
-            _snprintf(line, sizeof(line) - 1,
+            csnzprintf(line, sizeof(line),
                 "net-host: pref=%d prefer_cur=%d cur=%ld local=%ld chosen=%ld second=%ld all_conn=%d host_full=%d max_peers=%ld\n",
                 (int)host_preference, prefer_current_host ? 1 : 0, membership->host_peer_index(),
                 membership->local_peer_index(), host_peer_index, second_host_peer_index,
@@ -495,7 +494,7 @@ s_network_session_find_host c_network_session::find_good_peer_to_be_host(e_bandw
                     if (pl)
                         pflags |= pl->configuration.client.player_flags;
                 }
-                _snprintf(line, sizeof(line) - 1,
+                csnzprintf(line, sizeof(line),
                     "net-host:   peer=%ld%s%s name=\"%s\" valid=%d clust=%d st=%d pl=%ld nat=%ld up=%ld dn=%ld flg=%d rtt=%ldms q=%lu bad=%ld pflg=0x%lx ccnt=%u qt=%u lt=%u score=0x%lx\n",
                     p, (p == membership->local_peer_index() ? "[L]" : ""),
                     (p == membership->host_peer_index() ? "[H]" : ""),

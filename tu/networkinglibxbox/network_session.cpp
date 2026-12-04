@@ -79,11 +79,11 @@ enum e_transport_platform;
 extern "C" {
 char *getenv(const char *name);
 void port_write_error(const char *text);
-int _snprintf(char *buffer, size_t count, const char *format, ...);
 int port_config_bot_backfill(void);
 int port_bot_is_known(const unsigned short *gamertag);
 int port_bot_learn(const unsigned short *gamertag);
 }
+char *csnzprintf(char *buffer, unsigned int size, const char *format, ...);
 
 namespace {
 struct s_seen_peer_endpoint {
@@ -234,7 +234,7 @@ static void learn_bots_from_membership(const c_network_session_membership *membe
                     name[ni] = (player->configuration.client.name[ni] >= 32 && player->configuration.client.name[ni] < 127)
                         ? (char)player->configuration.client.name[ni] : '?';
                 name[ni] = 0;
-                _snprintf(line, sizeof(line) - 1, "net-bots: learned \"%s\" (%ld consoles on %lu.%lu.%lu.%lu, ports %u-%u)\n",
+                csnzprintf(line, sizeof(line), "net-bots: learned \"%s\" (%ld consoles on %lu.%lu.%lu.%lu, ports %u-%u)\n",
                     name, same, ip[p] >> 24, (ip[p] >> 16) & 0xff, (ip[p] >> 8) & 0xff, ip[p] & 0xff, (unsigned)low,
                     (unsigned)high);
                 line[sizeof(line) - 1] = 0;
@@ -2760,7 +2760,7 @@ __forceinline void c_network_session::idle()
                                     bots++;
                                 else
                                     humans++;
-                                _snprintf(line, sizeof(line) - 1,
+                                csnzprintf(line, sizeof(line),
                                     "net-roster: type=%d peer=%ld%s%s name=\"%s\" player=\"%s\" xuid=%016llx ip=%lu.%lu.%lu.%lu:%u %s%s\n",
                                     (int)m_session_type, p, p == m_session_membership.local_peer_index() ? "[L]" : "",
                                     p == m_session_membership.host_peer_index() ? "[H]" : "", peer_name[p],
@@ -2772,7 +2772,7 @@ __forceinline void c_network_session::idle()
                                 line[sizeof(line) - 1] = 0;
                                 port_write_error(line);
                             }
-                            _snprintf(line, sizeof(line) - 1, "net-roster: type=%d total=%ld likely_humans=%ld bot_cluster=%ld\n",
+                            csnzprintf(line, sizeof(line), "net-roster: type=%d total=%ld likely_humans=%ld bot_cluster=%ld\n",
                                 (int)m_session_type, humans + bots, humans, bots);
                             line[sizeof(line) - 1] = 0;
                             port_write_error(line);
@@ -2787,7 +2787,7 @@ __forceinline void c_network_session::idle()
                         hloss = m_observer->m_channel_observers[host_ch].loss_average;
                         hbw = m_observer->m_channel_observers[host_ch].stream_bandwidth_bps;
                     }
-                    _snprintf(line, sizeof(line) - 1,
+                    csnzprintf(line, sizeof(line),
                         "net-stat: type=%d state=%d mode=%ld is_host=%d local=%ld host=%ld peers=%ld bw=%ld cap=%ld host_rtt=%ldms host_loss=%ld%% host_stream=%ld\n",
                         (int)m_session_type, (int)m_local_state, mode, is_host() ? 1 : 0,
                         m_session_membership.local_peer_index(), m_session_membership.host_peer_index(),
@@ -2806,7 +2806,7 @@ __forceinline void c_network_session::idle()
                             long ch = m_session_membership.m_peer_channels[p].observer_channel_index;
                             if (ch >= 0 && ch < 32)
                             {
-                                _snprintf(line, sizeof(line) - 1,
+                                csnzprintf(line, sizeof(line),
                                     "net-stat:   remote peer=%ld rtt=%ldms loss=%ld%% stream=%ld max=%ld\n",
                                     p, m_observer->m_channel_observers[ch].latency_average,
                                     m_observer->m_channel_observers[ch].loss_average,
