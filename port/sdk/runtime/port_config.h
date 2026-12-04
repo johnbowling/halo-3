@@ -70,6 +70,7 @@ enum port_setting {
     PORT_SETTING_INVERT_MOUSE_Y, // [input]  invert_mouse_y HALO3_INVERT_MOUSE_Y 0 | 1                            (live)
     PORT_SETTING_CROUCH_HOLD,   // [input]   crouch_hold    HALO3_CROUCH_HOLD    1 (hold) | 0 (toggle)            (live)
     PORT_SETTING_KBM_PRESET,    // [input]   kbm_preset     HALO3_KBM_PRESET     modern | classic                 (live)
+    PORT_SETTING_VIBRATION,     // [input]   vibration      HALO3_VIBRATION      0 (off) .. 100 (percent)         (live)
     // [bindings] <action> = <inputs>: one per keyboard and mouse action (kbm_bindings.h's PORT_KBM_ACTIONS, in its
     // order: PORT_SETTING_BINDING_FIRST + port_kbm_action), "space", "1, wheel", "none"; no variable (live)
     PORT_SETTING_BINDING_FIRST,
@@ -137,6 +138,12 @@ PORT_MS_ABI unsigned int port_config_shadow_resolution(void); // 512 original, 1
 PORT_MS_ABI int port_config_splitscreen_full_quality(void); // 0 original console reductions, 1 full quality
 PORT_MS_ABI int port_config_splitscreen_symmetric_hud(void); // 0 retail TV overscan, 1 symmetric per viewport
 PORT_MS_ABI int port_config_coop_4p(void);     // 1 on, 0 off
+PORT_MS_ABI int port_config_vibration(void);   // controller rumble strength: 0 (off) .. 100 percent
+
+// The release this copy of the game is ("v0.11.0", the VERSION file next to the launcher, which passes it in
+// HALO3_RELEASE_VERSION); "" when the game was not started by a release's launcher (a build run straight from the build
+// folder). Printable ASCII only, at most 47 characters. Any thread.
+PORT_MS_ABI const char *port_config_release_version(void);
 PORT_MS_ABI int port_config_bot_backfill(void); // 0 normal, 1 delay 45s, 2 off (humans only)
 PORT_MS_ABI int port_config_custom_bots(void); // 0..15 bots in Custom Games lobbies
 PORT_MS_ABI int port_config_upnp(void);        // 1: forward the Live UDP port on the router (UPnP / NAT-PMP), 0 off

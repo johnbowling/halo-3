@@ -150,6 +150,8 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
     { k_section_input, "kbm_preset", "HALO3_KBM_PRESET", k_kind_choice, 1, 0, 0, k_kbm_presets, "modern",
       "the keyboard layout the bindings start from: modern or classic (grenade on the\n"
       "right mouse button, zoom on the middle one); a binding left out below takes this preset's" },
+    { k_section_input, "vibration", "HALO3_VIBRATION", k_kind_number, 1, 0, 100, 0, "100",
+      "controller vibration (rumble) strength in percent: 0 (off) to 100 (as the game asks)" },
 #define CONFIG_BINDING_ROW(id, key, label, modern, classic) \
     { k_section_bindings, key, "", k_kind_binding, 1, 0, 0, 0, modern, "" },
     PORT_KBM_ACTIONS(CONFIG_BINDING_ROW)
@@ -1101,10 +1103,34 @@ static const char *load_or_create(void)
     return error == CONFIG_ERROR_INSUFFICIENT_BUFFER ? "too large; not read" : "cannot be read";
 }
 
+// The release version the launcher passed (port_config_release_version), read once at start-up.
+static char g_release_version[48];
+
+static void read_release_version(void)
+{
+    const char *v = port_config_host_getenv("HALO3_RELEASE_VERSION");
+    unsigned long n = 0;
+    while (v != 0 && (v[0] == ' ' || v[0] == '\t'))
+        v++;
+    for (; v != 0 && v[n] != 0 && n + 1 < sizeof(g_release_version); n++) {
+        if (v[n] < 0x20 || v[n] > 0x7e)
+            break; // stops at a line end, and keeps anything the game's fonts may not have off the menu
+        g_release_version[n] = v[n];
+    }
+    while (n > 0 && g_release_version[n - 1] == ' ')
+        n--;
+    g_release_version[n] = 0;
+    if (same(g_release_version, "unknown"))
+        g_release_version[0] = 0;
+}
+
+PORT_MS_ABI const char *port_config_release_version(void) { return g_release_version; }
+
 void port_config_init(void)
 {
     if (g_config.initialized)
         return;
+    read_release_version();
     // 1. what the launch set, and the defaults
     for (int i = 0; i < PORT_SETTING_COUNT; i++) {
         const char *v = variable_of(i);
@@ -1439,6 +1465,21 @@ PORT_MS_ABI int port_config_splitscreen_symmetric_hud(void) { return flag_now(PO
 PORT_MS_ABI int port_config_coop_4p(void) { return flag_now(PORT_SETTING_COOP_4P, 1); }
 
 PORT_MS_ABI int port_config_upnp(void) { return flag_now(PORT_SETTING_UPNP, 1); }
+
+PORT_MS_ABI int port_config_vibration(void)
+{
+    char value[PORT_CONFIG_VALUE];
+    config_lock();
+    current(PORT_SETTING_VIBRATION, value);
+    config_unlock();
+    int percent = 0;
+    unsigned long i = 0;
+    for (; value[i] >= '0' && value[i] <= '9' && percent <= 100; i++)
+        percent = percent * 10 + (value[i] - '0');
+    if (i == 0 || value[i] != 0)
+        return 100;
+    return percent > 100 ? 100 : percent;
+}
 
 PORT_MS_ABI int port_config_bot_backfill(void)
 {

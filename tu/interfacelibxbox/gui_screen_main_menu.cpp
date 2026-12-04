@@ -57,6 +57,10 @@
 #include "interface/gui_screens/campaign/campaign_select_difficulty_message.h"
 #include "main/game_preferences_game_setup.h"
 #include "main/game_preferences_game_setup_copy.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "interface/c_gui_text_widget.h"
+#include "../../port/sdk/runtime/port_config.h"
+#endif
 
 class c_message;
 class c_controller_input_message;
@@ -267,6 +271,36 @@ void c_main_menu_screen_widget::update_main_menu()
 }
 
 
+#if !defined(_XBOX) || defined(__clang__)
+// The main menu's text widget at the bottom right of the menu panel, above Settings: empty on the retail disc, the
+// version ("1.2") on the Mythic disc. The port puts its release version there ("v0.11.0", port_config_release_version),
+// so a player or a fork can see in game which release they are running. Left as the disc has it when the game was not
+// started by a release's launcher.
+static const long k_main_menu_version_text_widget = 0x2460;
+// The retail tag draws the widget at depth bias -11, under the menu panel's backdrop (-10), which hides it once the
+// panel has faded in; the "Settings" prompt beside it draws at 0.
+static const long k_main_menu_version_depth_bias = 0;
+
+static void gui_screen_main_menu_show_release_version(c_gui_screen_widget *screen)
+{
+    const char *version = port_config_release_version();
+    if (version == 0 || version[0] == 0)
+        return;
+    c_gui_text_widget *widget = screen->get_child_text_widget(k_main_menu_version_text_widget);
+    if (widget == 0)
+        return;
+    widget->get_core_definition()->font = k_main_menu_version_depth_bias; // the field is the render depth bias
+    wchar_t text[48];
+    long length = 0;
+    for (; version[length] != 0 && length < (long)(sizeof(text) / sizeof(text[0])) - 1; length++)
+        text[length] = (wchar_t)(unsigned char)version[length];
+    text[length] = 0;
+    // every update: the widget's own update has just set its text from the disc (empty) again, and get_text may still
+    // return the text it had before that, so it cannot tell when the version needs setting
+    widget->set_text(text);
+}
+#endif
+
 void c_main_menu_screen_widget::update(unsigned long current_milliseconds)
 {
     bool dirty = false;
@@ -344,6 +378,9 @@ void c_main_menu_screen_widget::update(unsigned long current_milliseconds)
         }
     }
     c_gui_screen_widget::update(current_milliseconds);
+#if !defined(_XBOX) || defined(__clang__)
+    gui_screen_main_menu_show_release_version(this); // after the screen's update, which sets its text from the disc
+#endif
 }
 
 void c_main_menu_screen_widget::dispose()

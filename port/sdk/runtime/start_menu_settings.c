@@ -38,6 +38,8 @@ static const port_setting_descriptor k_graphics_rows[] = {
 };
 
 static const port_setting_descriptor k_gameplay_rows[] = {
+    { PORT_SETTING_VIBRATION, "Controller Vibration", "How strongly controllers rumble. Off turns rumble off.",
+      { "0", "25", "50", "75", "100" }, { "Off", "25%", "50%", "75%", "100%" } },
     { PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD, "Split-Screen HUD Margins", "Symmetric gives each player equal margins. Retail TV uses the outer edges of the display.",
       { "0", "1" }, { "Retail TV", "Symmetric" } },
     { PORT_SETTING_COOP_4P, "4-Player Campaign Co-op", "Allows up to 4 players in local and System Link campaign co-op.",
@@ -93,7 +95,7 @@ static const port_setting_descriptor k_kbm_rows[] = {
 static const port_settings_category k_categories[] = {
     { "Display", "Window mode, output resolution and frame pacing.", k_display_rows, ROW_COUNT(k_display_rows), 0 },
     { "Graphics", "Image quality, draw distance and split-screen detail.", k_graphics_rows, ROW_COUNT(k_graphics_rows), 0 },
-    { "Gameplay / HUD", "Player options and split-screen HUD margins.", k_gameplay_rows, ROW_COUNT(k_gameplay_rows), 0 },
+    { "Gameplay / HUD", "Controller vibration, co-op and split-screen HUD margins.", k_gameplay_rows, ROW_COUNT(k_gameplay_rows), 0 },
     { "Audio & Network", "Voice chat and multiplayer connectivity.", k_audio_network_rows, ROW_COUNT(k_audio_network_rows), 0 },
     { "Keyboard & Mouse", "Mouse look, crouch behavior and key bindings.", k_kbm_rows, ROW_COUNT(k_kbm_rows), 1 },
 };

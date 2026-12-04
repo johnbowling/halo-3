@@ -2287,6 +2287,9 @@ static int launch_game(void) {
 
     SetEnvironmentVariableW(L"HALO3_DATA", g_cfg.data_dir);
     SetEnvironmentVariableW(L"HALO3_DISC", g_cfg.disc_path);
+    // the release version, shown on the main menu
+    SetEnvironmentVariableW(L"HALO3_RELEASE_VERSION",
+        (g_cfg.local_version[0] && wcscmp(g_cfg.local_version, L"unknown") != 0) ? g_cfg.local_version : NULL);
     SetEnvironmentVariableW(L"HALO3_SHADER_PACK", g_cfg.custom_shader_pack ? g_cfg.shader_pack : NULL);
     if (g_cfg.profile_name[0] && !gamertag_ieq(g_cfg.profile_name, "Player 1")) {
         wchar_t wprof[64] = {0};

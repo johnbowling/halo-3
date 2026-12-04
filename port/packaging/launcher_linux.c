@@ -3137,6 +3137,11 @@ static int launch_game(void) {
 
     setenv("HALO3_DATA", g_cfg.data_dir, 1);
     setenv("HALO3_DISC", g_cfg.disc_path, 1);
+    // the release version, shown on the main menu
+    if (g_cfg.local_version[0] && strcmp(g_cfg.local_version, "unknown") != 0)
+        setenv("HALO3_RELEASE_VERSION", g_cfg.local_version, 1);
+    else
+        unsetenv("HALO3_RELEASE_VERSION");
     if (g_cfg.custom_shader_pack) setenv("HALO3_SHADER_PACK", g_cfg.shader_pack, 1);
     else unsetenv("HALO3_SHADER_PACK");
     setenv("HALO3_VULKAN", "1", 0);

@@ -6,6 +6,7 @@
 // (port/sdk/input/port_input.h).
 #include "../input/port_input.h"
 #include "../online/live.h"
+#include "../runtime/port_config.h"
 #include "../runtime/port_window.h"
 #include "guide.h"
 #include "xam_profile.h"
@@ -733,9 +734,24 @@ PORT_MS_ABI port_dword XamInputGetCapabilities(port_dword user_index, port_dword
     return PORT_ERROR_SUCCESS;
 }
 
+// The Controller Vibration setting (port_config_vibration), read again when a live setting changes: the game sets
+// the motors every frame, and the setting takes the config lock.
+static unsigned long g_vibration_revision = ~0ul;
+static int g_vibration_percent = 100;
+
+static unsigned long vibration_percent(void)
+{
+    const unsigned long revision = port_config_revision();
+    if (revision != __atomic_load_n(&g_vibration_revision, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g_vibration_percent, port_config_vibration(), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_vibration_revision, revision, __ATOMIC_RELEASE);
+    }
+    return (unsigned long)__atomic_load_n(&g_vibration_percent, __ATOMIC_RELAXED);
+}
+
 // XINPUT_VIBRATION (wLeftMotorSpeed, wRightMotorSpeed) to the gamepad's motors (port_input_hardware_vibration); the
 // keyboard has none. The game sets every controller's each frame (input_update_gamepads_rumble); the host side
-// passes on changes only.
+// passes on changes only. The motors run at the Controller Vibration setting's share of what the game asks.
 PORT_MS_ABI port_dword XamInputSetState(port_dword user_index, port_dword flags, void *vibration, unsigned char amplitude,
     unsigned char frequency, unsigned char offset)
 {
@@ -743,8 +759,9 @@ PORT_MS_ABI port_dword XamInputSetState(port_dword user_index, port_dword flags,
     if (user_index >= PORT_INPUT_USER_COUNT || vibration == 0)
         return PORT_ERROR_BAD_ARGUMENTS;
     const unsigned short *motors = (const unsigned short *)vibration;
-    const unsigned short left = port_window_is_focused() ? motors[0] : 0;
-    const unsigned short right = port_window_is_focused() ? motors[1] : 0;
+    const unsigned long percent = port_window_is_focused() ? vibration_percent() : 0;
+    const unsigned short left = (unsigned short)((motors[0] * percent + 50ul) / 100ul);
+    const unsigned short right = (unsigned short)((motors[1] * percent + 50ul) / 100ul);
     const int has_source = port_input_hardware_vibration(user_index, left, right) || keyboard_present(user_index) ||
         __atomic_load_n(&g_sim_gamepad[user_index].active, __ATOMIC_ACQUIRE);
     return controller_attached(user_index, has_source) ? PORT_ERROR_SUCCESS : PORT_ERROR_DEVICE_NOT_CONNECTED;
