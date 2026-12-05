@@ -221,28 +221,19 @@ long c_simulation_vehicle_entity_definition::create_object(long p1, const void *
 {
   const s_simulation_object_creation_data *thing = (const s_simulation_object_creation_data *)p2;
   long result = -1;
-  struct s_projectile_placement
-{
-    char pad0[0xc];
-    long value;
-    char pad10[0x154 - 0x10];
-    unsigned short a;
-    char pad156[5];
-    unsigned char b;
-    char pad15c[0x180 - 0x15c];
-};
-  // match: 0x4353b8: the 0x180-byte placement prefix is reserved on the stack.
-  s_projectile_placement local;
-  local.a = 0;
-  local.b = 0;
+  // The whole placement record (0x184 bytes). A 0x180-byte stand-in was here: object_placement_data_new clears the whole
+  // record, so it cleared 4 bytes past the stand-in, which on PC is the caller's saved register. A joined game then
+  // crashed in create_game_entity when a vehicle that sits on a parent (a mounted turret) was created.
+  object_placement_data local;
+  memset(&local, 0, sizeof(local));
   if (thing->definition_index != -1 && tag_try_and_get_unsafe(0x76656869, thing->definition_index) != 0)
   {
     ::c_simulation_object_entity_definition::object_setup_placement_data((s_simulation_object_creation_data const *)p2,
-        (s_simulation_object_state_data const *)p5, (unsigned long *)(p3), (object_placement_data *)&local);
-    local.value = ((const s_simulation_projectile_creation_data *)p2)->owner_player_index;
+        (s_simulation_object_state_data const *)p5, (unsigned long *)(p3), &local);
+    local.model_variant_index = ((const s_simulation_projectile_creation_data *)p2)->owner_player_index;
     result = object_create_object(
         (s_simulation_object_creation_data const *)p2, (s_simulation_object_state_data const *)p5, (unsigned long *)(p3),
-        (object_placement_data *)&local);
+        &local);
     if (result != -1)
     {
       object_set_at_rest(result, true);
