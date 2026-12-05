@@ -30,11 +30,12 @@ Play the original **Halo 3 (2007)** natively on your PC, with online matchmaking
 2. **Unzip it** somewhere you'll find it again, for example `Documents\Halo 3`.
 3. **Open `Halo3.exe`.**
    If Windows shows a blue "Windows protected your PC" box, click **More info → Run anyway**. This appears because the game isn't signed by a paid certificate.
-4. **Choose your Halo 3 `.iso`** when asked.
-   For the extra maps, choose the ODST Disc 2 `.iso` first, then your Halo 3 one.
-5. **Wait for the one-time setup** (a few minutes). After that, the game starts straight away.
+4. **Click "Add Halo 3 iso"** and choose your Halo 3 `.iso`.
+   For the extra maps, click **"Add DLC"** and choose the ODST Disc 2 `.iso`. You can do that now or any time later.
+5. **Wait for the one-time setup** (a few minutes), then click **Play**.
+   Your gamertag is at the top left: click **Change** to pick another name. Turn on **Skip this screen** if you want the game to start straight away next time.
 
-Updates install themselves when you start the game, so there's nothing else to download.
+When a new version is out, an **Update available** button appears under the version number. Click it and the game downloads the update and restarts itself; **What's new** shows what changed. With "Skip this screen" on, updates install themselves when you start the game.
 
 Prefer a normal installer with a Start menu shortcut? Download **[Halo3-Setup.exe](https://github.com/madebyjordan/halo-3/releases/latest/download/Halo3-Setup.exe)** instead and run it.
 

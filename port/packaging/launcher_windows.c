@@ -2,8 +2,9 @@
 //
 // Zero-dependency Win32 GUI (/subsystem:windows, x86_64):
 //   - Zero black console window when double-clicked or launched from Start Menu / Desktop
-//   - Dark Halo 3 branded setup window with drag-and-drop, native ISO/folder pickers,
-//     and live progress bar reading `PROGRESS <pct> <msg>` from xiso.exe and shaderpack.exe
+//   - Its own window (launcher_windows_ui.h): add the Halo 3 disc image and the DLC by button or by
+//     drag-and-drop, a live progress bar reading `PROGRESS <pct> <msg>` from xiso.exe and shaderpack.exe,
+//     then Play, with the gamertag and "Check for update" along the top
 //   - Stores all user game data in %LOCALAPPDATA%\halo3 (OS-standard; matches storage_windows.c)
 //     and config in %APPDATA%\Halo3\halo3.ini (matches config_windows.c)
 //   - Hold Shift while launching (or pass --setup) to open Setup / Maintenance anytime
@@ -33,18 +34,29 @@ __declspec(dllexport) DWORD NvOptimusEnablement = 0x00000001u;
 __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 
 #define IDC_BTN_ISO     1001
-#define IDC_BTN_FOLDER  1002
 #define IDC_BTN_PLAY    1003
 #define IDC_BTN_REBUILD 1004
 #define IDC_BTN_DATA      1005
 #define IDC_BTN_CANCEL    1006
 #define IDC_BTN_ODST      1007
 #define IDC_EDIT_PROFILE  1008
-#define IDC_BTN_PROF_MENU 1009
+#define IDC_LNK_PROFILE   1009
+#define IDC_CHK_SKIP      1010
+#define IDC_LNK_UPDATE    1011
+#define IDC_STATUS_GAME   1012
+#define IDC_BTN_UPDATE    1013
+#define IDC_LNK_NOTES     1014
 #define IDM_PROF_BASE     2000
+#define IDM_PROF_NEW      2100
 
 #define WM_APP_PROGRESS (WM_APP + 1)
 #define WM_APP_DONE     (WM_APP + 2)
+#define WM_APP_UPDATED  (WM_APP + 3)
+#define WM_APP_LAYOUT   (WM_APP + 4)
+#define WM_APP_CHECKED  (WM_APP + 5)
+
+// How far an update has got. Only a download can be cancelled.
+enum { UPDATE_IDLE, UPDATE_STARTING, UPDATE_DOWNLOADING, UPDATE_INSTALLING };
 
 #include "../shaders/shader_pack.h"
 #include "../shaders/xenos_spirv_abi.h"
@@ -53,30 +65,6 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #define CMD_CAP 12288
 #define GAMERTAG_MAX 15
 #define PROFILE_LIST_MAX 32
-
-// Halo 3 dark color palette
-#define COL_BG          RGB(13, 21, 32)
-#define COL_CARD        RGB(20, 33, 48)
-#define COL_CARD_BORDER RGB(38, 61, 87)
-#define COL_ACCENT      RGB(56, 152, 216)
-#define COL_ACCENT_HI   RGB(82, 174, 236)
-#define COL_ACCENT_DN   RGB(36, 118, 176)
-#define COL_BTN         RGB(28, 45, 66)
-#define COL_BTN_HI      RGB(38, 60, 88)
-#define COL_BTN_DN      RGB(20, 34, 52)
-#define COL_AMBER_BTN   RGB(54, 36, 18)
-#define COL_AMBER_HI    RGB(77, 51, 24)
-#define COL_AMBER_DN    RGB(38, 25, 12)
-#define COL_AMBER_BD    RGB(216, 133, 28)
-#define COL_AMBER_BD_HI RGB(255, 174, 61)
-#define COL_AMBER_TEXT  RGB(255, 226, 176)
-#define COL_BTN_DIS     RGB(22, 31, 43)
-#define COL_TEXT        RGB(234, 244, 255)
-#define COL_TEXT_DIM    RGB(142, 170, 196)
-#define COL_TEXT_DIS    RGB(86, 106, 128)
-#define COL_BAR_BG      RGB(10, 17, 26)
-#define COL_ERR         RGB(255, 112, 112)
-#define COL_OK          RGB(94, 227, 158)
 
 typedef struct {
     wchar_t here_dir[PATH_CAP];
@@ -101,31 +89,54 @@ typedef struct {
     int     force_setup;
     int     headless;
     int     do_update; // 0 = auto, 1 = force, -1 = no
+    int     just_updated; // this launcher was started by the update that installed it
+    int     offer_update; // look for a newer version once the window is open, and offer it there
     int     jobs;
 } LauncherConfig;
 
 typedef struct {
     HWND     hwnd;
+    HWND     edit_profile;
     HFONT    font_title;
-    HFONT    font_sub;
-    HFONT    font_body;
-    HFONT    font_bold;
+    HFONT    font_version;
+    HFONT    font_heading;
+    HFONT    font_card;
+    HFONT    font_text;
     HFONT    font_small;
+    HFONT    font_name;
+    HFONT    font_play;
+    HFONT    font_avatar;
     HICON    icon_big;
     HICON    icon_small;
     HBRUSH   brush_input;
-    UINT     dpi;
+    HCURSOR  cursor_arrow;
+    HCURSOR  cursor_hand;
 
-    HWND     btn_iso;
-    HWND     btn_folder;
-    HWND     btn_play;
-    HWND     btn_rebuild;
-    HWND     btn_data;
-    HWND     btn_odst;
-    HWND     btn_cancel;
-    HWND     edit_profile;
-    HWND     btn_prof_menu;
-    HWND     hover_btn;
+    // The window is drawn into back_dc on top of a copy of bg_dc, which holds everything that never changes.
+    HDC      bg_dc;
+    HDC      back_dc;
+    HBITMAP  bg_bmp;
+    HBITMAP  back_bmp;
+    uint32_t *back_bits;
+    int      width;
+    int      height;
+    double   scale;       // window pixels per layout unit: the display scale, less if the screen is small
+
+    // Ids of the targets under the pointer, held down, and chosen with the keyboard. 0 is none.
+    int      hover;
+    int      pressed;
+    int      focus;
+    int      focus_keys;  // the focus was moved with the keyboard, so it is drawn
+    int      can_finish;  // a Halo 3 disc is here but the game is not prepared from it yet
+    int      editing_name; // the gamertag is being typed
+    int      can_update;  // this copy of the game can look for a newer version of itself
+    int      update_check; // it is looking now: 1 by itself, 2 because the person asked
+    wchar_t  update_version[64]; // the newer version that was found, "" for none
+    wchar_t *update_notes; // what is new in it, or NULL
+    int      notes_open;  // those notes are on screen
+    int      notes_scroll; // how far down they are scrolled, in pixels
+    volatile int updating; // it is being installed now: one of UPDATE_*
+    HANDLE   update_cancel; // set to ask the updater to stop
 
     int      busy;
     int      publishing;
@@ -135,7 +146,6 @@ typedef struct {
     int      launch_after_ui;
     int      has_error;
     int      progress_pct;
-    int      chk_hover;
     wchar_t  stage_text[256];
     wchar_t  detail_text[512];
     wchar_t  profile_err[128];
@@ -149,10 +159,6 @@ typedef struct {
 static LauncherConfig g_cfg;
 static int prepare_only, direct_play;
 static UiState        g_ui;
-
-static int s_px(int v) {
-    return MulDiv(v, (int)(g_ui.dpi ? g_ui.dpi : 96), 96);
-}
 
 static void trim_ws(wchar_t *s) {
     size_t n = wcslen(s);
@@ -512,23 +518,25 @@ static void save_launcher_prefs(void) {
 }
 
 static int commit_selected_profile(wchar_t *err_out, size_t err_cap) {
+    // What was typed only replaces the saved gamertag once it is known to be a good one.
+    char typed[64] = {0};
+    snprintf(typed, sizeof(typed), "%s", g_cfg.profile_name);
     if (g_ui.edit_profile) {
         wchar_t wbuf[64] = {0};
         GetWindowTextW(g_ui.edit_profile, wbuf, 63);
-        char abuf[64] = {0};
-        WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, abuf, sizeof(abuf), NULL, NULL);
-        snprintf(g_cfg.profile_name, sizeof(g_cfg.profile_name), "%s", abuf);
+        typed[0] = 0;
+        WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, typed, sizeof(typed), NULL, NULL);
     }
 
     char cleaned[GAMERTAG_MAX + 1];
-    const char *p = g_cfg.profile_name;
+    const char *p = typed;
     while (*p == ' ') p++;
-    snprintf(cleaned, sizeof(cleaned), "%s", p);
-    trim_ascii(cleaned);
-    if (!cleaned[0]) snprintf(cleaned, sizeof(cleaned), "Player 1");
+    trim_ascii(typed);
+    if (strlen(p) > GAMERTAG_MAX) p = "?";
+    snprintf(cleaned, sizeof(cleaned), "%s", *p ? p : "Player 1");
 
     if (!gamertag_valid(cleaned)) {
-        if (err_out) format_wide(err_out, err_cap, L"Start with a letter (1-15 chars)");
+        if (err_out) format_wide(err_out, err_cap, L"A gamertag starts with a letter and has up to 15 letters, numbers and single spaces.");
         return 0;
     }
     snprintf(g_cfg.profile_name, sizeof(g_cfg.profile_name), "%s", cleaned);
@@ -1206,7 +1214,7 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
     if (lock == INVALID_HANDLE_VALUE) {
         DWORD error = GetLastError();
         if (error != ERROR_SHARING_VIOLATION) goto staging_failed;
-        ui_set_status(0, 1, L"Halo 3 Setup Is Busy", L"Another launcher is preparing this data folder.");
+        ui_set_status(0, 1, L"Setup is already running", L"Another Halo 3 window is preparing the game. Close this one.");
         goto finish;
     }
     log_file = CreateFileW(log_path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
@@ -1258,20 +1266,20 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
             goto staging_failed;
         ensure_dir_recursive(dlc_out);
         int odst_hi = (has_base || need_extract) ? 38 : 99;
-        const wchar_t *label = L"Extracting Halo 3: ODST Disc 2 DLC";
-        ui_set_status(2, 0, label, L"Reading Mythic disc maps and achievements...");
+        const wchar_t *label = L"Adding the extra maps";
+        ui_set_status(2, 0, label, L"Reading the Halo 3: ODST Disc 2 disc image...");
         const wchar_t *argv[] = { odst_tool, g_cfg.odst_dlc_src, dlc_out, NULL };
         rc = run_tool_with_progress(argv, log_file, 2, odst_hi, label, last_err, 512);
         if (setup_cancelled()) goto cancelled;
         if (rc != 0) {
-            ui_set_status(0, 1, L"ODST DLC Extraction Failed",
-                          last_err[0] ? last_err : L"Select a retail Halo 3: ODST Disc 2 (Halo 3: Mythic) ISO.");
+            ui_set_status(0, 1, L"The extra maps could not be added",
+                          last_err[0] ? last_err : L"Choose the disc image of Halo 3: ODST Disc 2 (Halo 3: Mythic).");
             goto finish;
         }
         g_cfg.odst_dlc_src[0] = 0;
         did_odst = 1;
         if (!need_extract && !has_base && g_ui.odst_only_job) {
-            ui_set_status(0, 0, L"First-Time Setup", L"ODST Disc 2 DLC loaded. Select your Halo 3 ISO next.");
+            ui_set_status(0, 0, L"", L"The extra maps are added. Now add your Halo 3 disc image.");
             ok = 1;
             goto finish;
         }
@@ -1280,7 +1288,7 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
     const wchar_t *disc = g_cfg.disc_path;
     if (need_extract) {
         if (!file_exists(g_cfg.iso_path)) {
-            ui_set_status(0, 1, L"Halo 3 ISO Unavailable", L"Choose an ISO file the launcher can read.");
+            ui_set_status(0, 1, L"That disc image could not be opened", L"Choose an .iso file the launcher can read.");
             goto finish;
         }
         wchar_t xiso[PATH_CAP], disc_tmp[PATH_CAP];
@@ -1292,20 +1300,19 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
         if (!CreateDirectoryW(disc_tmp, NULL)) goto staging_failed;
         wcscpy(staged_dir, disc_tmp);
         disc = staged_dir;
-        const wchar_t *label = L"Step 1 of 2 - Extracting Halo 3 ISO";
-        ui_set_status(did_odst ? 38 : 1, 0, label, L"Scanning Xbox 360 disc image...");
+        const wchar_t *label = L"Copying Halo 3 from your disc image";
+        ui_set_status(did_odst ? 38 : 1, 0, label, L"Reading the disc image...");
         const wchar_t *argv[] = { xiso, L"extract", L"--progress", g_cfg.iso_path, disc, NULL };
         last_err[0] = 0;
         rc = run_tool_with_progress(argv, log_file, did_odst ? 38 : 0, 55, label, last_err, 512);
         if (setup_cancelled()) goto cancelled;
         if (rc != 0 || !is_valid_disc_dir(disc)) {
-            ui_set_status(0, 1, L"ISO Extraction Failed",
-                          rc != 0 && last_err[0] ? last_err : L"Select a retail Halo 3 Xbox 360 ISO with default.xex and maps/mainmenu.map.");
+            ui_set_status(0, 1, L"That disc image could not be used",
+                          rc != 0 && last_err[0] ? last_err : L"Choose the .iso of a retail Halo 3 disc for Xbox 360.");
             goto finish;
         }
     } else if (!has_base) {
-        ui_set_status(0, 1, L"Invalid Halo 3 Disc",
-                      L"Select an extracted disc folder with default.xex and maps/mainmenu.map.");
+        ui_set_status(0, 1, L"There is no Halo 3 disc yet", L"Add your Halo 3 disc image first.");
         goto finish;
     }
 
@@ -1324,16 +1331,16 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
             !prepare_setup_file(output, g_cfg.data_dir, L"default.pe"))
             goto staging_failed;
         pe = output->tmp;
-        const wchar_t *label = L"Unpacking default.xex";
+        const wchar_t *label = L"Preparing the game";
         int unpack_start = need_extract ? 56 : (did_odst ? 38 : 2);
-        ui_set_status(unpack_start, 0, label, L"Preparing the retail executable...");
+        ui_set_status(unpack_start, 0, label, L"Unpacking the game's program...");
         const wchar_t *argv[] = { xex2pe, xex, pe, NULL };
         last_err[0] = 0;
         rc = run_tool_with_progress(argv, log_file, unpack_start, unpack_start + 2, label, last_err, 512);
         if (setup_cancelled()) goto cancelled;
         if (rc != 0 || !valid_pe(pe)) {
-            ui_set_status(0, 1, L"XEX Unpack Failed",
-                          rc != 0 && last_err[0] ? last_err : L"Failed to unpack a valid retail executable. See setup.log for details.");
+            ui_set_status(0, 1, L"The game could not be prepared",
+                          rc != 0 && last_err[0] ? last_err : L"The game's program could not be unpacked. setup.log in the data folder has the details.");
             goto finish;
         }
     }
@@ -1360,15 +1367,15 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
             argv[14] = L"--dlc-dir";
             argv[15] = dlc_root;
         }
-        const wchar_t *label = L"Compiling Vulkan Shaders";
+        const wchar_t *label = L"Building shaders";
         int shader_start = need_extract ? 58 : (did_odst ? 40 : 5);
-        ui_set_status(shader_start, 0, label, L"Reading Halo 3 and DLC map files...");
+        ui_set_status(shader_start, 0, label, L"Reading the game's maps...");
         last_err[0] = 0;
         rc = run_tool_with_progress(argv, log_file, shader_start, 99, label, last_err, 512);
         if (setup_cancelled()) goto cancelled;
         if (rc != 0 || shader_pack_abi(output->tmp) != XE_ABI_VERSION) {
-            ui_set_status(0, 1, L"Shader Compilation Failed",
-                          rc != 0 && last_err[0] ? last_err : L"The helper did not produce a valid ABI 5 shader pack. See setup.log for details.");
+            ui_set_status(0, 1, L"The shaders could not be built",
+                          rc != 0 && last_err[0] ? last_err : L"setup.log in the data folder has the details.");
             goto finish;
         }
         if (g_cfg.shader_abi[0]) {
@@ -1408,18 +1415,18 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
     if (disc_changed) wcscpy(g_cfg.saved_disc_path, external);
     g_cfg.rebuild_shaders = 0;
     ui_set_status(prepare_only ? 100 : 0, 0, L"Ready to Play",
-                  did_odst ? L"ODST Disc 2 DLC and Vulkan shaders ready." : L"Retail disc and Vulkan shaders ready.");
+                  did_odst ? L"The extra maps are added." : L"");
     ok = 1;
     goto finish;
 
 staging_failed:
     if (!setup_cancelled()) {
-        ui_set_status(0, 1, L"Setup Could Not Save Files",
-                      L"Check available space, data-folder permissions, and path length, then try again.");
+        ui_set_status(0, 1, L"Setup could not save its files",
+                      L"Check there is free disk space and that the data folder can be written to, then try again.");
         goto finish;
     }
 cancelled:
-    ui_set_status(0, 0, L"Setup cancelled.", L"Select your Halo 3 ISO or disc folder to try again.");
+    ui_set_status(0, 0, L"", L"Cancelled.");
 
 finish:
     g_ui.odst_only_job = 0;
@@ -1436,48 +1443,7 @@ finish:
     return ok ? 0 : 1;
 }
 
-static void update_button_states(void) {
-    if (!g_ui.hwnd) return;
-    BOOL idle = !g_ui.busy;
-    BOOL ready_idle = g_ui.ready_to_play && idle;
-
-    int pad = s_px(28), bw = s_px(142), bh = s_px(36), gap = s_px(12), y1 = s_px(324);
-    int c0 = pad;
-    int c1 = pad + (bw + gap);
-    int c2 = pad + (bw + gap) * 2;
-    int c3 = pad + (bw + gap) * 3;
-
-    if (g_ui.btn_play) {
-        MoveWindow(g_ui.btn_play, c0, y1, bw, bh, TRUE);
-        ShowWindow(g_ui.btn_play, ready_idle ? SW_SHOW : SW_HIDE);
-        EnableWindow(g_ui.btn_play, ready_idle);
-    }
-    if (g_ui.btn_iso) {
-        SetWindowTextW(g_ui.btn_iso, ready_idle ? L"Change .ISO..." : L"Select .ISO...");
-        MoveWindow(g_ui.btn_iso, ready_idle ? c1 : c0, y1, bw, bh, TRUE);
-        EnableWindow(g_ui.btn_iso, idle);
-        InvalidateRect(g_ui.btn_iso, NULL, FALSE);
-    }
-    if (g_ui.btn_folder) {
-        MoveWindow(g_ui.btn_folder, ready_idle ? c2 : c1, y1, bw, bh, TRUE);
-        EnableWindow(g_ui.btn_folder, idle);
-        InvalidateRect(g_ui.btn_folder, NULL, FALSE);
-    }
-    if (g_ui.btn_rebuild) {
-        MoveWindow(g_ui.btn_rebuild, c3, y1, bw, bh, TRUE);
-        BOOL rebuild = idle && !g_cfg.custom_shader_pack && !g_cfg.iso_path[0] && is_valid_disc_dir(g_cfg.disc_path);
-        ShowWindow(g_ui.btn_rebuild, rebuild ? SW_SHOW : SW_HIDE);
-        EnableWindow(g_ui.btn_rebuild, rebuild);
-    }
-    if (g_ui.btn_odst) EnableWindow(g_ui.btn_odst, idle);
-    if (g_ui.edit_profile) ShowWindow(g_ui.edit_profile, idle ? SW_SHOW : SW_HIDE);
-    if (g_ui.btn_prof_menu) {
-        ShowWindow(g_ui.btn_prof_menu, idle ? SW_SHOW : SW_HIDE);
-        EnableWindow(g_ui.btn_prof_menu, idle && g_cfg.profile_count > 1);
-    }
-    SetWindowTextW(g_ui.btn_cancel, g_ui.busy ? L"Cancel" : L"Close");
-    InvalidateRect(g_ui.hwnd, NULL, FALSE);
-}
+static void ui_refresh(void);
 
 static void start_setup_worker(void) {
     if (g_ui.busy) return;
@@ -1485,731 +1451,260 @@ static void start_setup_worker(void) {
     g_ui.publishing = 0;
     g_ui.ready_to_play = 0;
     g_ui.busy = 1;
-    g_ui.has_error = 0;
-    g_ui.progress_pct = 0;
-    update_button_states();
+    g_ui.profile_err[0] = 0;
+    ui_set_status(0, 0, L"Getting ready", L"");
+    ui_refresh();
     g_ui.worker_thread = CreateThread(NULL, 0, setup_worker_proc, NULL, 0, NULL);
     if (!g_ui.worker_thread) {
         g_ui.busy = 0;
-        ui_set_status(0, 1, L"Setup Could Not Start", L"Try selecting your Halo 3 media again.");
-        update_button_states();
+        ui_set_status(0, 1, L"Setup could not start", L"Try adding your Halo 3 disc image again.");
+        ui_refresh();
     }
+}
+
+static int pick_iso(HWND hwnd, const wchar_t *title, wchar_t path[PATH_CAP]) {
+    OPENFILENAMEW ofn;
+    ZeroMemory(&ofn, sizeof(ofn));
+    path[0] = 0;
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"Xbox 360 disc images (*.iso)\0*.iso\0All files (*.*)\0*.*\0";
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = PATH_CAP;
+    ofn.lpstrTitle = title;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    return GetOpenFileNameW(&ofn) != 0;
 }
 
 static void pick_iso_file(HWND hwnd) {
-    wchar_t path[PATH_CAP] = {0};
-    OPENFILENAMEW ofn;
-    ZeroMemory(&ofn, sizeof(ofn));
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = L"Xbox 360 ISO Images (*.iso)\0*.iso\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile = path;
-    ofn.nMaxFile = PATH_CAP;
-    ofn.lpstrTitle = L"Select your retail Halo 3 Xbox 360 .ISO";
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
-    if (GetOpenFileNameW(&ofn)) {
-        if (is_odst_dlc_iso(path)) {
-            wcsncpy(g_cfg.odst_dlc_src, path, PATH_CAP - 1);
-            g_ui.odst_only_job = 1;
-        } else {
-            wcsncpy(g_cfg.iso_path, path, PATH_CAP - 1);
-            g_cfg.disc_path[0] = 0;
-            g_cfg.reextract = 1;
-            g_ui.odst_only_job = 0;
-        }
-        start_setup_worker();
+    wchar_t path[PATH_CAP];
+    if (!pick_iso(hwnd, L"Choose your Halo 3 disc image (.iso)", path)) return;
+    if (is_odst_dlc_iso(path)) {
+        wcsncpy(g_cfg.odst_dlc_src, path, PATH_CAP - 1);
+        g_ui.odst_only_job = 1;
+    } else {
+        wcsncpy(g_cfg.iso_path, path, PATH_CAP - 1);
+        g_cfg.disc_path[0] = 0;
+        g_cfg.reextract = 1;
+        g_ui.odst_only_job = 0;
     }
+    start_setup_worker();
 }
 
 static void pick_odst_dlc_file(HWND hwnd) {
-    wchar_t path[PATH_CAP] = {0};
-    OPENFILENAMEW ofn;
-    ZeroMemory(&ofn, sizeof(ofn));
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = L"Xbox 360 ISO Images (*.iso)\0*.iso\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile = path;
-    ofn.nMaxFile = PATH_CAP;
-    ofn.lpstrTitle = L"Select Halo 3: ODST Disc 2 (Halo 3: Mythic) .ISO";
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
-    if (GetOpenFileNameW(&ofn)) {
-        wcsncpy(g_cfg.odst_dlc_src, path, PATH_CAP - 1);
-        g_ui.odst_only_job = 1;
-        start_setup_worker();
-    }
+    wchar_t path[PATH_CAP];
+    if (!pick_iso(hwnd, L"Choose your Halo 3: ODST Disc 2 disc image (.iso)", path)) return;
+    wcsncpy(g_cfg.odst_dlc_src, path, PATH_CAP - 1);
+    g_ui.odst_only_job = 1;
+    start_setup_worker();
 }
 
-static void pick_disc_folder(HWND hwnd) {
-    BROWSEINFOW bi;
-    ZeroMemory(&bi, sizeof(bi));
-    bi.hwndOwner = hwnd;
-    bi.lpszTitle = L"Select your extracted retail Halo 3 disc folder (containing default.xex and maps\\)";
-    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_NONEWFOLDERBUTTON;
-    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
-    if (pidl) {
-        wchar_t path[PATH_CAP] = {0};
-        if (SHGetPathFromIDListW(pidl, path)) {
-            if (is_odst_dlc_dir(path)) {
-                wcsncpy(g_cfg.odst_dlc_src, path, PATH_CAP - 1);
-                g_ui.odst_only_job = 1;
-                start_setup_worker();
-            } else if (!normalize_disc_dir(g_cfg.disc_path, path)) {
-                ui_set_status(0, 1, L"Not a Halo 3 Disc Folder",
-                              L"The selected folder does not contain default.xex and maps\\mainmenu.map.");
-            } else {
-                g_cfg.iso_path[0] = 0;
-                g_cfg.reextract = 0;
-                g_ui.odst_only_job = 0;
-                start_setup_worker();
-            }
-        }
-        CoTaskMemFree(pidl);
-    }
-}
-
-static void draw_round_rect(HDC hdc, RECT rc, int radius, COLORREF fill, COLORREF border) {
-    HBRUSH br = CreateSolidBrush(fill);
-    HPEN pen = CreatePen(PS_SOLID, 1, border);
-    HGDIOBJ old_br = SelectObject(hdc, br);
-    HGDIOBJ old_pen = SelectObject(hdc, pen);
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
-    SelectObject(hdc, old_br);
-    SelectObject(hdc, old_pen);
-    DeleteObject(br);
-    DeleteObject(pen);
-}
-
-static void draw_owner_button(const DRAWITEMSTRUCT *dis) {
-    HDC hdc = dis->hDC;
-    RECT rc = dis->rcItem;
-    int id = (int)dis->CtlID;
-    int primary = (id == IDC_BTN_ISO && !g_ui.ready_to_play) || (id == IDC_BTN_PLAY);
-    int disabled = (dis->itemState & ODS_DISABLED) != 0;
-    int pressed = (dis->itemState & ODS_SELECTED) != 0;
-    int hovered = (dis->hwndItem == g_ui.hover_btn);
-
-    COLORREF bg, border, fg;
-    if (disabled) {
-        bg = COL_BTN_DIS;
-        border = RGB(30, 44, 62);
-        fg = COL_TEXT_DIS;
-    } else if (primary) {
-        bg = pressed ? COL_ACCENT_DN : (hovered ? COL_ACCENT_HI : COL_ACCENT);
-        border = COL_ACCENT_HI;
-        fg = RGB(255, 255, 255);
-    } else if (id == IDC_BTN_ODST) {
-        bg = pressed ? COL_AMBER_DN : (hovered ? COL_AMBER_HI : COL_AMBER_BTN);
-        border = hovered ? COL_AMBER_BD_HI : COL_AMBER_BD;
-        fg = COL_AMBER_TEXT;
-    } else {
-        bg = pressed ? COL_BTN_DN : (hovered ? COL_BTN_HI : COL_BTN);
-        border = hovered ? COL_ACCENT : COL_CARD_BORDER;
-        fg = COL_TEXT;
-    }
-
-    // Fill behind rounded corners with card/window background
-    HBRUSH bg_br = CreateSolidBrush(id == IDC_BTN_PROF_MENU ? COL_CARD : COL_BG);
-    FillRect(hdc, &rc, bg_br);
-    DeleteObject(bg_br);
-
-    draw_round_rect(hdc, rc, s_px(6), bg, border);
-
-    if (id == IDC_BTN_PROF_MENU) {
-        int cx = (rc.left + rc.right) / 2;
-        int cy = (rc.top + rc.bottom) / 2;
-        int hw = s_px(5);
-        int hh = s_px(3);
-        POINT tri[3] = {
-            { cx - hw, cy - hh + 1 },
-            { cx + hw, cy - hh + 1 },
-            { cx,      cy + hh + 1 }
-        };
-        HBRUSH tbr = CreateSolidBrush(fg);
-        HPEN tpen = CreatePen(PS_SOLID, 1, fg);
-        HGDIOBJ ob = SelectObject(hdc, tbr);
-        HGDIOBJ op = SelectObject(hdc, tpen);
-        Polygon(hdc, tri, 3);
-        SelectObject(hdc, ob);
-        SelectObject(hdc, op);
-        DeleteObject(tbr);
-        DeleteObject(tpen);
-        return;
-    }
-
-    wchar_t text[128] = {0};
-    GetWindowTextW(dis->hwndItem, text, 127);
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, fg);
-    HGDIOBJ old_font = SelectObject(hdc, g_ui.font_body);
-    DrawTextW(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(hdc, old_font);
-}
-
-static void paint_window(HWND hwnd) {
-    PAINTSTRUCT ps;
-    HDC real_dc = BeginPaint(hwnd, &ps);
-    RECT cr;
-    GetClientRect(hwnd, &cr);
-
-    HDC hdc = CreateCompatibleDC(real_dc);
-    HBITMAP bmp = CreateCompatibleBitmap(real_dc, cr.right, cr.bottom);
-    HGDIOBJ old_bmp = SelectObject(hdc, bmp);
-
-    // Background
-    HBRUSH bg_br = CreateSolidBrush(COL_BG);
-    FillRect(hdc, &cr, bg_br);
-    DeleteObject(bg_br);
-
-    // Top accent bar
-    RECT top_bar = { 0, 0, cr.right, s_px(4) };
-    HBRUSH acc_br = CreateSolidBrush(COL_ACCENT);
-    FillRect(hdc, &top_bar, acc_br);
-    DeleteObject(acc_br);
-
-    // Header: 48x48 Halo 3 icon at y=23..71 (center y=47), title+subtitle centered on y=47
-    int pad = s_px(28);
-    int icon_sz = s_px(48);
-    if (g_ui.icon_big) {
-        DrawIconEx(hdc, pad, s_px(23), g_ui.icon_big, icon_sz, icon_sz, 0, NULL, DI_NORMAL);
-    }
-
-    SetBkMode(hdc, TRANSPARENT);
-    int tx = pad + icon_sz + s_px(16);
-    RECT title_rc = { tx, s_px(24), cr.right - pad, s_px(52) };
-    SetTextColor(hdc, COL_TEXT);
-    HGDIOBJ old_font = SelectObject(hdc, g_ui.font_title);
-    DrawTextW(hdc, L"HALO 3", -1, &title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    wchar_t sub[256];
-    format_wide(sub, 256, L"Native 64-bit PC Port - %ls",
-               g_cfg.local_version[0] ? g_cfg.local_version : L"Windows");
-    RECT sub_rc = { tx, s_px(52), cr.right - pad, s_px(70) };
-    SetTextColor(hdc, COL_TEXT_DIM);
-    SelectObject(hdc, g_ui.font_sub);
-    DrawTextW(hdc, sub, -1, &sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    // Info / Progress card (expanded to house Profile input + Skip launcher checkbox)
-    RECT card = { pad, s_px(90), cr.right - pad, s_px(308) };
-    draw_round_rect(hdc, card, s_px(10), COL_CARD, COL_CARD_BORDER);
-
-    int cx = card.left + s_px(20);
-    int cw = card.right - s_px(20);
-
-    wchar_t stage[256], detail[512];
-    int pct, err, busy;
-    EnterCriticalSection(&g_ui.lock);
-    wcsncpy(stage, g_ui.stage_text, 255); stage[255] = 0;
-    wcsncpy(detail, g_ui.detail_text, 511); detail[511] = 0;
-    pct = g_ui.progress_pct;
-    err = g_ui.has_error;
-    busy = g_ui.busy;
-    LeaveCriticalSection(&g_ui.lock);
-
-    RECT stage_rc = { cx, card.top + s_px(18), g_ui.dlc_loaded ? (cw - s_px(96)) : cw, card.top + s_px(42) };
-    SetTextColor(hdc, err ? COL_ERR : (pct == 100 && !busy ? COL_OK : COL_TEXT));
-    SelectObject(hdc, g_ui.font_bold);
-    DrawTextW(hdc, stage, -1, &stage_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-    if (g_ui.dlc_loaded) {
-        int bw = s_px(84), bh = s_px(22);
-        RECT brc = { cw - bw, card.top + s_px(17), cw, card.top + s_px(17) + bh };
-        draw_round_rect(hdc, brc, s_px(22), RGB(19, 46, 34), RGB(60, 201, 120));
-        SetTextColor(hdc, RGB(124, 232, 168));
-        SelectObject(hdc, g_ui.font_small);
-        DrawTextW(hdc, L"DLC Loaded", -1, &brc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
-
-    RECT detail_rc = { cx, card.top + s_px(46), cw, card.top + s_px(76) };
-    SetTextColor(hdc, err ? COL_ERR : COL_TEXT_DIM);
-    SelectObject(hdc, g_ui.font_body);
-    DrawTextW(hdc, detail, -1, &detail_rc, DT_LEFT | DT_WORDBREAK);
-
-    // Progress bar (shown while busy or finished at 100%)
-    if (busy || pct > 0) {
-        RECT bar_bg = { cx, card.top + s_px(116), cw, card.top + s_px(138) };
-        draw_round_rect(hdc, bar_bg, s_px(6), COL_BAR_BG, COL_CARD_BORDER);
-        if (pct > 0) {
-            int fill_w = ((bar_bg.right - bar_bg.left - 2) * pct) / 100;
-            if (fill_w < s_px(8)) fill_w = s_px(8);
-            if (bar_bg.left + 1 + fill_w > bar_bg.right - 1) fill_w = (bar_bg.right - bar_bg.left) - 2;
-            RECT bar_fill = { bar_bg.left + 1, bar_bg.top + 1, bar_bg.left + 1 + fill_w, bar_bg.bottom - 1 };
-            COLORREF fill_col = (pct >= 100) ? COL_OK : COL_ACCENT;
-            draw_round_rect(hdc, bar_fill, s_px(5), fill_col, fill_col);
-        }
-        wchar_t pct_buf[32];
-        format_wide(pct_buf, 32, L"%d%%", pct);
-        RECT pct_rc = { cx, card.top + s_px(144), cw, card.top + s_px(164) };
-        SetTextColor(hdc, COL_TEXT_DIM);
-        SelectObject(hdc, g_ui.font_small);
-        DrawTextW(hdc, pct_buf, -1, &pct_rc, DT_RIGHT | DT_SINGLELINE);
-    } else {
-        // Gamertag label + input border + validation error
-        RECT plbl = { cx, card.top + s_px(82), cx + s_px(76), card.top + s_px(100) };
-        SetTextColor(hdc, COL_TEXT_DIM);
-        SelectObject(hdc, g_ui.font_body);
-        DrawTextW(hdc, L"Gamertag", -1, &plbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        RECT psub = { cx, card.top + s_px(100), cx + s_px(76), card.top + s_px(116) };
-        SetTextColor(hdc, RGB(104, 134, 162));
-        SelectObject(hdc, g_ui.font_small);
-        DrawTextW(hdc, L"1-15 chars", -1, &psub, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        RECT ibox = { cx + s_px(80), card.top + s_px(82), cx + s_px(324), card.top + s_px(116) };
-        draw_round_rect(hdc, ibox, s_px(6), COL_BAR_BG, g_ui.profile_err[0] ? COL_ERR : COL_CARD_BORDER);
-
-        if (g_ui.profile_err[0]) {
-            RECT perr = { cx + s_px(372), card.top + s_px(82), cw, card.top + s_px(116) };
-            SetTextColor(hdc, COL_ERR);
-            SelectObject(hdc, g_ui.font_small);
-            DrawTextW(hdc, g_ui.profile_err, -1, &perr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        }
-
-        // Concise Data path
-        wchar_t path_line[PATH_CAP + 16];
-        format_wide(path_line, PATH_CAP + 16, L"Data: %ls", g_cfg.data_dir);
-        RECT path_rc = { cx, card.top + s_px(130), cw, card.top + s_px(154) };
-        SetTextColor(hdc, RGB(104, 134, 162));
-        SelectObject(hdc, g_ui.font_small);
-        DrawTextW(hdc, path_line, -1, &path_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS);
-
-        // Skip launcher checkbox
-        int cbx = cx, cby = card.top + s_px(166), cbsz = s_px(18);
-        RECT cb_rc = { cbx, cby, cbx + cbsz, cby + cbsz };
-        draw_round_rect(hdc, cb_rc, s_px(4),
-                        g_cfg.skip_launcher ? COL_ACCENT : COL_BAR_BG,
-                        (g_cfg.skip_launcher || g_ui.chk_hover) ? COL_ACCENT_HI : COL_CARD_BORDER);
-        if (g_cfg.skip_launcher) {
-            HPEN cpen = CreatePen(PS_SOLID, s_px(2) > 1 ? s_px(2) : 2, RGB(255, 255, 255));
-            HGDIOBJ op = SelectObject(hdc, cpen);
-            MoveToEx(hdc, cbx + s_px(4), cby + s_px(9), NULL);
-            LineTo(hdc, cbx + s_px(7), cby + s_px(13));
-            LineTo(hdc, cbx + s_px(14), cby + s_px(5));
-            SelectObject(hdc, op);
-            DeleteObject(cpen);
-        }
-        RECT clbl = { cbx + cbsz + s_px(8), cby - s_px(2), cw, cby + cbsz + s_px(2) };
-        SetTextColor(hdc, g_ui.chk_hover ? COL_TEXT : COL_TEXT_DIM);
-        SelectObject(hdc, g_ui.font_body);
-        DrawTextW(hdc, L"Skip launcher (hold Shift on launch to re-open)", -1, &clbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    }
-
-    SelectObject(hdc, old_font);
-    BitBlt(real_dc, 0, 0, cr.right, cr.bottom, hdc, 0, 0, SRCCOPY);
-    SelectObject(hdc, old_bmp);
-    DeleteObject(bmp);
-    DeleteDC(hdc);
-    EndPaint(hwnd, &ps);
-}
-
-static RECT skip_checkbox_rect(void) {
-    RECT r = { s_px(48), s_px(252), s_px(390), s_px(280) };
-    return r;
-}
-
-static void show_profile_menu(HWND hwnd) {
-    if (g_cfg.profile_count <= 1) return;
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-    for (int i = 0; i < g_cfg.profile_count; ++i) {
-        wchar_t wname[64] = {0};
-        MultiByteToWideChar(CP_UTF8, 0, g_cfg.profiles[i], -1, wname, 63);
-        UINT flags = MF_STRING | (gamertag_ieq(g_cfg.profiles[i], g_cfg.profile_name) ? MF_CHECKED : 0);
-        AppendMenuW(menu, flags, (UINT_PTR)(IDM_PROF_BASE + i), wname);
-    }
-    RECT br;
-    GetWindowRect(g_ui.btn_prof_menu, &br);
-    TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN, br.left - s_px(248), br.bottom + s_px(2), 0, hwnd, NULL);
-    DestroyMenu(menu);
-}
-
-static LRESULT CALLBACK setup_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-    case WM_PAINT:
-        paint_window(hwnd);
-        return 0;
-
-    case WM_ERASEBKGND:
-        return 1;
-
-    case WM_CTLCOLOREDIT: {
-        HDC hdc = (HDC)wp;
-        SetTextColor(hdc, COL_TEXT);
-        SetBkColor(hdc, COL_BAR_BG);
-        return (LRESULT)g_ui.brush_input;
-    }
-
-    case WM_DRAWITEM:
-        draw_owner_button((const DRAWITEMSTRUCT *)lp);
-        return TRUE;
-
-    case WM_MOUSEMOVE: {
-        POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
-        RECT cbr = skip_checkbox_rect();
-        int ch = (!g_ui.busy && PtInRect(&cbr, pt)) ? 1 : 0;
-        if (ch != g_ui.chk_hover) {
-            g_ui.chk_hover = ch;
-            InvalidateRect(hwnd, &cbr, FALSE);
-        }
-        HWND child = ChildWindowFromPoint(hwnd, pt);
-        if (child == hwnd) child = NULL;
-        if (child != g_ui.hover_btn) {
-            HWND prev = g_ui.hover_btn;
-            g_ui.hover_btn = child;
-            if (prev) InvalidateRect(prev, NULL, FALSE);
-            if (child) InvalidateRect(child, NULL, FALSE);
-        }
-        return 0;
-    }
-
-    case WM_LBUTTONDOWN: {
-        if (!g_ui.busy) {
-            POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
-            RECT cbr = skip_checkbox_rect();
-            if (PtInRect(&cbr, pt)) {
-                g_cfg.skip_launcher = !g_cfg.skip_launcher;
-                save_launcher_prefs();
-                InvalidateRect(hwnd, &cbr, FALSE);
-                return 0;
-            }
-        }
-        break;
-    }
-
-    case WM_DROPFILES: {
-        if (g_ui.busy) return 0;
-        HDROP hdrop = (HDROP)wp;
-        wchar_t dropped[PATH_CAP] = {0};
-        UINT dropped_len = DragQueryFileW(hdrop, 0, NULL, 0);
-        if (dropped_len >= PATH_CAP) {
-            ui_set_status(0, 1, L"Halo 3 Path Is Too Long", L"Choose a media path shorter than 2048 characters.");
-        } else if (DragQueryFileW(hdrop, 0, dropped, PATH_CAP) > 0) {
-            if (dir_exists(dropped)) {
-                if (is_odst_dlc_dir(dropped)) {
-                    wcsncpy(g_cfg.odst_dlc_src, dropped, PATH_CAP - 1);
-                    g_ui.odst_only_job = 1;
-                    start_setup_worker();
-                } else if (normalize_disc_dir(g_cfg.disc_path, dropped)) {
-                    g_cfg.iso_path[0] = 0;
-                    g_cfg.reextract = 0;
-                    g_ui.odst_only_job = 0;
-                    commit_selected_profile(NULL, 0);
-                    start_setup_worker();
-                } else {
-                    ui_set_status(0, 1, L"Not a Halo 3 Disc Folder",
-                                  L"Folder must contain default.xex and maps\\mainmenu.map.");
-                }
-            } else if (file_exists(dropped)) {
-                if (is_odst_dlc_iso(dropped)) {
-                    wcsncpy(g_cfg.odst_dlc_src, dropped, PATH_CAP - 1);
-                    g_ui.odst_only_job = 1;
-                    start_setup_worker();
-                } else {
-                    wcsncpy(g_cfg.iso_path, dropped, PATH_CAP - 1);
-                    g_cfg.disc_path[0] = 0;
-                    g_cfg.reextract = 1;
-                    g_ui.odst_only_job = 0;
-                    commit_selected_profile(NULL, 0);
-                    start_setup_worker();
-                }
-            }
-        }
-        DragFinish(hdrop);
-        return 0;
-    }
-
-    case WM_COMMAND: {
-        int id = LOWORD(wp);
-        if (id == IDC_EDIT_PROFILE && HIWORD(wp) == EN_CHANGE) {
-            if (g_ui.profile_err[0]) {
-                g_ui.profile_err[0] = 0;
-                InvalidateRect(hwnd, NULL, FALSE);
-            }
-            return 0;
-        }
-        if (id >= IDM_PROF_BASE && id < IDM_PROF_BASE + g_cfg.profile_count) {
-            int idx = id - IDM_PROF_BASE;
-            snprintf(g_cfg.profile_name, sizeof(g_cfg.profile_name), "%s", g_cfg.profiles[idx]);
-            wchar_t wname[64] = {0};
-            MultiByteToWideChar(CP_UTF8, 0, g_cfg.profile_name, -1, wname, 63);
-            if (g_ui.edit_profile) SetWindowTextW(g_ui.edit_profile, wname);
-            g_ui.profile_err[0] = 0;
-            save_launcher_prefs();
-            InvalidateRect(hwnd, NULL, FALSE);
-            return 0;
-        }
-        switch (id) {
-        case IDC_BTN_PROF_MENU:
-            show_profile_menu(hwnd);
-            return 0;
-        case IDC_BTN_ISO:
-            if (!commit_selected_profile(g_ui.profile_err, 128)) { InvalidateRect(hwnd, NULL, FALSE); return 0; }
-            g_ui.profile_err[0] = 0;
-            pick_iso_file(hwnd);
-            return 0;
-        case IDC_BTN_FOLDER:
-            if (!commit_selected_profile(g_ui.profile_err, 128)) { InvalidateRect(hwnd, NULL, FALSE); return 0; }
-            g_ui.profile_err[0] = 0;
-            pick_disc_folder(hwnd);
-            return 0;
-        case IDC_BTN_PLAY:
-            if (!commit_selected_profile(g_ui.profile_err, 128)) { InvalidateRect(hwnd, NULL, FALSE); return 0; }
-            g_ui.profile_err[0] = 0;
-            g_ui.launch_after_ui = 1;
-            DestroyWindow(hwnd);
-            return 0;
-        case IDC_BTN_REBUILD:
-            g_cfg.rebuild_shaders = 1;
-            g_ui.odst_only_job = 0;
-            start_setup_worker();
-            return 0;
-        case IDC_BTN_DATA:
-            ensure_dir_recursive(g_cfg.data_dir);
-            ShellExecuteW(hwnd, L"open", g_cfg.data_dir, NULL, NULL, SW_SHOWNORMAL);
-            return 0;
-        case IDC_BTN_ODST:
-            pick_odst_dlc_file(hwnd);
-            return 0;
-        case IDC_BTN_CANCEL:
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
-            return 0;
-        }
-        break;
-    }
-
-    case WM_APP_PROGRESS:
-        InvalidateRect(hwnd, NULL, FALSE);
-        return 0;
-
-    case WM_APP_DONE:
-        if (g_ui.worker_thread) {
-            WaitForSingleObject(g_ui.worker_thread, 2000);
-            CloseHandle(g_ui.worker_thread);
-            g_ui.worker_thread = NULL;
-        }
-        g_ui.busy = 0;
-        g_ui.dlc_loaded = check_odst_dlc_installed();
-        g_ui.ready_to_play = wp != 0 && check_setup_ready(NULL, 0);
-        update_button_states();
-        return 0;
-
-    case WM_CLOSE:
-        if (g_ui.busy) {
-            EnterCriticalSection(&g_ui.lock);
-            if (!g_ui.publishing) {
-                InterlockedExchange(&g_ui.cancel_requested, 1);
-                if (g_ui.active_child) TerminateProcess(g_ui.active_child, 1);
-            }
-            LeaveCriticalSection(&g_ui.lock);
-            return 0;
-        }
-        DestroyWindow(hwnd);
-        return 0;
-
-    case WM_DESTROY:
-        PostQuitMessage(0);
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-static WNDPROC g_orig_btn_proc = NULL;
-
-static LRESULT CALLBACK btn_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_MOUSEMOVE) {
-        if (g_ui.hover_btn != hwnd) {
-            HWND prev = g_ui.hover_btn;
-            g_ui.hover_btn = hwnd;
-            if (prev) InvalidateRect(prev, NULL, FALSE);
-            InvalidateRect(hwnd, NULL, FALSE);
-            TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
-            TrackMouseEvent(&tme);
-        }
-    } else if (msg == WM_MOUSELEAVE) {
-        if (g_ui.hover_btn == hwnd) {
-            g_ui.hover_btn = NULL;
-            InvalidateRect(hwnd, NULL, FALSE);
-        }
-    }
-    return CallWindowProcW(g_orig_btn_proc, hwnd, msg, wp, lp);
-}
-
-static HWND make_button(HWND parent, HINSTANCE hInst, int id, const wchar_t *label, int x, int y, int w, int h) {
-    HWND b = CreateWindowExW(0, L"BUTTON", label, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                             x, y, w, h, parent, (HMENU)(INT_PTR)id, hInst, NULL);
-    if (b) {
-        WNDPROC prev = (WNDPROC)SetWindowLongPtrW(b, GWLP_WNDPROC, (LONG_PTR)btn_subclass_proc);
-        if (!g_orig_btn_proc) g_orig_btn_proc = prev;
-    }
-    return b;
-}
-
-static int run_setup_gui(HINSTANCE hInst, int auto_start) {
-    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    InitializeCriticalSection(&g_ui.lock);
-
-    // Query system DPI
-    HDC sc = GetDC(NULL);
-    g_ui.dpi = sc ? (UINT)GetDeviceCaps(sc, LOGPIXELSX) : 96;
-    if (sc) ReleaseDC(NULL, sc);
-
-    g_ui.brush_input = CreateSolidBrush(COL_BAR_BG);
-    g_ui.icon_big = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_HALO3), IMAGE_ICON,
-                                      s_px(48), s_px(48), LR_DEFAULTCOLOR);
-    g_ui.icon_small = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_HALO3), IMAGE_ICON,
-                                        s_px(16), s_px(16), LR_DEFAULTCOLOR);
-
-    static const struct { const wchar_t *path, *face; } fonts[] = {
-        { L"fonts\\halo3.otf", L"Halo 3 Conduit" },
-        { L"fonts\\D-DIN.ttf", L"D-DIN" },
-    };
-    wchar_t font_path[PATH_CAP];
-    const wchar_t *face = NULL;
-    for (size_t i = 0; i < sizeof(fonts) / sizeof(fonts[0]); i++) {
-        join_path(font_path, PATH_CAP, g_cfg.bin_dir, fonts[i].path);
-        if (AddFontResourceExW(font_path, FR_PRIVATE, NULL) > 0) {
-            face = fonts[i].face;
-            break;
-        }
-    }
-    int has_private_font = face != NULL;
-    if (!face) face = L"Segoe UI";
-
-    g_ui.font_title = CreateFontW(-s_px(26), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                                  0, 0, CLEARTYPE_QUALITY, 0, face);
-    g_ui.font_sub   = CreateFontW(-s_px(13), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                                  0, 0, CLEARTYPE_QUALITY, 0, face);
-    g_ui.font_bold  = CreateFontW(-s_px(16), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                                  0, 0, CLEARTYPE_QUALITY, 0, face);
-    g_ui.font_body  = CreateFontW(-s_px(13), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                                  0, 0, CLEARTYPE_QUALITY, 0, face);
-    g_ui.font_small = CreateFontW(-s_px(11), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                                  0, 0, CLEARTYPE_QUALITY, 0, face);
-
-    WNDCLASSEXW wc;
-    ZeroMemory(&wc, sizeof(wc));
-    wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc = setup_wnd_proc;
-    wc.hInstance = hInst;
-    wc.hIcon = g_ui.icon_big;
-    wc.hIconSm = g_ui.icon_small;
-    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.lpszClassName = L"Halo3SetupWindow";
-    RegisterClassExW(&wc);
-
-    int cw = s_px(660), ch = s_px(434);
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT wr = { 0, 0, cw, ch };
-    AdjustWindowRectEx(&wr, style, FALSE, 0);
-    int ww = wr.right - wr.left;
-    int wh = wr.bottom - wr.top;
-    int sx = (GetSystemMetrics(SM_CXSCREEN) - ww) / 2;
-    int sy = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
-
-    HWND hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, L"Halo3SetupWindow", L"Halo 3",
-                                style, sx, sy, ww, wh, NULL, NULL, hInst, NULL);
-    g_ui.hwnd = hwnd;
-
-    // Enable Windows 10/11 dark titlebar if dwmapi.dll is available
-    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
-    if (dwm) {
-        typedef HRESULT (WINAPI *DwmSetAttrFn)(HWND, DWORD, LPCVOID, DWORD);
-        DwmSetAttrFn fn = (DwmSetAttrFn)(void *)GetProcAddress(dwm, "DwmSetWindowAttribute");
-        if (fn) {
-            BOOL dark = TRUE;
-            if (FAILED(fn(hwnd, 20, &dark, sizeof(dark)))) {
-                fn(hwnd, 19, &dark, sizeof(dark));
-            }
-        }
-        FreeLibrary(dwm);
-    }
-
-    int pad = s_px(28);
-    int cx = pad + s_px(20);
-    // Gamertag text input + dropdown menu button inside card
-    wchar_t wprof[64] = {0};
-    MultiByteToWideChar(CP_UTF8, 0, g_cfg.profile_name[0] ? g_cfg.profile_name : "Player 1", -1, wprof, 63);
-    g_ui.edit_profile = CreateWindowExW(0, L"EDIT", wprof, WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                        cx + s_px(88), s_px(180), s_px(228), s_px(22),
-                                        hwnd, (HMENU)IDC_EDIT_PROFILE, hInst, NULL);
-    if (g_ui.edit_profile) {
-        SendMessageW(g_ui.edit_profile, WM_SETFONT, (WPARAM)g_ui.font_body, TRUE);
-        SendMessageW(g_ui.edit_profile, EM_SETLIMITTEXT, GAMERTAG_MAX, 0);
-    }
-    g_ui.btn_prof_menu = make_button(hwnd, hInst, IDC_BTN_PROF_MENU, L"v",
-                                     cx + s_px(328), s_px(172), s_px(34), s_px(34));
-    if (g_ui.btn_prof_menu) {
-        EnableWindow(g_ui.btn_prof_menu, g_cfg.profile_count > 1);
-    }
-
-    int bw = s_px(142), bh = s_px(36), gap = s_px(12);
-    int y1 = s_px(324), y2 = s_px(370);
-    int c0 = pad;
-    int c1 = pad + (bw + gap);
-    int c2 = pad + (bw + gap) * 2;
-    int c3 = pad + (bw + gap) * 3;
-
-    wchar_t reason[256];
-    g_ui.ready_to_play = check_setup_ready(reason, 256);
-    g_ui.dlc_loaded = check_odst_dlc_installed();
-    if (g_ui.ready_to_play && !auto_start) {
-        ui_set_status(0, 0, L"Ready to Play", L"Retail disc and Vulkan shaders cached.");
-    } else {
-        ui_set_status(0, 0, L"Halo 3 Setup", reason[0] ? reason : L"Preparing Halo 3 data...");
-    }
-
-    g_ui.btn_play    = make_button(hwnd, hInst, IDC_BTN_PLAY,    L"Play Halo 3",     c0, y1, bw, bh);
-    g_ui.btn_iso     = make_button(hwnd, hInst, IDC_BTN_ISO,     L"Change .ISO...",  c1, y1, bw, bh);
-    g_ui.btn_folder  = make_button(hwnd, hInst, IDC_BTN_FOLDER,  L"Disc Folder...",  c2, y1, bw, bh);
-    g_ui.btn_rebuild = make_button(hwnd, hInst, IDC_BTN_REBUILD, L"Rebuild Shaders", c3, y1, bw, bh);
-
-    g_ui.btn_data   = make_button(hwnd, hInst, IDC_BTN_DATA,   L"Open Data Folder",    c0, y2, bw, bh);
-    g_ui.btn_odst   = make_button(hwnd, hInst, IDC_BTN_ODST,   L"Add ODST Disc 2 DLC", c1, y2, bw, bh);
-    g_ui.btn_cancel = make_button(hwnd, hInst, IDC_BTN_CANCEL, L"Close",               c3, y2, bw, bh);
-
-    update_button_states();
-
-    ShowWindow(hwnd, SW_SHOW);
-    UpdateWindow(hwnd);
-
-    if (auto_start) {
-        start_setup_worker();
-    }
-
-    MSG m;
-    while (GetMessageW(&m, NULL, 0, 0) > 0) {
-        if (m.message == WM_KEYDOWN && m.wParam == VK_RETURN && !g_ui.busy && g_ui.ready_to_play) {
-            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_BTN_PLAY, 0), 0);
-            continue;
-        }
-        TranslateMessage(&m);
-        DispatchMessageW(&m);
-    }
-
-    if (g_ui.worker_thread) {
-        WaitForSingleObject(g_ui.worker_thread, INFINITE);
-        CloseHandle(g_ui.worker_thread);
-    }
-    DeleteObject(g_ui.brush_input);
-    DeleteObject(g_ui.font_title);
-    DeleteObject(g_ui.font_sub);
-    DeleteObject(g_ui.font_bold);
-    DeleteObject(g_ui.font_body);
-    DeleteObject(g_ui.font_small);
-    if (has_private_font) RemoveFontResourceExW(font_path, FR_PRIVATE, NULL);
-    if (g_ui.icon_big) DestroyIcon(g_ui.icon_big);
-    if (g_ui.icon_small) DestroyIcon(g_ui.icon_small);
-    DeleteCriticalSection(&g_ui.lock);
-    CoUninitialize();
-    return g_ui.launch_after_ui;
-}
-
-static void maybe_auto_update(void) {
+// The updater is a script beside the game. It is absent from copies that something else keeps up to date.
+static int updater_path(wchar_t ps1[PATH_CAP]) {
     wchar_t managed[2];
-    if (GetEnvironmentVariableW(L"RECOMPLAUNCHER", managed, 2) == 1 && managed[0] == L'1') return;
+    if (GetEnvironmentVariableW(L"RECOMPLAUNCHER", managed, 2) == 1 && managed[0] == L'1') return 0;
+    return join_path(ps1, PATH_CAP, g_cfg.bin_dir, L"update.ps1") && file_exists(ps1);
+}
+
+// What a look for a newer release found: its version and, in plain text, what its release notes say.
+typedef struct {
+    wchar_t version[64];
+    wchar_t *notes;  // from malloc, or NULL
+} UpdateFound;
+
+// One line the updater printed while only looking (see update-windows.ps1). The notes arrive as base64.
+static void update_check_said(const char *line, void *ctx) {
+    UpdateFound *found = ctx;
+    if (strncmp(line, "LATEST ", 7) == 0) {
+        MultiByteToWideChar(CP_UTF8, 0, line + 7, -1, found->version, 63);
+    } else if (strncmp(line, "NOTES ", 6) == 0 && !found->notes) {
+        static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const char *in = line + 6;
+        char *bytes = malloc(strlen(in) * 3 / 4 + 4);
+        size_t n = 0;
+        unsigned acc = 0;
+        int bits = 0;
+        for (; bytes && *in; ++in) {
+            const char *at = strchr(digits, *in);
+            if (!at) continue;
+            acc = (acc << 6) | (unsigned)(at - digits);
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                bytes[n++] = (char)((acc >> bits) & 0xFF);
+            }
+        }
+        int wide = bytes && n ? MultiByteToWideChar(CP_UTF8, 0, bytes, (int)n, NULL, 0) : 0;
+        if (wide > 0) found->notes = malloc(((size_t)wide + 1) * sizeof(wchar_t));
+        if (found->notes) {
+            MultiByteToWideChar(CP_UTF8, 0, bytes, (int)n, found->notes, wide);
+            found->notes[wide] = 0;
+        }
+        free(bytes);
+    }
+}
+
+// One line the updater printed while the window waits on it to download and install.
+static void update_install_said(const char *line, void *ctx) {
+    (void)ctx;
+    if (strncmp(line, "LATEST ", 7) == 0) {
+        g_ui.updating = UPDATE_DOWNLOADING;
+        if (g_ui.hwnd) PostMessageW(g_ui.hwnd, WM_APP_LAYOUT, 0, 0);
+    } else if (strncmp(line, "PROGRESS ", 9) == 0) {
+        char *end = NULL;
+        long pct = strtol(line + 9, &end, 10);
+        wchar_t text[256] = {0};
+        MultiByteToWideChar(CP_UTF8, 0, end && *end == ' ' ? end + 1 : "", -1, text, 255);
+        ui_set_status(pct < 0 ? 0 : pct > 100 ? 100 : (int)pct, 0, NULL, text);
+    } else if (strcmp(line, "INSTALLING") == 0) {
+        g_ui.updating = UPDATE_INSTALLING;
+        if (g_ui.hwnd) PostMessageW(g_ui.hwnd, WM_APP_LAYOUT, 0, 0);
+    }
+}
+
+// Runs the updater script and waits until it is over. Returns the script's answer: 10 = a newer version
+// was installed, 0 = nothing to do. With `report` the script tells more apart: 11 = the release list could
+// not be read, 12 = a newer version exists but could not be installed, 13 = this copy is a test build,
+// which is never updated, 14 = cancelled; and with `check_only` it installs nothing and answers 20 when a
+// newer version is there to install. `said` is given each line the script prints. `cancel_event` names the
+// event that asks the script to stop, or is NULL.
+#define UPDATE_LINE_CAP (64 * 1024)
+static int run_update_script(int force, int report, int check_only, const wchar_t *cancel_event,
+                             void (*said)(const char *line, void *ctx), void *ctx) {
+    int failed = report ? 11 : 0;
+    wchar_t ps1[PATH_CAP];
+    if (!updater_path(ps1)) return failed;
+
+    wchar_t system_dir[PATH_CAP], powershell[PATH_CAP];
+    UINT system_len = GetSystemDirectoryW(system_dir, PATH_CAP);
+    if (!system_len || system_len >= PATH_CAP ||
+        !join_path(powershell, PATH_CAP, system_dir, L"WindowsPowerShell\\v1.0\\powershell.exe")) return failed;
+
+    wchar_t cmd[CMD_CAP];
+    const wchar_t *argv[20];
+    int n = 0;
+    argv[n++] = powershell;
+    argv[n++] = L"-NoProfile";
+    argv[n++] = L"-NonInteractive";
+    argv[n++] = L"-WindowStyle";
+    argv[n++] = L"Hidden";
+    argv[n++] = L"-ExecutionPolicy";
+    argv[n++] = L"Bypass";
+    argv[n++] = L"-File";
+    argv[n++] = ps1;
+    argv[n++] = L"-InstallDir";
+    argv[n++] = g_cfg.here_dir;
+    argv[n++] = L"-CurrentVersion";
+    argv[n++] = g_cfg.local_version;
+    if (force) argv[n++] = L"-Force";
+    if (report) argv[n++] = L"-Report";
+    if (check_only) argv[n++] = L"-CheckOnly";
+    if (cancel_event) {
+        argv[n++] = L"-CancelEvent";
+        argv[n++] = cancel_event;
+    }
+    argv[n] = NULL;
+    if (!build_command_line(cmd, CMD_CAP, argv)) return failed;
+
+    // What the script prints comes back through a pipe, when someone is listening.
+    HANDLE read_pipe = NULL, write_pipe = NULL;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    char *line = said ? malloc(UPDATE_LINE_CAP) : NULL;
+    if (said) {
+        if (!line || !CreatePipe(&read_pipe, &write_pipe, &sa, 0)) {
+            free(line);
+            return failed;
+        }
+        SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+    }
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW | (said ? STARTF_USESTDHANDLES : 0);
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = write_pipe;
+    si.hStdError = write_pipe;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    if (!CreateProcessW(powershell, cmd, NULL, NULL, said ? TRUE : FALSE, CREATE_NO_WINDOW, NULL, g_cfg.here_dir, &si, &pi)) {
+        if (said) {
+            CloseHandle(read_pipe);
+            CloseHandle(write_pipe);
+            free(line);
+        }
+        return failed;
+    }
+    if (said) {
+        CloseHandle(write_pipe);
+        char chunk[4096];
+        size_t len = 0;
+        DWORD got = 0;
+        while (ReadFile(read_pipe, chunk, sizeof(chunk), &got, NULL) && got > 0) {
+            for (DWORD i = 0; i < got; ++i) {
+                if (chunk[i] == '\r') continue;
+                if (chunk[i] == '\n') {
+                    line[len] = 0;
+                    said(line, ctx);
+                    len = 0;
+                } else if (len < UPDATE_LINE_CAP - 1) {
+                    line[len++] = chunk[i];
+                }
+            }
+        }
+        CloseHandle(read_pipe);
+        free(line);
+    }
+    // The script bounds the release check. Wait for any file replacement to finish.
+    DWORD code = (DWORD)failed;
+    if (WaitForSingleObject(pi.hProcess, INFINITE) == WAIT_OBJECT_0)
+        GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return (int)code;
+}
+
+// Starts the launcher that an update just installed, and ends this one. `extra` is added to the options
+// this launcher was started with. Returns only if the new launcher could not be started.
+static void relaunch_after_update(const wchar_t *extra) {
+    wchar_t self[PATH_CAP];
+    if (!join_path(self, PATH_CAP, g_cfg.here_dir, L"Halo3.exe")) return;
+
+    // Preserve quoting, relative paths, and every original CLI option.
+    const wchar_t *original = GetCommandLineW();
+    size_t chars = wcslen(original) + (extra ? wcslen(extra) + 1 : 0) + 1;
+    wchar_t *relaunch = malloc(chars * sizeof(*relaunch));
+    if (!relaunch) return;
+    wcscpy(relaunch, original);
+    if (extra) {
+        wcscat(relaunch, L" ");
+        wcscat(relaunch, extra);
+    }
+    STARTUPINFOW rsi;
+    ZeroMemory(&rsi, sizeof(rsi));
+    rsi.cb = sizeof(rsi);
+    PROCESS_INFORMATION rpi;
+    ZeroMemory(&rpi, sizeof(rpi));
+    BOOL started = FALSE;
+    if (SetEnvironmentVariableW(L"HALO3_UPDATE_RELAUNCHED", L"1")) {
+        started = CreateProcessW(self, relaunch, NULL, NULL, FALSE, 0, NULL, NULL, &rsi, &rpi);
+        SetEnvironmentVariableW(L"HALO3_UPDATE_RELAUNCHED", NULL);
+    }
+    free(relaunch);
+    if (started) {
+        CloseHandle(rpi.hProcess);
+        CloseHandle(rpi.hThread);
+        ExitProcess(0);
+    }
+}
+
+// With the launcher's window about to open, a newer version is offered there ("Update available").
+// Without the window it is installed quietly before the game starts, as it always was.
+static void maybe_auto_update(int window_will_open) {
     wchar_t relaunched[2];
     if (GetEnvironmentVariableW(L"HALO3_UPDATE_RELAUNCHED", relaunched, 2) == 1 && relaunched[0] == L'1') {
         SetEnvironmentVariableW(L"HALO3_UPDATE_RELAUNCHED", NULL);
+        g_cfg.just_updated = 1;
         return;
     }
     if (g_cfg.do_update < 0) return;
@@ -2218,69 +1713,14 @@ static void maybe_auto_update(void) {
         return;
     }
     if (g_cfg.headless && g_cfg.do_update == 0) return;
-
-    wchar_t ps1[PATH_CAP];
-    join_path(ps1, PATH_CAP, g_cfg.bin_dir, L"update.ps1");
-    if (!file_exists(ps1)) return;
-
-    wchar_t system_dir[PATH_CAP], powershell[PATH_CAP];
-    UINT system_len = GetSystemDirectoryW(system_dir, PATH_CAP);
-    if (!system_len || system_len >= PATH_CAP ||
-        !join_path(powershell, PATH_CAP, system_dir, L"WindowsPowerShell\\v1.0\\powershell.exe")) return;
-
-    wchar_t cmd[CMD_CAP];
-    const wchar_t *argv[] = {
-        powershell, L"-NoProfile", L"-NonInteractive", L"-WindowStyle", L"Hidden", L"-ExecutionPolicy",
-        L"Bypass", L"-File", ps1, L"-InstallDir", g_cfg.here_dir, L"-CurrentVersion",
-        g_cfg.local_version, g_cfg.do_update > 0 ? L"-Force" : NULL, NULL
-    };
-    if (!build_command_line(cmd, CMD_CAP, argv)) return;
-
-    STARTUPINFOW si;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&pi, sizeof(pi));
-    if (!CreateProcessW(powershell, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, g_cfg.here_dir, &si, &pi)) {
+    if (window_will_open && g_cfg.do_update == 0) {
+        g_cfg.offer_update = 1;
         return;
     }
-    // The script bounds the release check. Wait for any file replacement to finish.
-    DWORD code = 0;
-    if (WaitForSingleObject(pi.hProcess, INFINITE) == WAIT_OBJECT_0)
-        GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-
-    if (code == 10) {
-        wchar_t self[PATH_CAP];
-        if (!join_path(self, PATH_CAP, g_cfg.here_dir, L"Halo3.exe")) return;
-
-        // Preserve quoting, relative paths, and every original CLI option.
-        const wchar_t *original = GetCommandLineW();
-        size_t bytes = (wcslen(original) + 1) * sizeof(*original);
-        wchar_t *relaunch = malloc(bytes);
-        if (!relaunch) return;
-        memcpy(relaunch, original, bytes);
-        STARTUPINFOW rsi;
-        ZeroMemory(&rsi, sizeof(rsi));
-        rsi.cb = sizeof(rsi);
-        PROCESS_INFORMATION rpi;
-        ZeroMemory(&rpi, sizeof(rpi));
-        BOOL started = FALSE;
-        if (SetEnvironmentVariableW(L"HALO3_UPDATE_RELAUNCHED", L"1")) {
-            started = CreateProcessW(self, relaunch, NULL, NULL, FALSE, 0, NULL, NULL, &rsi, &rpi);
-            SetEnvironmentVariableW(L"HALO3_UPDATE_RELAUNCHED", NULL);
-        }
-        free(relaunch);
-        if (started) {
-            CloseHandle(rpi.hProcess);
-            CloseHandle(rpi.hThread);
-            ExitProcess(0);
-        }
-    }
+    if (run_update_script(g_cfg.do_update > 0, 0, 0, NULL, NULL, NULL) == 10) relaunch_after_update(NULL);
 }
+
+#include "launcher_windows_ui.h"
 
 static int launch_game(void) {
     ensure_dir_recursive(g_cfg.data_dir);
@@ -2643,9 +2083,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
         g_cfg.force_setup = 1;
     }
 
-    maybe_auto_update();
-
     int ready = check_setup_ready(NULL, 0);
+    int window_will_open = !g_cfg.headless && (!ready || g_cfg.force_setup || g_cfg.odst_dlc_src[0] || !g_cfg.skip_launcher);
+
+    maybe_auto_update(window_will_open);
 
     if (g_cfg.headless) {
         if (!ready || g_cfg.odst_dlc_src[0]) {
@@ -2657,7 +2098,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
         return launch_game();
     }
 
-    if (!ready || g_cfg.force_setup || g_cfg.odst_dlc_src[0] || !g_cfg.skip_launcher) {
+    if (window_will_open) {
         // Auto-start setup if we already have an ISO, ODST DLC ISO, or valid disc
         int auto_start = 0;
         if (!ready || g_cfg.odst_dlc_src[0]) {
