@@ -61,6 +61,8 @@
 #include "tag_files/tag_groups.h"
 #include "items/projectile_definitions.h"
 #include "items/weapon_definitions.h"
+#include "items/projectiles.h"
+#include "objects/damage_effect_definitions.h"
 #include "game/game_state_accessors.h"
 #include "interface/user_interface_session.h"
 #include "interface/user_interface_matchmaking.h"
@@ -1114,6 +1116,16 @@ struct s_bot_brain {
     long swap_cooldown_tick;
     long pickup_cooldown_tick;
     int burst_tick;
+    long fire_burst_until_tick;       // at the edge of the weapon's range: firing until here,
+    long fire_pause_until_tick;       // then nothing until here
+    float usual_fight_dist;           // how far off fights have been on this map (0 until the first one)
+    long pickup_scan_tick;
+    bool pickup_wanted;               // a weapon lying about that is worth going over to
+    real_point3d pickup_spot;
+    long pickup_since_tick;
+    real_point3d pickup_ignore_spot;  // one the bot could not get to: left alone
+    long pickup_ignore_until_tick;
+    bool flush_decided;               // has made up its mind about a grenade after the enemy who just got away
 
     // Tactics
     bool alive;                       // had a body last tick (for noticing deaths)
@@ -3580,6 +3592,228 @@ static bool find_objective_point(long my_player_index, const player_datum *me, c
 }
 
 // Find a nearby loose weapon on the ground worth picking up when out of ammo or seeking power weapons.
+// ---- What a weapon is good for ----
+// The campaign's enemies are told this in their character files: for every weapon a range to fight at and a range
+// past which they do not fire (character_weapon_properties: the normal combat range, the maximum firing range).
+// Those files are not in multiplayer maps, so the same figures are worked out here from the weapon's own tag, which
+// is: the distance its aim assist is complete to is where it does all it can, the distance the reticle turns red
+// at is as far as it is worth firing, a scope carries both out by its magnification, and a slow projectile cuts
+// them back to what it can cover before the target has moved. Any weapon on any map gets its figures this way,
+// and everything a bot decides about a weapon (when to fire, which of two to hold, what to pick up, when a
+// grenade is the better answer) reads them from here.
+struct s_bot_weapon_use {
+    bool valid;
+    bool melee_only;
+    bool scoped;            // has a scope: full and reach are with it in use
+    bool automatic;         // sprays: toward the edge of its range it is fired in bursts
+    bool support;           // carried in both hands (a detached turret, a missile pod): changing weapon drops it
+    float full;             // within this distance it does all it can
+    float reach;            // past this, shots are wasted
+    float unscoped_reach;   // past this the scope is needed
+    float ideal;            // where to stand to fight with it
+    float power;            // how fast it kills at its best, about (kills a second): for choosing between weapons
+    float shot_damage;      // what one pull of the trigger does when it all lands (0 unknown)
+    float shots_a_second;
+    float shot_speed;       // world units a second (0 unknown or instant)
+};
+
+static const float k_bot_player_vitality = 115.0f; // a Spartan's shields and body together, in damage points
+
+static bool bot_weapon_use(long def_index, bool melee_only, s_bot_weapon_use *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->full = 3.4f;
+    out->reach = 9.0f;
+    out->unscoped_reach = 9.0f;
+    out->ideal = 3.4f;
+    out->power = 0.5f;
+    if (def_index == NONE)
+        return false;
+    const weapon_definition *wd = (const weapon_definition *)tag_get(0, def_index);
+    if (!wd)
+        return false;
+    out->valid = true;
+    out->melee_only = melee_only;
+    out->support = wd->m_flags.test(_weapon_definition_support_weapon) || wd->m_flags.test(_weapon_definition_must_be_readied);
+    if (melee_only) {
+        out->full = 1.3f;
+        out->reach = 1.6f;
+        out->unscoped_reach = 1.6f;
+        out->ideal = 0.25f;
+        out->power = 1.6f; // one swing kills, once in reach
+        return true;
+    }
+    float falloff = clampf(wd->autoaim_falloff_range, 1.5f, 60.0f);
+    float range = clampf(wd->autoaim_range, falloff, 80.0f);
+    out->scoped = (wd->zoom_level_count >= 1);
+    out->unscoped_reach = range;
+    if (out->scoped) {
+        float zoom = clampf(wd->zoom_magnification_maximum, 1.0f, 10.0f);
+        out->full = clampf(falloff * zoom, falloff, 45.0f);
+        out->reach = clampf(range * zoom, range, 60.0f);
+        out->ideal = 6.5f;
+    } else {
+        out->full = falloff;
+        out->reach = range;
+        out->ideal = clampf(falloff * 0.45f, 1.5f, 3.4f);
+    }
+    // The first barrel: how often it fires, what it fires and what that does to someone.
+    if (wd->barrel_count > 0) {
+        const s_weapon_barrel_definition &b = wd->barrels[0];
+        out->shots_a_second = b.rounds_per_second_upper;
+        out->automatic = (out->shots_a_second >= 5.0f);
+        if (out->shots_a_second < 0.5f) {
+            // One shot a pull: as fast as the barrel recovers, or about a human's trigger finger.
+            out->shots_a_second = (b.recovery_time > 0.15f && b.recovery_time < 3.0f) ? 1.0f / b.recovery_time : 2.5f;
+        }
+        float pellets = (b.projectile_count > 1) ? (float)b.projectile_count : 1.0f;
+        const projectile_definition *pd = (b.projectile_index != NONE)
+            ? (const projectile_definition *)tag_get(0, b.projectile_index) : 0;
+        if (pd && pd->conical_distribution.count > 0) {
+            // A shotgun's spread: so many across by so many up and down, each one a projectile.
+            const short *cone = (const short *)pd->conical_distribution.address;
+            if (cone && cone[0] >= 1 && cone[0] <= 30 && cone[1] >= 1 && cone[1] <= 30)
+                pellets = (float)(cone[0] * cone[1]);
+        }
+        if (pd) {
+            float damage = 0.0f;
+            // (What the header calls collision_damage is the damage of a hit: the reference after the two
+            // impact effects. Bullets have only that one, explosives only the detonation.)
+            const long refs[2] = { pd->collision_damage.index, pd->detonation_damage.index };
+            for (int i = 0; i < 2; i++) {
+                const s_damage_effect_definition *de = (refs[i] != NONE)
+                    ? (const s_damage_effect_definition *)tag_get(0, refs[i]) : 0;
+                if (de && de->damage.damage_upper_bound.lower > 0.0f && de->damage.damage_upper_bound.lower < 100000.0f)
+                    damage += de->damage.damage_upper_bound.lower;
+            }
+            out->shot_damage = damage * pellets;
+            float speed = pd->initial_velocity;
+            if (speed > 0.5f && speed < 100000.0f)
+                out->shot_speed = speed;
+        }
+    }
+    // A slow shot (a rocket, a brute shot grenade, a needle) is only good as far as it gets before the target is
+    // somewhere else: the ranges come in to what the game itself reckons the shot covers in that time.
+    if (wd->barrel_count > 0 && wd->barrels[0].projectile_index != NONE) {
+        long projectile = wd->barrels[0].projectile_index;
+        const float limits[2] = { 0.40f, 0.85f };
+        float *ranges[2] = { &out->full, &out->reach };
+        for (int i = 0; i < 2; i++) {
+            float t = projectile_estimate_time_to_target(projectile, *ranges[i]);
+            if (!(t > limits[i]) || t > 60.0f)
+                continue;
+            float lo = 1.0f, hi = *ranges[i];
+            for (int step = 0; step < 8; step++) {
+                float mid = (lo + hi) * 0.5f;
+                float tm = projectile_estimate_time_to_target(projectile, mid);
+                if (tm > limits[i])
+                    hi = mid;
+                else
+                    lo = mid;
+            }
+            *ranges[i] = lo;
+        }
+        if (out->full < 2.0f)
+            out->full = 2.0f;
+        if (out->reach < out->full + 1.0f)
+            out->reach = out->full + 1.0f;
+        if (out->unscoped_reach > out->reach)
+            out->unscoped_reach = out->reach;
+    }
+    // How fast it kills when everything lands: the trigger pulls a kill takes, at the rate it fires.
+    if (out->shot_damage > 0.5f) {
+        float rate = out->shots_a_second >= 0.5f ? out->shots_a_second : 2.5f;
+        float pulls = ceilf(k_bot_player_vitality / out->shot_damage);
+        float seconds = (pulls - 1.0f) / rate + 0.35f;
+        out->power = clampf(1.0f / seconds, 0.2f, 1.6f);
+    }
+    return true;
+}
+
+// How much good a weapon does at a distance, 0..1: all of it inside its full range, little at the edge of its
+// reach, next to nothing past that. A long scope is a handicap in someone's face.
+static float bot_weapon_effect(const s_bot_weapon_use &use, float dist)
+{
+    if (use.melee_only)
+        return dist < use.reach ? 1.0f : (dist < 4.0f ? 0.35f : 0.02f);
+    float effect;
+    if (dist <= use.full)
+        effect = 1.0f;
+    else if (dist <= use.reach)
+        effect = 1.0f - 0.7f * (dist - use.full) / (use.reach - use.full > 0.1f ? use.reach - use.full : 0.1f);
+    else
+        effect = 0.04f;
+    if (use.scoped && use.reach > 45.0f && dist < 4.0f)
+        effect *= 0.5f;
+    return effect;
+}
+
+// What a weapon is worth having, whatever the distance: how fast it kills, more so the further it reaches.
+static float bot_weapon_value(const s_bot_weapon_use &use)
+{
+    float far_reach = use.reach < 40.0f ? use.reach : 40.0f;
+    return use.power * (0.35f + 0.65f * far_reach / 40.0f);
+}
+
+static bool bot_weapon_has_shots(const weapon_datum *w)
+{
+    return (w->magazines[0].rounds_loaded > 0 || w->magazines[0].rounds_inventory > 0 || w->age < 0.85f);
+}
+
+// A weapon lying about that is worth going over to: better than the worse of the two carried (or anything at
+// all, with a hand free or nothing left to fire), near enough for what it is. The best find, by worth over
+// distance.
+static bool find_weapon_worth_taking(const real_point3d &my_pos, float max_dist, float worth_more_than,
+                                     long carried_def_a, long carried_def_b, const real_point3d *ignore_pos,
+                                     real_point3d *out_pos, float *out_value)
+{
+    s_data_array *objs = tls_object_header_data();
+    if (!objs || !objs->data)
+        return false;
+    float best_score = 0.0f;
+    bool found = false;
+    long limit = objs->first_unallocated;
+    if (limit > 2048) limit = 2048;
+    for (long i = 0; i < limit; i++) {
+        const s_object_header *hdr = (const s_object_header *)((const unsigned char *)objs->data + i * objs->size);
+        if (!hdr || hdr->identifier == 0 || !hdr->datum || hdr->object_type != _object_type_weapon)
+            continue;
+        const weapon_datum *w = (const weapon_datum *)hdr->datum;
+        if (w->item.object.parent_object_index != NONE || !bot_weapon_has_shots(w))
+            continue;
+        long def = w->item.object.definition_index;
+        if (def == carried_def_a || def == carried_def_b)
+            continue; // (walking over one of those tops up the ammunition by itself)
+        const real_point3d &p = w->item.object.position;
+        float d = vec_dist(my_pos, p);
+        if (d > max_dist || fabsf(p.z - my_pos.z) > 1.2f)
+            continue;
+        if (ignore_pos && vec_dist_sq(*ignore_pos, p) < 1.0f)
+            continue;
+        s_bot_weapon_use use;
+        long weapon_index = ((long)(unsigned short)hdr->identifier << 16) | (i & 0xFFFF);
+        if (!bot_weapon_use(def, weapon_is_melee_only(weapon_index), &use))
+            continue;
+        if (use.support)
+            continue; // (two-handed and dropped on a change of weapon: not something the bots can make use of yet)
+        float value = bot_weapon_value(use);
+        if (value <= worth_more_than)
+            continue;
+        // Something ordinary is worth a few steps, something that wins fights is worth crossing the room for.
+        if (d > 4.0f + 14.0f * clampf((value - 0.35f) / 0.5f, 0.0f, 1.0f))
+            continue;
+        float score = value / (d + 2.0f);
+        if (score > best_score) {
+            best_score = score;
+            *out_pos = p;
+            if (out_value)
+                *out_value = value;
+            found = true;
+        }
+    }
+    return found;
+}
+
 static bool find_nearby_weapon_pickup(const real_point3d &my_pos, float max_dist, real_point3d *out_pos)
 {
     s_data_array *objs = tls_object_header_data();
@@ -3638,6 +3872,8 @@ enum {
     _bot_ab_pursuit = 16,     // staying on an enemy who slips out of view
     _bot_ab_radar = 32,       // turning to and going after dots on the motion tracker
     _bot_ab_routes = 64,      // routes bent by danger, teammates' plans and mood (off: always the shortest way)
+    _bot_ab_weapon_sense = 128, // firing only where the weapon is good, holding the better of two, going for better ones
+    _bot_ab_grenade_sense = 256, // grenades only where a grenade is the better answer
 };
 
 static int bot_sim_ab_mask(void)
@@ -4438,7 +4674,446 @@ static void bots_shared_tick(long now_tick, s_data_array *players)
     }
 }
 
+// ============================================================================================================
+// Play recorder: the training beyond movement
+// ============================================================================================================
+// Everything the watched player does in a multiplayer match, and what was around them while they did it: their
+// input every tick (where they look, move, fire, jump, crouch, melee, throw, reload, zoom, swap), their state (place,
+// speed, shields, weapon, ammunition, grenades, vehicle), and ten times a second every other player (place, facing,
+// shields, weapon, firing, in sight or not). Only on the trainer's machine (bot_trainer_enabled), whether it hosts
+// the match or not. Written to bot_training/ in the data folder, a file a minute; read by
+// port/tools/botsim/playrec.py. Nothing here changes how a bot plays: it is the material the bots' fighting is
+// measured against and set from.
+
+#pragma pack(push, 1)
+struct s_rec_header {
+    unsigned long magic;          // "BREC"
+    unsigned short version;
+    unsigned short header_size;
+    long map_id;
+    unsigned long layout;         // bot_map_layout_hash
+    long engine;                  // game type
+    long started;                 // unix time the recording of this match began
+    unsigned short chunk;         // 0, 1, 2 ... through the match
+    unsigned char team_game;
+    unsigned char authority;      // hosted on this machine
+    long first_tick;
+    unsigned long bytes;          // of records after this header
+    unsigned char self_abs;
+    unsigned char sizes[5];       // bytes of a self, world, other, event and weapon record
+    unsigned char pad[2];
+};
+struct s_rec_self {               // type 1: every tick the player is alive
+    unsigned char type;
+    unsigned char state;          // 1 on the ground, 2 in a vehicle, 4 crouched, 8 zoomed, 16 second weapon, 32 has
+                                  // equipment, 64 something to pick up or use in reach
+    unsigned short action_flags;  // the buttons, as the game sends them
+    long tick;
+    real_point3d pos;
+    real_vector3d vel;
+    float yaw, pitch;             // where the input faces
+    signed char move_x, move_y;   // forward and left, -127..127
+    unsigned char primary, secondary; // triggers, 0..255
+    unsigned long flags;
+    signed char zoom, grenade;
+    signed char weapon_slots[2];
+    unsigned char shield, body;   // 0..255
+    unsigned short weapon_def, weapon2_def; // 0xFFFF none
+    short rounds_loaded, rounds_reserve;
+    unsigned char heat, age;
+    signed char grenades[4];
+    unsigned short vehicle_def;
+    signed char seat;
+    unsigned char team;
+    short kills;
+};
+struct s_rec_world {              // type 2: ten times a second, followed by `count` others
+    unsigned char type;
+    unsigned char count;
+    short pad;
+    long tick;
+};
+struct s_rec_other {
+    unsigned char abs;
+    unsigned char state;          // 1 enemy, 2 in sight, 4 in a vehicle, 8 crouched, 16 firing, 32 zoomed, 64 a bot
+    short pos[3];                 // 1/50 world unit
+    signed char yaw, pitch;       // 128 steps a half turn
+    unsigned char shield, body;
+    unsigned short weapon_def;
+    short kills;
+};
+struct s_rec_event {              // type 3
+    unsigned char type;
+    unsigned char kind;           // 1 spawned, 2 died (a: who by), 3 hurt (a: who by, amount: 255 = a full bar)
+    signed char a;
+    unsigned char amount;
+    long tick;
+    real_point3d pos;
+};
+struct s_rec_weapon {             // type 4: what a weapon number in this file stands for, from its tag
+    unsigned char type;
+    unsigned char zoom_levels;
+    unsigned char melee_only;
+    unsigned char pad;
+    unsigned short def;
+    short magazine_rounds;        // a full magazine (0: a weapon without one)
+    short magazine_total;         // the most it carries
+    short multiplayer_type;
+    float rounds_per_second;      // first barrel, at full rate
+    float zoom_max, autoaim_angle, autoaim_range, autoaim_falloff, magnetism_range, deviation_angle;
+};
+#pragma pack(pop)
+
+static const unsigned long k_rec_magic = 0x43455242ul; // "BREC"
+static const unsigned short k_rec_version = 1;
+#define BOT_REC_BUFFER (512 * 1024)
+#define BOT_REC_FLUSH_BYTES (384 * 1024)
+#define BOT_REC_FLUSH_TICKS 1800
+
+struct s_bot_recorder {
+    bool active;                  // a match is being recorded
+    long last_tick;
+    long chunk_tick;              // when this chunk began
+    s_rec_header header;
+    unsigned long used;           // bytes of records in the buffer
+    unsigned short weapons[64];   // already described in this chunk
+    int weapon_count;
+    long self_unit;
+    float last_shield, last_body;
+    bool alive;
+    long files, bytes_written;
+    bool failed;
+};
+static s_bot_recorder g_rec;
+static unsigned char g_rec_buffer[sizeof(s_rec_header) + BOT_REC_BUFFER];
+
+static void rec_put(const void *record, unsigned int size)
+{
+    if (g_rec.used + size <= BOT_REC_BUFFER) {
+        memcpy(g_rec_buffer + sizeof(s_rec_header) + g_rec.used, record, size);
+        g_rec.used += size;
+    }
+}
+
+static void rec_flush(void)
+{
+    if (!g_rec.active || g_rec.used == 0)
+        return;
+    g_rec.header.bytes = g_rec.used;
+    memcpy(g_rec_buffer, &g_rec.header, sizeof(g_rec.header));
+    char name[96];
+    csnzprintf(name, sizeof(name), "bot_training/m%ld_%08lx_%03d.rec", g_rec.header.map_id,
+        (unsigned long)g_rec.header.started, (int)g_rec.header.chunk);
+    unsigned int status = port_storage_data_write(name, g_rec_buffer, (unsigned int)(sizeof(s_rec_header) + g_rec.used));
+    if (status == 0) {
+        g_rec.files++;
+        g_rec.bytes_written += (long)g_rec.used;
+    } else if (!g_rec.failed) {
+        g_rec.failed = true;
+        char line[160];
+        csnzprintf(line, sizeof(line), "mp-bots: play recorder: could not write %s (error %u)\n", name, status);
+        port_write_error(line);
+    }
+    g_rec.header.chunk++;
+    g_rec.used = 0;
+    g_rec.weapon_count = 0;
+}
+
+static void rec_end(void)
+{
+    if (!g_rec.active)
+        return;
+    rec_flush();
+    if (bot_log_enabled()) {
+        char line[160];
+        csnzprintf(line, sizeof(line), "mp-bots: play recorder: match on map %ld kept, %ld files, %ld KB\n",
+            g_rec.header.map_id, g_rec.files, g_rec.bytes_written / 1024);
+        bot_log(line);
+    }
+    g_rec.active = false;
+}
+
+static unsigned short rec_weapon(long weapon_index)
+{
+    weapon_datum *weapon = (weapon_index != NONE)
+        ? (weapon_datum *)object_try_and_get_unsafe_and_verify_type(weapon_index, _object_mask_weapon) : 0;
+    if (!weapon)
+        return 0xFFFF;
+    long def_index = ((const object_datum *)weapon)->definition_index;
+    unsigned short def = (unsigned short)(def_index & 0xFFFF);
+    for (int i = 0; i < g_rec.weapon_count; i++)
+        if (g_rec.weapons[i] == def)
+            return def;
+    if (g_rec.weapon_count < 64) {
+        const weapon_definition *wd = (const weapon_definition *)tag_get(0, def_index);
+        if (wd) {
+            g_rec.weapons[g_rec.weapon_count++] = def;
+            s_rec_weapon w;
+            memset(&w, 0, sizeof(w));
+            w.type = 4;
+            w.zoom_levels = (unsigned char)wd->zoom_level_count;
+            w.melee_only = weapon_is_melee_only(weapon_index) ? 1 : 0;
+            w.def = def;
+            if (wd->magazines.count() > 0) {
+                w.magazine_rounds = wd->magazines[0].rounds_loaded_maximum;
+                w.magazine_total = wd->magazines[0].rounds_total_maximum;
+            }
+            w.multiplayer_type = wd->multiplayer_weapon_type;
+            if (wd->barrel_count > 0 && wd->barrels)
+                w.rounds_per_second = wd->barrels[0].rounds_per_second_upper;
+            w.zoom_max = wd->zoom_magnification_maximum;
+            w.autoaim_angle = wd->autoaim_angle;
+            w.autoaim_range = wd->autoaim_range;
+            w.autoaim_falloff = wd->autoaim_falloff_range;
+            w.magnetism_range = wd->magnetism_range;
+            w.deviation_angle = wd->deviation_angle;
+            rec_put(&w, sizeof(w));
+        }
+    }
+    return def;
+}
+
+static unsigned char rec_unit_byte(float v)
+{
+    return (unsigned char)(clampf(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+}
+
+static long rec_held_weapon(const unit_datum *unit, int which)
+{
+    signed char slot = unit->unit.current_weapon_set.weapon_indices[which];
+    return (slot >= 0 && slot < 4) ? unit->unit.weapon_object_indices[slot] : NONE;
+}
+
+static void rec_tick(const player_action *actions, unsigned long valid_mask, bool authority)
+{
+    // (Not a saved film being watched: that is not the player playing.)
+    bool playing = bot_trainer_enabled() && !game_is_ui_shell() && tls_game_globals()->options.game_playback == 0 &&
+        game_engine_running() && game_engine_in_round() &&
+        game_engine_globals && player_mapping_globals;
+    long now_tick = playing ? game_time_get() : 0;
+    if (!playing || (g_rec.active && now_tick < g_rec.last_tick)) {
+        rec_end();
+        if (!playing)
+            return;
+    }
+    if (now_tick == g_rec.last_tick && g_rec.active)
+        return;
+
+    // The player at this machine.
+    long self_handle = NONE;
+    for (int u = 0; u < 4 && self_handle == NONE; u++)
+        self_handle = player_mapping_globals->player_indices[u];
+    s_data_array *players = tls_player_data();
+    long self_abs = self_handle & 0xFFFF;
+    if (self_handle == NONE || self_abs >= 16 || !players || !players->data)
+        return;
+    player_datum *me = (player_datum *)datum_try_and_get_absolute(players, self_abs);
+    if (!me || (me->flags & 2) != 0)
+        return;
+
+    if (!g_rec.active) {
+        memset(&g_rec, 0, sizeof(g_rec));
+        const c_map_variant *variant = &game_engine_globals->map_info;
+        g_rec.active = true;
+        g_rec.header.magic = k_rec_magic;
+        g_rec.header.version = k_rec_version;
+        g_rec.header.header_size = (unsigned short)sizeof(s_rec_header);
+        g_rec.header.map_id = variant->map_id;
+        g_rec.header.layout = bot_map_layout_hash(variant);
+        g_rec.header.engine = game_engine_globals->game_engine_index;
+        g_rec.header.started = (long)_time64(0);
+        g_rec.header.team_game = game_engine_has_teams() ? 1 : 0;
+        g_rec.header.authority = authority ? 1 : 0;
+        g_rec.header.first_tick = now_tick;
+        g_rec.header.self_abs = (unsigned char)self_abs;
+        g_rec.header.sizes[0] = (unsigned char)sizeof(s_rec_self);
+        g_rec.header.sizes[1] = (unsigned char)sizeof(s_rec_world);
+        g_rec.header.sizes[2] = (unsigned char)sizeof(s_rec_other);
+        g_rec.header.sizes[3] = (unsigned char)sizeof(s_rec_event);
+        g_rec.header.sizes[4] = (unsigned char)sizeof(s_rec_weapon);
+        g_rec.chunk_tick = now_tick;
+        g_rec.self_unit = NONE;
+        if (bot_log_enabled())
+            bot_log("mp-bots: play recorder: recording this match\n");
+    }
+    g_rec.last_tick = now_tick;
+
+    unit_datum *my_unit = (me->unit_index != NONE)
+        ? (unit_datum *)object_try_and_get_unsafe_and_verify_type(me->unit_index, _object_mask_unit) : 0;
+    s_rec_event event;
+    memset(&event, 0, sizeof(event));
+    event.type = 3;
+    event.tick = now_tick;
+    event.a = -1;
+    if (!my_unit) {
+        if (g_rec.alive) {
+            g_rec.alive = false;
+            event.kind = 2;
+            rec_put(&event, sizeof(event));
+        }
+    } else {
+        real_point3d my_pos = my_unit->object.position;
+        if (my_unit->object.parent_object_index != NONE)
+            object_get_origin(me->unit_index, &my_pos);
+        float shield = my_unit->object.shield_vitality, body = my_unit->object.body_vitality;
+        if (!g_rec.alive || g_rec.self_unit != me->unit_index) {
+            g_rec.alive = true;
+            g_rec.self_unit = me->unit_index;
+            g_rec.last_shield = shield;
+            g_rec.last_body = body;
+            event.kind = 1;
+            event.pos = my_pos;
+            rec_put(&event, sizeof(event));
+        }
+        float lost = (shield < g_rec.last_shield ? g_rec.last_shield - shield : 0.0f) +
+            (body < g_rec.last_body ? g_rec.last_body - body : 0.0f);
+        if (lost > 0.02f) {
+            event.kind = 3;
+            event.pos = my_pos;
+            event.amount = rec_unit_byte(lost * 0.5f);
+            if (my_unit->object.damage_owner.player_index != NONE)
+                event.a = (signed char)(my_unit->object.damage_owner.player_index & 0xF);
+            rec_put(&event, sizeof(event));
+        }
+        g_rec.last_shield = shield;
+        g_rec.last_body = body;
+
+        bool in_vehicle = (my_unit->object.parent_object_index != NONE && my_unit->unit.parent_seat_index != NONE);
+        long weapon_index = rec_held_weapon(my_unit, 0), weapon2_index = rec_held_weapon(my_unit, 1);
+        weapon_datum *weapon = (weapon_index != NONE)
+            ? (weapon_datum *)object_try_and_get_unsafe_and_verify_type(weapon_index, _object_mask_weapon) : 0;
+
+        s_rec_self self;
+        memset(&self, 0, sizeof(self));
+        self.type = 1;
+        self.tick = now_tick;
+        self.pos = my_pos;
+        self.vel = my_unit->object.translational_velocity;
+        real_point3d feet = { my_pos.x, my_pos.y, my_pos.z + 0.3f };
+        real_vector3d under = { 0.0f, 0.0f, -0.6f };
+        self.state = (unsigned char)((!in_vehicle && bot_ray_solid(feet, under, me->unit_index, 0) ? 1 : 0) |
+            (in_vehicle ? 2 : 0) | (my_unit->unit.crouch_amount > 0.5f && !in_vehicle ? 4 : 0) |
+            (my_unit->unit.zoom_level >= 0 ? 8 : 0) | (weapon2_index != NONE && weapon2_index != weapon_index ? 16 : 0) |
+            (my_unit->unit.equipment_object_index != NONE ? 32 : 0));
+        self.yaw = wrap_yaw(atan2f(my_unit->unit.aiming_vector.j, my_unit->unit.aiming_vector.i));
+        {
+            float horiz = sqrtf(my_unit->unit.aiming_vector.i * my_unit->unit.aiming_vector.i +
+                my_unit->unit.aiming_vector.j * my_unit->unit.aiming_vector.j);
+            self.pitch = atan2f(my_unit->unit.aiming_vector.k, horiz > 0.001f ? horiz : 0.001f);
+        }
+        self.primary = rec_unit_byte(my_unit->unit.primary_trigger);
+        self.secondary = rec_unit_byte(my_unit->unit.secondary_trigger);
+        if (actions && (valid_mask & (1ul << self_abs)) != 0) {
+            // What the player asked for this tick, before the game acts on it.
+            const player_action &a = actions[self_abs];
+            self.action_flags = a.action_flags;
+            self.yaw = a.facing.yaw;
+            self.pitch = a.facing.pitch;
+            self.move_x = (signed char)(clampf(a.move.x, -1.0f, 1.0f) * 127.0f);
+            self.move_y = (signed char)(clampf(a.move.y, -1.0f, 1.0f) * 127.0f);
+            self.primary = rec_unit_byte(a.primary);
+            self.secondary = rec_unit_byte(a.secondary);
+            self.flags = a.flags;
+            self.zoom = (signed char)a.zoom;
+            self.grenade = (signed char)a.grenade;
+            if (a.action_context.interaction.object_index != NONE)
+                self.state |= 64;
+        } else {
+            self.zoom = my_unit->unit.zoom_level;
+            self.grenade = my_unit->unit.current_grenade_index;
+        }
+        self.weapon_slots[0] = my_unit->unit.current_weapon_set.weapon_indices[0];
+        self.weapon_slots[1] = my_unit->unit.current_weapon_set.weapon_indices[1];
+        self.shield = rec_unit_byte(shield);
+        self.body = rec_unit_byte(body);
+        self.weapon_def = rec_weapon(weapon_index);
+        self.weapon2_def = (weapon2_index != weapon_index) ? rec_weapon(weapon2_index) : 0xFFFF;
+        self.rounds_loaded = weapon ? weapon->magazines[0].rounds_loaded : 0;
+        self.rounds_reserve = weapon ? weapon->magazines[0].rounds_inventory : 0;
+        self.heat = weapon ? rec_unit_byte(weapon->heat) : 0;
+        self.age = weapon ? rec_unit_byte(weapon->age) : 0;
+        memcpy(self.grenades, my_unit->unit.grenade_counts, sizeof(self.grenades));
+        self.vehicle_def = 0xFFFF;
+        self.seat = -1;
+        if (in_vehicle) {
+            const object_datum *vehicle = (const object_datum *)object_try_and_get_unsafe_and_verify_type(
+                my_unit->object.parent_object_index, _object_mask_unit);
+            if (vehicle)
+                self.vehicle_def = (unsigned short)(vehicle->definition_index & 0xFFFF);
+            self.seat = (signed char)my_unit->unit.parent_seat_index;
+        }
+        self.team = (unsigned char)me->configuration.host.team_index;
+        self.kills = (short)game_engine_get_player_kills(self_handle);
+        rec_put(&self, sizeof(self));
+
+        // Everyone else, ten times a second.
+        if ((now_tick % 3) == 0) {
+            real_point3d my_eye = my_pos;
+            my_eye.z += 0.52f;
+            bool team_game = game_engine_has_teams();
+            s_rec_other others[16];
+            int count = 0;
+            c_data_iterator<player_datum> it;
+            it.begin(players);
+            while (it.next() && count < 16) {
+                player_datum *pl = it.get_datum();
+                long abs_index = it.get_index() & 0xFFFF;
+                if (!pl || pl == me || (pl->flags & 2) != 0 || abs_index >= 16 || pl->unit_index == NONE)
+                    continue;
+                unit_datum *unit = (unit_datum *)object_try_and_get_unsafe_and_verify_type(pl->unit_index, _object_mask_unit);
+                if (!unit)
+                    continue;
+                real_point3d pos = unit->object.position;
+                bool riding = (unit->object.parent_object_index != NONE);
+                if (riding)
+                    object_get_origin(pl->unit_index, &pos);
+                real_point3d eye = pos;
+                eye.z += 0.52f;
+                s_rec_other &o = others[count++];
+                memset(&o, 0, sizeof(o));
+                o.abs = (unsigned char)abs_index;
+                o.state = (unsigned char)((is_enemy_player(me, pl, team_game) ? 1 : 0) |
+                    (bot_has_los(my_eye, eye, me->unit_index, pl->unit_index) ? 2 : 0) | (riding ? 4 : 0) |
+                    (unit->unit.crouch_amount > 0.5f && !riding ? 8 : 0) | (unit->unit.primary_trigger > 0.1f ? 16 : 0) |
+                    (unit->unit.zoom_level >= 0 ? 32 : 0) | (port_is_virtual_bot_player_id(&pl->player_identifier) ? 64 : 0));
+                o.pos[0] = (short)clampf(pos.x * 50.0f, -32767.0f, 32767.0f);
+                o.pos[1] = (short)clampf(pos.y * 50.0f, -32767.0f, 32767.0f);
+                o.pos[2] = (short)clampf(pos.z * 50.0f, -32767.0f, 32767.0f);
+                // (Where they mean to aim: on some units the settled aiming vector is never brought up to date and
+                // reads as straight down the x axis for the whole match.)
+                const real_vector3d &aim = unit->unit.desired_aiming_vector;
+                float horiz = sqrtf(aim.i * aim.i + aim.j * aim.j);
+                o.yaw = (signed char)clampf(wrap_yaw(atan2f(aim.j, aim.i)) * (127.0f / k_pi), -127.0f, 127.0f);
+                o.pitch = (signed char)clampf(atan2f(aim.k, horiz > 0.001f ? horiz : 0.001f) *
+                    (127.0f / k_pi), -127.0f, 127.0f);
+                o.shield = rec_unit_byte(unit->object.shield_vitality);
+                o.body = rec_unit_byte(unit->object.body_vitality);
+                o.weapon_def = rec_weapon(rec_held_weapon(unit, 0));
+                o.kills = (short)game_engine_get_player_kills(it.get_index());
+            }
+            s_rec_world world;
+            memset(&world, 0, sizeof(world));
+            world.type = 2;
+            world.count = (unsigned char)count;
+            world.tick = now_tick;
+            rec_put(&world, sizeof(world));
+            rec_put(others, (unsigned int)(sizeof(s_rec_other) * count));
+        }
+    }
+
+    if (g_rec.used >= BOT_REC_FLUSH_BYTES || now_tick - g_rec.chunk_tick >= BOT_REC_FLUSH_TICKS) {
+        rec_flush();
+        g_rec.chunk_tick = now_tick;
+    }
+}
+
 } // namespace
+
+// Called once a tick with every player's input for it, on the host and on a machine that joined.
+extern "C" void port_bot_record_tick(const void *actions, unsigned long valid_mask, bool authority)
+{
+    rec_tick((const player_action *)actions, valid_mask, authority);
+}
 
 extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *out_player_action)
 {
@@ -4613,6 +5288,33 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     }
     if (holding_melee_only)
         wep_ideal = 0.25f;
+    // The same weapon and the other one carried, as figures to decide with (see bot_weapon_use).
+    bool weapon_sense = !bot_ab_off(player_absolute_index, _bot_ab_weapon_sense);
+    bool grenade_sense = !bot_ab_off(player_absolute_index, _bot_ab_grenade_sense);
+    s_bot_weapon_use wep_use, other_use;
+    bot_weapon_use(primary_def_index, holding_melee_only, &wep_use);
+    short other_wslot = -1;
+    long other_def_index = NONE;
+    bool other_has_shots = false;
+    int carried_count = 0;
+    for (short ws = 0; ws < 4; ws++) {
+        long wi = my_unit->unit.weapon_object_indices[ws];
+        if (wi == NONE)
+            continue;
+        const weapon_datum *ow = (const weapon_datum *)object_try_and_get_unsafe_and_verify_type(wi, _object_mask_weapon);
+        if (!ow)
+            continue;
+        carried_count++;
+        if (ws == cur_wslot || other_wslot >= 0)
+            continue;
+        other_wslot = ws;
+        other_def_index = ((const object_datum *)ow)->definition_index;
+        bool other_melee = weapon_is_melee_only(wi);
+        other_has_shots = other_melee || bot_weapon_has_shots(ow);
+        bot_weapon_use(other_def_index, other_melee, &other_use);
+    }
+    if (other_wslot < 0)
+        bot_weapon_use(NONE, false, &other_use);
     if (bot_sim_enabled() && primary_def_index != NONE) {
         static long logged[48];
         static int logged_count;
@@ -4624,12 +5326,19 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             logged[logged_count++] = def_index;
             const weapon_definition *wd = (const weapon_definition *)tag_get(0, def_index);
             if (wd) {
-                char line[224];
+                char line[448];
                 csnzprintf(line, sizeof(line), "botsim W def=%ld zooms=%d mag=%d..%d aa_angle=%d aa_range=%d aa_fall=%d mg_range=%d dev=%d melee=%d\n",
                     def_index & 0xFFFF, (int)wd->zoom_level_count, (int)(wd->zoom_magnification_minimum * 100.0f),
                     (int)(wd->zoom_magnification_maximum * 100.0f), (int)(wd->autoaim_angle * 10000.0f),
                     (int)(wd->autoaim_range * 100.0f), (int)(wd->autoaim_falloff_range * 100.0f),
                     (int)(wd->magnetism_range * 100.0f), (int)(wd->deviation_angle * 10000.0f), holding_melee_only ? 1 : 0);
+                port_write_error(line);
+                csnzprintf(line, sizeof(line), "botsim WU def=%ld full=%d reach=%d bare=%d ideal=%d power=%d value=%d dmg=%d rate=%d speed=%d auto=%d scare=%d\n",
+                    def_index & 0xFFFF, (int)(wep_use.full * 100.0f), (int)(wep_use.reach * 100.0f),
+                    (int)(wep_use.unscoped_reach * 100.0f), (int)(wep_use.ideal * 100.0f), (int)(wep_use.power * 100.0f),
+                    (int)(bot_weapon_value(wep_use) * 100.0f), (int)(wep_use.shot_damage * 10.0f),
+                    (int)(wep_use.shots_a_second * 100.0f), (int)(wep_use.shot_speed * 10.0f), wep_use.automatic ? 1 : (wep_use.support ? 2 : 0),
+                    (int)(wd->scariness * 100.0f));
                 port_write_error(line);
             }
         }
@@ -4670,6 +5379,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                         brain.chase_stage = 0;
                         brain.has_last_known_enemy = true;
                         brain.flushed_last_known = false;
+                        brain.flush_decided = false;
                         brain.last_known_enemy_weak = false;
                         brain.target_lost_tick = now_tick;
                         brain.chase_until_tick = now_tick + 150;
@@ -4997,6 +5707,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         brain.last_known_enemy_shield = best_enemy_unit->object.shield_vitality;
         brain.has_last_known_enemy = true;
         brain.flushed_last_known = false;
+                        brain.flush_decided = false;
         brain.target_lost_tick = now_tick;
         brain.threat_pos = best_enemy_unit->object.position;
         if (brain.radar_player == best_enemy_handle)
@@ -5114,9 +5825,51 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     bool have_objective = find_objective_point(my_player_index, me, my_pos, &obj_pos, &obj_high_priority);
     real_point3d pickup_pos = my_pos;
     bool want_pickup = false;
-    if (!best_enemy_unit && !retreating && (primary_empty || bot_rand_float() < skill.pickup_desire * 0.06f)) {
-        if (find_nearby_weapon_pickup(my_pos, primary_empty ? 15.0f : 5.5f, &pickup_pos))
-            want_pickup = true;
+    bool pickup_detour = false; // worth leaving the way for
+    float held_value = (wep_use.valid && !primary_empty) ? bot_weapon_value(wep_use) : 0.0f;
+    float other_value = (other_wslot >= 0 && other_has_shots) ? bot_weapon_value(other_use) : 0.0f;
+    if (!weapon_sense) {
+        if (!best_enemy_unit && !retreating && (primary_empty || bot_rand_float() < skill.pickup_desire * 0.06f)) {
+            if (find_nearby_weapon_pickup(my_pos, primary_empty ? 15.0f : 5.5f, &pickup_pos))
+                want_pickup = true;
+        }
+    } else if (!retreating && !in_vehicle) {
+        // Out of a fight (or with nothing left to fire), a look round once a second for a weapon lying about that
+        // beats the worse of the two carried: anything at all with a hand free. What it is worth decides how far
+        // the bot will go for it.
+        bool calm = (!best_enemy_unit && now_tick - brain.last_damage_tick > 60);
+        if (!calm && !primary_empty) {
+            brain.pickup_wanted = false;
+        } else if (now_tick >= brain.pickup_scan_tick) {
+            brain.pickup_scan_tick = now_tick + 30;
+            float bar = (carried_count < 2) ? 0.0f : (held_value < other_value ? held_value : other_value) * 1.25f + 0.05f;
+            const real_point3d *ignore = (now_tick < brain.pickup_ignore_until_tick) ? &brain.pickup_ignore_spot : 0;
+            real_point3d spot = my_pos;
+            float value = 0.0f;
+            if (find_weapon_worth_taking(my_pos, 18.0f, bar, primary_def_index, other_def_index, ignore, &spot, &value)) {
+                if (!brain.pickup_wanted || vec_dist_sq(spot, brain.pickup_spot) > 1.0f) {
+                    brain.pickup_since_tick = now_tick;
+                    tele_event(now_tick, player_absolute_index, "want", (long)(value * 100.0f),
+                        (long)(vec_dist(my_pos, spot) * 100.0f));
+                }
+                brain.pickup_wanted = true;
+                brain.pickup_spot = spot;
+            } else {
+                brain.pickup_wanted = false;
+            }
+        }
+        if (brain.pickup_wanted) {
+            if (now_tick - brain.pickup_since_tick > 360) {
+                // Twelve seconds and still not there: it cannot be got to from here. Leave it be for a while.
+                brain.pickup_ignore_spot = brain.pickup_spot;
+                brain.pickup_ignore_until_tick = now_tick + 900;
+                brain.pickup_wanted = false;
+            } else {
+                want_pickup = true;
+                pickup_detour = true;
+                pickup_pos = brain.pickup_spot;
+            }
+        }
     }
 
     // Hunting an enemy who got out of sight: first to where they were last seen, then on the way they were going.
@@ -5293,6 +6046,9 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         has_nav_target = true;
     } else if (have_objective && vec_dist_2d(my_pos, obj_pos) > 1.2f) {
         nav_target = obj_pos;
+        has_nav_target = true;
+    } else if (pickup_detour) {
+        nav_target = pickup_pos;
         has_nav_target = true;
     } else if (radar_hunt) {
         nav_target = g_nav.nodes[brain.radar_node].pos;
@@ -5718,7 +6474,15 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         lost_age >= 5 && lost_age <= 75 &&
         last_known_dist >= 2.2f && last_known_dist <= 11.5f)
     {
-        wants_cover_flush = true;
+        // A grenade after someone who ducked out of sight is for finishing them, or now and then for keeping them
+        // from coming straight back round the corner. Made up once for each time someone gets away.
+        if (grenade_sense && !brain.flush_decided) {
+            brain.flush_decided = true;
+            if (bot_rand_float() > (brain.last_known_enemy_weak ? 0.7f : 0.12f))
+                brain.flushed_last_known = true;
+        }
+        if (!brain.flushed_last_known)
+            wants_cover_flush = true;
     }
 
     bool at_cover = (running_to_cover && vec_dist_2d(my_pos, brain.cover_pos) < 2.0f);
@@ -6901,6 +7665,21 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         }
         return true;
     };
+    // How many enemies are standing within a grenade's blast of a spot.
+    auto enemies_near = [&](const real_point3d &spot, float radius) -> int {
+        int count = 0;
+        c_data_iterator<player_datum> eit;
+        eit.begin(players);
+        while (eit.next()) {
+            player_datum *en = eit.get_datum();
+            if (!en || en == me || (en->flags & 2) != 0 || en->unit_index == NONE || !is_enemy_player(me, en, team_game))
+                continue;
+            object_datum *eu = (object_datum *)object_try_and_get_unsafe_and_verify_type(en->unit_index, _object_mask_unit);
+            if (eu && vec_dist(eu->position, spot) < radius)
+                count++;
+        }
+        return count;
+    };
     // A teammate standing in the line of fire, in front of the enemy or right beside them: nobody shoots through
     // their own side. Checked only on the ticks the bot would otherwise pull the trigger.
     auto ally_in_line_of_fire = [&](float target_dist) -> bool {
@@ -6959,8 +7738,34 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         // misses come from the bot's read of the target being behind, not from firing wildly.
         float fire_cone = clampf(0.30f / (best_enemy_dist > 0.5f ? best_enemy_dist : 0.5f), 0.022f, 0.30f) *
             (1.25f - 0.08f * (float)brain.skill_tier);
+        // Is a shot from here worth taking? Inside the weapon's full range, always. Toward the edge of an
+        // automatic's range, in bursts, shorter and further apart the further off. Past its range, no: the bot
+        // closes in, changes weapon or throws something instead. The exception is someone a shot or two from
+        // dead and not much further off than that: worth a try.
+        bool shot_worth = true;
+        if (weapon_sense && !holding_melee_only && wep_use.valid) {
+            bool finishing = (best_enemy_unit->object.shield_vitality <= 0.25f);
+            if (best_enemy_dist > wep_use.reach) {
+                shot_worth = finishing && best_enemy_dist < wep_use.reach * 1.5f;
+            } else if (best_enemy_dist > wep_use.full && wep_use.automatic && !finishing) {
+                if (now_tick >= brain.fire_pause_until_tick) {
+                    float duty = bot_weapon_effect(wep_use, best_enemy_dist);
+                    long burst = 10 + (long)(bot_rand() % 10u);
+                    long pause = (long)((float)burst * (1.0f - duty) / duty * (0.7f + 0.6f * bot_rand_float()));
+                    brain.fire_burst_until_tick = now_tick + burst;
+                    brain.fire_pause_until_tick = now_tick + burst + pause;
+                }
+                shot_worth = (now_tick < brain.fire_burst_until_tick);
+            }
+        }
+        // (How far off fights are on this map: what to have in hand between them.)
+        {
+            float d = clampf(best_enemy_dist, 1.0f, 40.0f);
+            brain.usual_fight_dist = (brain.usual_fight_dist <= 0.0f) ? d
+                : brain.usual_fight_dist + (d - brain.usual_fight_dist) * 0.004f;
+        }
         if (reaction_ready && !holding_melee_only && !primary_empty && !needs_reload && weapon_heat < 0.88f &&
-            aim_err < fire_cone && !ally_in_line_of_fire(best_enemy_dist))
+            aim_err < fire_cone && shot_worth && !ally_in_line_of_fire(best_enemy_dist))
         {
             // Fast trigger cycling: 5-on/1-off up close (max AR/SMG melt + instant BR/Magnum edge),
             // 3-on/1-off at range (max ROF on BR/Carbine/Sniper/Magnum + controlled bursts on autos).
@@ -6973,7 +7778,8 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         }
 
         // Scope in at long range with zoomable weapons when not taking heavy fire.
-        if (best_enemy_dist > 8.0f && !took_damage && can_zoom_wep && scoped_wep) {
+        // (With weapon sense: only past where the weapon reaches without the scope.)
+        if (best_enemy_dist > (weapon_sense ? wep_use.unscoped_reach : 8.0f) && !took_damage && can_zoom_wep && scoped_wep) {
             short z = unit_rotate_zoom_level(me->unit_index, -1);
             if (z >= 0)
                 desired_zoom = z;
@@ -6988,17 +7794,67 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             // Breaking off a fight: a grenade thrown back at whoever is following buys the time to get away.
             bool covering = (brain.cover_nade_pending && retreating && now_tick - brain.retreat_started_tick <= 45 &&
                 best_enemy_dist < 8.0f);
-            if (covering)
-                chance = skill.grenade_chance * 0.5f;
-            if (bot_rand_float() < chance) {
+            int why = 0;
+            real_point3d land = best_enemy_unit->object.position;
+            float throw_dist = best_enemy_dist;
+            if (covering) {
+                chance = skill.grenade_chance * (grenade_sense ? 0.25f : 0.5f);
+                why = 3;
+                if (grenade_sense) {
+                    // In front of whoever is following, where they will run into it, not behind them.
+                    const real_vector3d &ev = best_enemy_unit->object.linear_velocity;
+                    float ahead = clampf(best_enemy_dist / 8.0f, 0.4f, 1.0f);
+                    land.x += ev.i * ahead;
+                    land.y += ev.j * ahead;
+                    throw_dist = vec_dist(my_pos, land);
+                    if (throw_dist < 2.6f)
+                        chance = 0.0f;
+                }
+            } else if (grenade_sense) {
+                // A grenade when a grenade is the better answer, not as a habit. With the gun loaded and the
+                // enemy inside the range it does all it can at, shooting is the faster kill: no grenade. It is
+                // for someone the gun cannot do much to from here, for the moment the gun is empty, and for
+                // two or more standing together. Never at someone running at the bot: by the time it goes
+                // off they are past it. And it goes where they will be, not where they are.
+                const real_vector3d &ev = best_enemy_unit->object.linear_velocity;
+                const real_point3d &ep = best_enemy_unit->object.position;
+                float inv = 1.0f / (best_enemy_dist > 0.5f ? best_enemy_dist : 0.5f);
+                float closing = (ev.i * (my_pos.x - ep.x) + ev.j * (my_pos.y - ep.y)) * inv;
+                bool gun_empty = (primary_empty || needs_reload);
+                bool gun_good = (!gun_empty && wep_use.valid && best_enemy_dist <= wep_use.full);
+                chance = 0.0f;
+                if (enemies_visible_count >= 2 && enemies_near(ep, 2.6f) >= 2) {
+                    chance = skill.grenade_chance * 0.14f;
+                    why = 2;
+                } else if (gun_empty) {
+                    chance = skill.grenade_chance * 0.20f;
+                    why = 4;
+                } else if (!gun_good && best_enemy_dist > 4.0f) {
+                    chance = skill.grenade_chance * 0.035f;
+                    why = 5;
+                }
+                if (closing > 1.2f && best_enemy_dist < 8.5f)
+                    chance = 0.0f;
+                float ahead = clampf(best_enemy_dist / 10.0f, 0.3f, 1.0f);
+                land.x += ev.i * ahead;
+                land.y += ev.j * ahead;
+                throw_dist = vec_dist(my_pos, land);
+                if (throw_dist < 3.0f || throw_dist > 12.5f)
+                    chance = 0.0f;
+            }
+            if (chance > 0.0f && bot_rand_float() < chance) {
                 brain.cover_nade_pending = false;
                 // Verify no wall right in front of our face so we don't bounce a frag back at ourselves!
                 real_vector3d throw_check = { cosf(brain.yaw) * 1.4f, sinf(brain.yaw) * 1.4f, 0.0f };
                 if (!bot_ray_solid(my_eye, throw_check, me->unit_index, 0)) {
-                    brain.pitch = clampf(brain.pitch + best_enemy_dist * 0.030f, -1.15f, 1.15f);
+                    if (grenade_sense) {
+                        float lead = angle_diff(brain.yaw, atan2f(land.y - my_pos.y, land.x - my_pos.x));
+                        brain.yaw = wrap_yaw(brain.yaw + clampf(lead, -0.25f, 0.25f));
+                    }
+                    brain.pitch = clampf(brain.pitch + throw_dist * 0.030f, -1.15f, 1.15f);
                     flags |= (1UL << 28); // Throw grenade (event 56)
-                    brain.grenade_cooldown_tick = now_tick + 65;
-                    tele_event(now_tick, player_absolute_index, "nade", 0, (long)(best_enemy_dist * 100.0f));
+                    brain.grenade_cooldown_tick = now_tick + (grenade_sense ? 120 : 65);
+                    tele_event(now_tick, player_absolute_index, "nade", why, (long)(best_enemy_dist * 100.0f));
                 }
             }
         }
@@ -7030,14 +7886,34 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     }
 
     // Swap to secondary weapon if primary is completely empty (or needs reload mid-close-fight).
-    if ((primary_empty || (needs_reload && best_enemy_unit && best_enemy_dist < 4.5f)) &&
-        now_tick >= brain.swap_cooldown_tick)
-    {
-        short next_w = unit_weapon_next_index(me->unit_index, -1, cur_wslot, 1);
+    bool swap_now = (primary_empty || (needs_reload && best_enemy_unit && best_enemy_dist < 4.5f));
+    long swap_rest = 45;
+    if (weapon_sense && !swap_now && other_wslot >= 0 && other_has_shots && !in_vehicle && wep_use.valid && !wep_use.support) {
+        if (want_pickup && carried_count >= 2 && !best_enemy_unit) {
+            // About to trade one in for something better: the worse of the two is the one that goes.
+            swap_now = (other_value < held_value && vec_dist_2d(my_pos, pickup_pos) < 4.0f);
+        } else {
+            // Whichever of the two does more at this distance: in a fight, how far off the enemy is; between
+            // fights, how far off they have been on this map. Changing takes a second of not firing, so in a
+            // fight only for a clear gain and not in someone's face.
+            float d = best_enemy_unit ? best_enemy_dist : (brain.usual_fight_dist > 0.0f ? brain.usual_fight_dist : 7.0f);
+            float mine = bot_weapon_effect(wep_use, d) * wep_use.power;
+            float theirs = bot_weapon_effect(other_use, d) * other_use.power;
+            swap_now = (theirs > mine * (best_enemy_unit ? 1.6f : 1.25f) &&
+                (!best_enemy_unit || best_enemy_dist > 3.0f || mine < 0.1f));
+        }
+        swap_rest = 90;
+    }
+    if (swap_now && now_tick >= brain.swap_cooldown_tick) {
+        short next_w = (weapon_sense && other_wslot >= 0) ? other_wslot
+            : unit_weapon_next_index(me->unit_index, -1, cur_wslot, 1);
         if (next_w >= 0 && next_w != cur_wslot) {
             desired_weapons.weapon_indices[0] = (signed char)next_w;
             desired_weapons.weapon_indices[1] = -1;
-            brain.swap_cooldown_tick = now_tick + 45;
+            brain.swap_cooldown_tick = now_tick + swap_rest;
+            if (swap_rest == 90)
+                tele_event(now_tick, player_absolute_index, "swap",
+                    (long)((best_enemy_unit ? best_enemy_dist : brain.usual_fight_dist) * 100.0f), other_def_index & 0xFFFF);
         }
     }
 
@@ -7054,8 +7930,10 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         action->action_context.melee_target_unit = best_enemy_unit_index;
     }
     // (Only when what the action button would do is take a weapon: next to a vehicle it would climb in.)
+    // (And, trading one in, only once the worse of the two is the one in hand.)
     if (want_pickup && !in_vehicle && action->action_context.interaction.object_index != NONE &&
         now_tick >= brain.pickup_cooldown_tick &&
+        (!weapon_sense || carried_count < 2 || primary_empty || held_value <= other_value) &&
         object_try_and_get_unsafe_and_verify_type(action->action_context.interaction.object_index, _object_mask_weapon))
     {
         button_flags |= (1 << 1); // Hold Action to swap/pick up nearby weapon
@@ -7083,14 +7961,17 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             int near_node = nav_find_nearest(my_pos);
             long vantage = (near_node >= 0 && vec_dist(my_pos, g_nav.nodes[near_node].pos) < 3.0f)
                 ? (long)(g_nav.nodes[near_node].vantage * 100.0f) : -999;
-            char line[224];
+            char line[288];
             csnzprintf(line, sizeof(line),
-                "botsim S t=%ld p=%ld x=%ld y=%ld z=%ld sh=%ld m=%s tg=%ld vis=%d v=%ld d=%ld f=%d br=%d w=%d\n",
+                "botsim S t=%ld p=%ld x=%ld y=%ld z=%ld sh=%ld m=%s tg=%ld vis=%d v=%ld d=%ld f=%d br=%d w=%d ed=%ld rz=%d wd=%ld\n",
                 now_tick, player_absolute_index, (long)(my_pos.x * 100.0f), (long)(my_pos.y * 100.0f),
                 (long)(my_pos.z * 100.0f), (long)(cur_shield * 100.0f), k_bot_mode_names[brain.mode],
                 best_enemy_handle != NONE ? (best_enemy_handle & 0xFFFF) : -1L, enemies_visible_count, vantage,
                 (long)(brain.tele_distance * 100.0f), primary_trigger > 0.0f ? 1 : 0, move_branch,
-                holding_melee_only ? 2 : (scoped_wep ? 1 : 0));
+                holding_melee_only ? 2 : (scoped_wep ? 1 : 0),
+                best_enemy_unit ? (long)(best_enemy_dist * 100.0f) : -1L,
+                !best_enemy_unit ? 0 : (best_enemy_dist <= wep_use.full ? 1 : (best_enemy_dist <= wep_use.reach ? 2 : 3)),
+                primary_def_index != NONE ? (primary_def_index & 0xFFFF) : -1L);
             port_write_error(line);
             brain.tele_distance = 0.0f;
         }
