@@ -302,7 +302,12 @@ static __forceinline bool multiplayer_game_hopper_game_entry_excluded(const s_ho
       break;
     }
   }
+#if !defined(_XBOX) || defined(__clang__)
+  // A map that is not in the table has no bit at all. (The console's shift by -1 gives 0; a PC's gives the top bit.)
+  if (map_index != -1 && ((1u << map_index) & map_mask))
+#else
   if ((1u << map_index) & map_mask)
+#endif
     in_mask = true;
   if (!in_mask)
     excluded = true;
@@ -425,6 +430,30 @@ bool multiplayer_game_hoppers_pick_random_game_collection(long player_count, lon
   }
   return result;
 }
+
+#if !defined(_XBOX) || defined(__clang__)
+// One bit per map table entry: the maps this machine has that the current playlist has a game on, counting only games
+// that can fill all four choices (not marked "optional"). The picker above can pick for a group whose machines all
+// share one of these.
+extern "C" unsigned long port_multiplayer_game_hopper_playable_content_mask(void)
+{
+  unsigned long mask = 0;
+  const s_hopper_game_set *game_set = &hopper_update_globals().game_set.decoded;
+  for (long index = 0; index < game_set->count; ++index) {
+    const s_hopper_game_entry *entry = &game_set->entries[index];
+    s_datum level;
+    if (entry->optional || !multiplayer_game_hopper_level_exists(entry->map_id, &level))
+      continue;
+    for (long map_index = 0; map_index < 32; ++map_index) {
+      if (g_network_configuration.map_table[map_index].map_id == entry->map_id) {
+        mask |= 1ul << map_index;
+        break;
+      }
+    }
+  }
+  return mask;
+}
+#endif
 // @address 0x57b530 ?multiplayer_game_hopper_build_calculated_stats@@YAXPBUs_queried_player_global_statistics@@PBUs_queried_player_hopper_statistics@@PAUs_calculated_player_statistics@@@Z
 void multiplayer_game_hopper_build_calculated_stats(const s_queried_player_global_statistics *global_statistics,
     const s_queried_player_hopper_statistics *hopper_statistics, s_calculated_player_statistics *calculated_statistics)
@@ -1163,6 +1192,27 @@ void multiplayer_game_hopper_get_players_status(const c_hopper_configuration *ho
     // match: 0x57e0f0: pointer __restrict qualifier prevents alias reload
     const c_network_session_membership *session_membership, multiplayer_hopper_check *__restrict check)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    // On the console a player needed every map a playlist marks as required, and nearly every playlist marks its
+    // downloadable maps that way. Here those maps are an optional extra, and a group only ever gets a game on a map
+    // all of its machines have, so that rule would shut players without them out of playlists they can play on the
+    // disc maps. A player is turned away only when the playlist has no game at all on a map they have (the picker
+    // needs at least one game that is not marked "optional" to fill its four choices).
+    unsigned long playable_content_mask = 0;
+    if (network_session_matchmaking_composition_session_state_valid() == 2)
+    {
+        const s_hopper_game_set *game_set = &hopper_update_globals().game_set.decoded;
+        for (long game_index = 0; game_index < game_set->count; game_index++)
+        {
+            if (!game_set->entries[game_index].optional)
+            {
+                long content_index = multiplayer_game_hopper_status_content_index(game_set->entries[game_index].map_id);
+                if (content_index != -1)
+                    playable_content_mask |= 1 << content_index;
+            }
+        }
+    }
+#else
     unsigned long required_content_mask = 0;
     if (network_session_matchmaking_composition_session_state_valid() == 2)
     {
@@ -1177,6 +1227,7 @@ void multiplayer_game_hopper_get_players_status(const c_hopper_configuration *ho
             }
         }
     }
+#endif
     memset(check, 0, sizeof(*check));
     long player_index = session_membership->get_first_player();
     if (player_index != -1)
@@ -1213,8 +1264,13 @@ void multiplayer_game_hopper_get_players_status(const c_hopper_configuration *ho
                 check->hopper_error = _session_game_start_error_player_missing_files;
             if (peer->properties.hopper_error != 0 && (check->hopper_error == 0 || peer->properties.hopper_error < check->hopper_error))
                 check->hopper_error = peer->properties.hopper_error;
+#if !defined(_XBOX) || defined(__clang__)
+            if (playable_content_mask == 0 || (peer->properties.map_content_mask & playable_content_mask) != 0)
+                check->content |= player_mask;
+#else
             if ((peer->properties.map_content_mask & required_content_mask) == required_content_mask)
                 check->content |= player_mask;
+#endif
             if (hopper_regions == -1)
                 check->valid_players |= player_mask;
             else

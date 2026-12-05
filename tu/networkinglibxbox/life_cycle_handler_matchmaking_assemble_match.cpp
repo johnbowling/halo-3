@@ -337,6 +337,53 @@ bool c_life_cycle_state_handler_matchmaking_assemble_match::pick_games()
     return picked;
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" unsigned long port_multiplayer_game_hopper_playable_content_mask(void);
+extern "C" void port_write_error(const char *text);
+extern "C" bool port_is_virtual_bot_address(const void *secure_address);
+
+// No game could be picked for the group: its machines have no map of this playlist in common. That is one machine
+// without the playlist's maps (a player on a version from before the downloadable maps counted, who is not turned
+// away at the start of the search) among others who have them. Rather than break the whole group up, which only
+// lets the same machine join again, the host asks the machines that share none of its playable maps to leave, the
+// way it does to balance teams. Returns their peers; 0 when that would not help (the host has no map to play on) or
+// cannot be done (one of them is in the host's own party, which does not leave its own group).
+static unsigned long assemble_match_peers_without_a_shared_map(c_network_session *group, c_network_session *squad)
+{
+    c_network_session_membership *membership = group->get_session_membership_for_update();
+    c_network_session_membership *squad_membership = squad->get_session_membership_for_update();
+    long host_peer = membership->host_peer_index();
+    unsigned long shared = port_multiplayer_game_hopper_playable_content_mask();
+    unsigned long evict_mask = 0;
+    if (host_peer == -1)
+        return 0;
+    shared &= (unsigned long)membership->get_peer(host_peer)->properties.map_content_mask;
+    if (shared == 0)
+        return 0;
+    for (long peer = membership->get_first_peer(); peer != -1; peer = membership->get_next_peer(peer))
+    {
+        unsigned long theirs = (unsigned long)membership->get_peer(peer)->properties.map_content_mask;
+        // (a built-in bot is played by the host, with the host's maps, and has no party that could leave)
+        if (peer == host_peer || port_is_virtual_bot_address(&membership->get_peer(peer)->secure_address))
+            continue;
+        if ((shared & theirs) != 0)
+        {
+            shared &= theirs;
+            continue;
+        }
+        for (long squad_peer = squad_membership->get_first_peer(); squad_peer != -1;
+             squad_peer = squad_membership->get_next_peer(squad_peer))
+        {
+            if (transport_secure_address_compare(&membership->get_peer(peer)->secure_address,
+                    squad_membership->get_peer_address(squad_peer)))
+                return 0;
+        }
+        evict_mask |= 1ul << peer;
+    }
+    return evict_mask;
+}
+#endif
+
 // @address 0x3e6510 ?update@c_life_cycle_state_handler_matchmaking_assemble_match@@UAAXXZ
 void c_life_cycle_state_handler_matchmaking_assemble_match::update()
 {
@@ -400,10 +447,33 @@ void c_life_cycle_state_handler_matchmaking_assemble_match::update()
                         if (!(m_flag_bits.test(3)) && ready_to_lockdown())
                         {
                             assemble_match_set_join_mode(4);
+#if !defined(_XBOX) || defined(__clang__)
                             if (!pick_games())
-                                PORT_NOTE_DISBAND("assemble match") this->disband_group_session();
+                            {
+                                unsigned long peer_mask = assemble_match_peers_without_a_shared_map(group,
+                                    manager->get_active_squad_session());
+                                if (peer_mask != 0)
+                                {
+                                    ((c_generic_network_session_parameter<e_campaign_difficulty_level> *)&group
+                                            ->get_session_parameters()->m_parameters.matchmaking_assembly_peer_evict_mask)
+                                        ->set((const e_campaign_difficulty_level *)&peer_mask);
+                                    m_flag_bits.set(5, true);
+                                    char text[160];
+                                    csnzprintf(text, sizeof(text), "port: matchmaking: no map in common; machines without "
+                                        "this playlist's maps asked to leave the group (peers %08lx)\n", peer_mask);
+                                    port_write_error(text);
+                                }
+                                else
+                                    PORT_NOTE_DISBAND("assemble match") this->disband_group_session();
+                            }
                             else
                                 m_flag_bits.set(3, true);
+#else
+                            if (!pick_games())
+                                this->disband_group_session();
+                            else
+                                m_flag_bits.set(3, true);
+#endif
                         }
                         if (m_flag_bits.test(3))
                         {

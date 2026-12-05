@@ -1393,6 +1393,31 @@ static void apply_pc_broadband_network_configuration(s_network_configuration *co
         config->peer_join_secure_connection_timeout = receive_grace_msec;
     if (config->channel_configuration.establishment_timeout < receive_grace_msec)
         config->channel_configuration.establishment_timeout = receive_grace_msec;
+
+    // The map table says which maps Matchmaking knows about: each machine reports the maps it has as one bit per
+    // table entry, and a playlist's game is only eligible when its map is in the table and every machine in the group
+    // has it. The table built in here and the one the server sends list the disc maps only, so no game on a
+    // downloadable map could ever be picked: playlists played only on those (Grifball, the Mythic and DLC lists)
+    // gathered a full group, found no game to play, broke the group up and searched again, for ever.
+    // The downloadable maps are added after whatever is there, always in this order, so every machine gives a map
+    // the same bit. A table that already lists one keeps its own entry for it.
+    static const long k_downloadable_map_ids[] = {
+        410, 440, 470, 480, 490, 500, 520, 580, 590, 600, 720, 730, 740,
+    };
+    for (long i = 0; i < (long)(sizeof(k_downloadable_map_ids) / sizeof(k_downloadable_map_ids[0])); ++i) {
+        long free_index = -1;
+        bool listed = false;
+        for (long index = 0; index < 32 && !listed; ++index) {
+            if (config->map_table[index].map_id == k_downloadable_map_ids[i])
+                listed = true;
+            else if (config->map_table[index].map_id == -1 && free_index == -1)
+                free_index = index;
+        }
+        if (!listed && free_index != -1) {
+            config->map_table[free_index].map_id = k_downloadable_map_ids[i];
+            config->map_table[free_index].map_status = 0;
+        }
+    }
 #endif
     config->observer.simulation_packet_rate = 30.0f;
     config->observer.stream_minimum_bandwidth_bps = 0x4000;
