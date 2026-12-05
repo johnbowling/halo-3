@@ -95,6 +95,8 @@ extern __declspec(thread) chud_scripting_globals_tls *g_chud_scripting_globals;
 #include "scenario/scenario_tag.h"
 #include "scenario/scenario_player_starting_location.h"
 #include "simulation/player_action.h"
+#include "game/aim_assist.h"
+#include "camera/first_person_camera.h"
 #include "networking/transport/transport_security.h"
 #include "networking/session/network_session_peer_state_types.h"
 #include "networking/session/network_session_membership.h"
@@ -1112,6 +1114,10 @@ struct s_bot_brain {
     long gandhi_crouch_until_tick;
     long grenade_cooldown_tick;
     long melee_cooldown_tick;
+    long melee_since_tick;        // when the enemy came into what the bot takes for striking distance (0: not)
+    long melee_seen_tick;         // the last tick they were in it
+    long melee_press_tick;        // when the hand gets there
+    float melee_judge;            // how the bot reads striking distance this time (1 = exactly)
     long reload_cooldown_tick;
     long swap_cooldown_tick;
     long pickup_cooldown_tick;
@@ -3874,6 +3880,8 @@ enum {
     _bot_ab_routes = 64,      // routes bent by danger, teammates' plans and mood (off: always the shortest way)
     _bot_ab_weapon_sense = 128, // firing only where the weapon is good, holding the better of two, going for better ones
     _bot_ab_grenade_sense = 256, // grenades only where a grenade is the better answer
+    _bot_ab_melee_sense = 512, // melee by a player's rules: the game's own lunge reach, a person's timing and misjudging
+    _bot_ab_aim_assist = 1024, // the game's aim assist, as every player has it (off: shots fly dead straight)
 };
 
 static int bot_sim_ab_mask(void)
@@ -3914,6 +3922,46 @@ struct s_bot_hazard {
 static s_bot_hazard g_hazards[BOT_MAX_HAZARDS];
 static int g_hazard_count;
 static long g_hazard_tick = -1;
+
+// Simulation log: what else is alive on the map besides the players (a map's own creatures and empty vehicles),
+// once a minute. For finding out what a map has that the bots or the game's aiming might take for an enemy.
+static long g_strangers_slot = -1;
+static void sim_log_strangers(long now_tick)
+{
+    if (now_tick / 1800 == g_strangers_slot)
+        return;
+    g_strangers_slot = now_tick / 1800;
+    s_data_array *objs = tls_object_header_data();
+    if (!objs || !objs->data)
+        return;
+    long limit = objs->first_unallocated;
+    if (limit > 2048) limit = 2048;
+    int lines = 0;
+    for (long i = 0; i < limit && lines < 48; i++) {
+        const s_object_header *hdr = (const s_object_header *)((const unsigned char *)objs->data + i * objs->size);
+        if (!hdr || hdr->identifier == 0 || !hdr->datum)
+            continue;
+        if (hdr->object_type != _object_type_biped && hdr->object_type != _object_type_vehicle &&
+            hdr->object_type != _object_type_creature)
+            continue;
+        const object_datum *obj = (const object_datum *)hdr->datum;
+        long team = -9, owner = -9;
+        if (hdr->object_type != _object_type_creature) {
+            const unit_datum *u = (const unit_datum *)hdr->datum;
+            team = (long)u->unit.team;
+            owner = u->unit.player_index;
+            if (owner != NONE)
+                continue;
+        }
+        char line[200];
+        csnzprintf(line, sizeof(line), "botsim O t=%ld type=%d def=%ld team=%ld x=%ld y=%ld z=%ld r=%ld parent=%ld\n",
+            now_tick, (int)hdr->object_type, obj->definition_index & 0xFFFF, team, (long)(obj->position.x * 100.0f),
+            (long)(obj->position.y * 100.0f), (long)(obj->position.z * 100.0f), (long)(obj->bounding_radius * 100.0f),
+            obj->parent_object_index == NONE ? -1L : (obj->parent_object_index & 0xFFFF));
+        port_write_error(line);
+        lines++;
+    }
+}
 
 // Finds the live explosives on the map, once per tick for all bots: projectiles that are slow enough to get away
 // from (a thrown or resting grenade, not a rocket in flight) and whose tag gives them a danger radius, which is
@@ -5115,6 +5163,55 @@ extern "C" void port_bot_record_tick(const void *actions, unsigned long valid_ma
     rec_tick((const player_action *)actions, valid_mask, authority);
 }
 
+// The game's own aim assist, for a bot. Every player's shots are drawn a little toward an enemy the crosshair is
+// near enough to (a few degrees, by weapon, inside the weapon's range): the game works it out for each person from
+// where they are aiming and sends it along with their buttons. A bot's input had nothing there, so its shots flew
+// dead straight where anyone else's would have been bent onto the target, and a bot that was aiming as well as a
+// player hit a good deal less. This fills it in the way the game does for a player (aim_assist_compute_control),
+// and only ever for an enemy player: a map's own creatures, which the game counts as enemies too, are left alone.
+bool aim_assist_compute(const aim_assist_parameters *parameters, const real_point3d *point, const real_vector3d *direction,
+    long object_index, e_game_team team, long flag, s_aim_assist_target *target);
+bool unit_get_aim_assist_parameters(long unit_index, c_flags<e_aim_assist_flags, unsigned char, 2> flags,
+    short zoom_level, aim_assist_parameters *parameters);
+
+static void bot_aim_assist(long player_index, const player_datum *me, const real_euler_angles2d *facing, short zoom_level,
+    long enemy_unit_index, s_aim_assist_targeting_result *out)
+{
+    aim_assist_targeting_clear(out);
+    long aiming_unit = unit_get_aiming_unit_index(me->unit_index);
+    if (aiming_unit == NONE || enemy_unit_index == NONE)
+        return;
+    c_flags<e_aim_assist_flags, unsigned char, 2> flags;
+    flags.clear();
+    flags.set(_aim_assist_multiplayer_bit, true);
+    aim_assist_parameters parameters;
+    if (!unit_get_aim_assist_parameters(aiming_unit, flags, zoom_level, &parameters))
+        return;
+    real_vector3d aiming;
+    player_build_aiming_vector_from_facing(player_index, facing, &aiming);
+    real_point3d camera;
+    real_vector3d camera_forward;
+    first_person_camera_deterministic(me->unit_index, &camera, &camera_forward);
+    float along = ((parameters.position.x - camera.x) * aiming.i + (parameters.position.y - camera.y) * aiming.j +
+        (parameters.position.z - camera.z) * aiming.k) * 0.9f;
+    real_point3d aim_point = { camera.x + aiming.i * along, camera.y + aiming.j * along, camera.z + aiming.k * along };
+    long source = object_accepted_local_physics_object_get(object_get_root_object(aiming_unit));
+    s_aim_assist_target target;
+    if (!aim_assist_compute(&parameters, &aim_point, &aiming, source, (e_game_team)unit_ignore_object_index_get(me->unit_index),
+            (long)me->configuration.host.team_index, &target))
+        return;
+    if (target.friendly || (target.primary_score <= 0.0f && target.secondary_score <= 0.0f))
+        return;
+    const unit_datum *aimed = (const unit_datum *)object_try_and_get_unsafe_and_verify_type(target.object_index, _object_mask_unit);
+    if (!aimed || (target.object_index != enemy_unit_index && aimed->unit.player_index == NONE))
+        return;
+    out->primary_autoaim_level = target.primary_score;
+    out->secondary_autoaim_level = target.secondary_score;
+    out->target_object_index = target.object_index;
+    out->model_target = target.model_target;
+    out->target_player_index = aimed->unit.player_index;
+}
+
 extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *out_player_action)
 {
     if (player_absolute_index < 0 || player_absolute_index >= 16 || !out_player_action)
@@ -5291,6 +5388,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     // The same weapon and the other one carried, as figures to decide with (see bot_weapon_use).
     bool weapon_sense = !bot_ab_off(player_absolute_index, _bot_ab_weapon_sense);
     bool grenade_sense = !bot_ab_off(player_absolute_index, _bot_ab_grenade_sense);
+    bool melee_sense = !bot_ab_off(player_absolute_index, _bot_ab_melee_sense);
     s_bot_weapon_use wep_use, other_use;
     bot_weapon_use(primary_def_index, holding_melee_only, &wep_use);
     short other_wslot = -1;
@@ -7709,6 +7807,10 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         return false;
     };
 
+    // What the game says is in reach for this player (a weapon to take, a seat, someone to lunge at): the same
+    // reading a person's button presses get.
+    player_find_action_context(my_player_index, &action->action_context);
+
     if (best_enemy_unit) {
         // How far the crosshair is from where the bot is trying to put it. Until the bot has reacted to this
         // enemy it is not aiming at them at all.
@@ -7717,7 +7819,45 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             : 9.0f;
 
         // Melee / Sword lunge / Classic Halo 3 Shot-Melee Beatdown!
-        if (holding_melee_only && best_enemy_dist < 1.45f && aim_err < 0.45f) {
+        if (melee_sense) {
+            // By a player's rules. The lunge is the game's to give: it carries a player onto someone within about
+            // a world unit and roughly in front, and the bot gets it on those terms or swings at the air. What
+            // the bot decides is when to press, the way a person does: on its own reading of the distance, a
+            // little long or short each time someone comes close, and a moment after seeing them inside it,
+            // not on the tick they cross the line.
+            if (brain.melee_judge <= 0.0f)
+                brain.melee_judge = 1.0f;
+            float strike = (holding_melee_only ? 1.45f : 1.05f) * brain.melee_judge;
+            bool gun_out = (primary_empty || needs_reload);
+            // A hit that kills (their shield mostly gone), a gun with nothing in it, or a scrap at arm's length.
+            bool want = holding_melee_only || gun_out || best_enemy_unit->object.shield_vitality <= 0.40f ||
+                best_enemy_dist < 0.75f;
+            if (want && best_enemy_dist < strike && aim_err < 0.40f) {
+                if (brain.melee_since_tick == 0) {
+                    brain.melee_since_tick = now_tick;
+                    brain.melee_press_tick = now_tick + skill.reaction_ticks / 2 + (long)(bot_rand() % 5u);
+                }
+                brain.melee_seen_tick = now_tick;
+                if (now_tick >= brain.melee_press_tick && now_tick >= brain.melee_cooldown_tick) {
+                    if (holding_melee_only) {
+                        flags |= (1UL << 6);
+                        primary_trigger = 1.0f;
+                        brain.melee_cooldown_tick = now_tick + 14 + (long)(bot_rand() % 6u);
+                    } else {
+                        flags |= (1UL << 5);
+                        brain.melee_cooldown_tick = now_tick + 22 + (long)(bot_rand() % 8u);
+                    }
+                    brain.melee_press_tick = brain.melee_cooldown_tick + (long)(bot_rand() % 4u);
+                    tele_event(now_tick, player_absolute_index, "melee", (long)(best_enemy_dist * 100.0f),
+                        action->action_context.melee_target_unit == best_enemy_unit_index ? 1 : 2);
+                }
+            } else if (brain.melee_since_tick != 0 && now_tick - brain.melee_seen_tick > 15) {
+                // They got away, or it is over: the next time is judged afresh. The better the player, the
+                // nearer the mark.
+                brain.melee_since_tick = 0;
+                brain.melee_judge = 1.0f + bot_rand_signed() * (0.22f - 0.03f * (float)brain.skill_tier);
+            }
+        } else if (holding_melee_only && best_enemy_dist < 1.45f && aim_err < 0.45f) {
             if (now_tick >= brain.melee_cooldown_tick) {
                 flags |= (1UL << 6); // Right-trigger melee / sword lunge
                 primary_trigger = 1.0f;
@@ -7922,9 +8062,8 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     if (in_vehicle && (now_tick % 15) == 0)
         button_flags |= (1 << 1);
 
-    // Populate action_context (allows weapon pickup / vehicle interaction / melee lunge cleanly).
-    player_find_action_context(my_player_index, &action->action_context);
-    if ((flags & ((1UL << 5) | (1UL << 6))) != 0 && best_enemy_unit_index != NONE &&
+    // (Without melee sense: a lunge at whoever the bot is fighting, whatever the game made of the distance.)
+    if (!melee_sense && (flags & ((1UL << 5) | (1UL << 6))) != 0 && best_enemy_unit_index != NONE &&
         action->action_context.melee_target_unit == NONE)
     {
         action->action_context.melee_target_unit = best_enemy_unit_index;
@@ -7952,6 +8091,15 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     if (desired_zoom < -1) desired_zoom = -1;
     if (desired_zoom > 2) desired_zoom = 2;
 
+    // The game's aim assist on whoever the bot is fighting, as a player aiming there would have it.
+    if (best_enemy_unit && reaction_ready && !in_vehicle && !bot_ab_off(player_absolute_index, _bot_ab_aim_assist)) {
+        real_euler_angles2d facing;
+        facing.yaw = brain.yaw;
+        facing.pitch = brain.pitch;
+        bot_aim_assist(my_player_index, me, &facing, (short)my_unit->unit.zoom_level, best_enemy_unit_index,
+            &action->aim_assist);
+    }
+
     // ---- 7. Simulation log: where this bot is and what it is doing, once a second ----
     if (bot_sim_enabled()) {
         brain.tele_distance += vec_dist_2d(my_pos, brain.tele_last_pos);
@@ -7963,7 +8111,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 ? (long)(g_nav.nodes[near_node].vantage * 100.0f) : -999;
             char line[288];
             csnzprintf(line, sizeof(line),
-                "botsim S t=%ld p=%ld x=%ld y=%ld z=%ld sh=%ld m=%s tg=%ld vis=%d v=%ld d=%ld f=%d br=%d w=%d ed=%ld rz=%d wd=%ld\n",
+                "botsim S t=%ld p=%ld x=%ld y=%ld z=%ld sh=%ld m=%s tg=%ld vis=%d v=%ld d=%ld f=%d br=%d w=%d ed=%ld rz=%d wd=%ld pi=%ld aa=%ld\n",
                 now_tick, player_absolute_index, (long)(my_pos.x * 100.0f), (long)(my_pos.y * 100.0f),
                 (long)(my_pos.z * 100.0f), (long)(cur_shield * 100.0f), k_bot_mode_names[brain.mode],
                 best_enemy_handle != NONE ? (best_enemy_handle & 0xFFFF) : -1L, enemies_visible_count, vantage,
@@ -7971,9 +8119,11 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 holding_melee_only ? 2 : (scoped_wep ? 1 : 0),
                 best_enemy_unit ? (long)(best_enemy_dist * 100.0f) : -1L,
                 !best_enemy_unit ? 0 : (best_enemy_dist <= wep_use.full ? 1 : (best_enemy_dist <= wep_use.reach ? 2 : 3)),
-                primary_def_index != NONE ? (primary_def_index & 0xFFFF) : -1L);
+                primary_def_index != NONE ? (primary_def_index & 0xFFFF) : -1L, (long)(brain.pitch * 100.0f),
+                action->aim_assist.target_object_index != NONE ? (long)(action->aim_assist.primary_autoaim_level * 100.0f) : -1L);
             port_write_error(line);
             brain.tele_distance = 0.0f;
+            sim_log_strangers(now_tick);
         }
     }
 

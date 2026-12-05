@@ -15,6 +15,7 @@ the player's input and state every tick, every other player ten times a second, 
 import glob
 import math
 import os
+import bisect
 import struct
 import sys
 
@@ -350,13 +351,64 @@ def analyse(matches):
     out.append(("  killer's distance", quart(died_dist)))
     out.append(("  from behind / outnumbered", "%s / %s" % (share(died_behind, died_known), share(died_crowd, died_known))))
     out.append(("  killer's weapon", ", ".join("%s %d" % kv for kv in sorted(died_by.items(), key=lambda kv: -kv[1])[:6])))
+    out.append(("AT ARM'S LENGTH", ""))
+    won = lost = neither = presses = short = 0
+    for m in matches:
+        w, l, n, p, sh = close_quarters(m)
+        won, lost, neither, presses, short = won + w, lost + l, neither + n, presses + p, short + sh
+    out.append(("a bot within 1.3", "you came out on top %d times, the bot %d, neither %d" % (won, lost, neither)))
+    out.append(("melee near an enemy", "%d presses, %s with the enemy out of lunge reach" % (presses, share(short, presses))))
     out.append(("BOTS IN THESE MATCHES", ""))
-    out.append(("fires at (quartiles)", quart(bot_fire) + " world units"))
-    out.append(("zoomed, firing past 8", share(bot_zoomed, bot_scoped)))
+    out.append(("bots fire at (quartiles)", quart(bot_fire) + " world units"))
+    out.append(("bots zoomed, firing past 8", share(bot_zoomed, bot_scoped)))
     out.append(("crouched when firing", share(bot_fire_crouched, bot_fire_ticks)))
     out.append(("kills a match", "best bot %s, typical bot %s" %
                 (", ".join("%d" % k for k in bot_best), ", ".join("%d" % k for k in bot_typical))))
     return out
+
+
+def close_quarters(m):
+    """Who comes out of it when a bot gets within arm's length of the player (1.3 world units, same floor):
+    the player has a kill and no death two seconds on, or a death and no kill. And the player's melee presses
+    with an enemy within 3: how many came with them further off than the game's lunge reaches (1.05)."""
+    def flat(a, b):
+        return math.hypot(a[0] - b[0], a[1] - b[1])
+    stamps = sorted(m.worlds)
+    def others_at(t):
+        i = bisect.bisect_right(stamps, t) - 1
+        return m.worlds[stamps[i]] if i >= 0 and t - stamps[i] <= 6 else []
+    deaths = [e["tick"] for e in m.events if e["kind"] == 2]
+    won = lost = neither = presses = short = 0
+    last_meet, prev_flags = -999, 0
+    kills_later = {}
+    for s in m.selfs:
+        kills_later[s["tick"]] = s["kills"]
+    ticks = [s["tick"] for s in m.selfs]
+    for s in m.selfs:
+        t = s["tick"]
+        on_foot = not (s["state"] & 2)
+        foes = [o for o in others_at(t) if o["state"] & O_ENEMY] if on_foot else []
+        if (s["flags"] & F_MELEE) and not (prev_flags & F_MELEE) and foes:
+            d = min(flat(o["pos"], s["pos"]) for o in foes)
+            if d < 3.0:
+                presses += 1
+                short += d > 1.05
+        prev_flags = s["flags"]
+        if not foes or t - last_meet < 90:
+            continue
+        if not any(flat(o["pos"], s["pos"]) < 1.3 and abs(o["pos"][2] - s["pos"][2]) < 0.8 for o in foes):
+            continue
+        last_meet = t
+        died = any(0 <= d - t <= 60 for d in deaths)
+        j = bisect.bisect_right(ticks, t + 60) - 1
+        got = m.selfs[j]["kills"] > s["kills"]
+        if got and not died:
+            won += 1
+        elif died and not got:
+            lost += 1
+        else:
+            neither += 1
+    return won, lost, neither, presses, short
 
 
 def facing_angle(pos, yaw, pitch, target):
