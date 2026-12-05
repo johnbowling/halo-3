@@ -64,6 +64,7 @@ static const char *const k_anisotropies[] = { "0", "4", "8", "16", 0 };
 static const char *const k_shadow_resolutions[] = { "512", "1024", "2048", 0 };
 static const char *const k_bot_backfill_modes[] = { "normal", "delay", "off", 0 };
 static const char *const k_kbm_presets[] = { "modern", "classic", 0 }; // port_kbm_preset's order
+static const char *const k_controller_aimings[] = { "original", "modern", 0 };
 
 typedef struct {
     int section;
@@ -152,6 +153,10 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "right mouse button, zoom on the middle one); a binding left out below takes this preset's" },
     { k_section_input, "vibration", "HALO3_VIBRATION", k_kind_number, 1, 0, 100, 0, "100",
       "controller vibration (rumble) strength in percent: 0 (off) to 100 (as the game asks)" },
+    { k_section_input, "controller_aiming", "HALO3_CONTROLLER_AIMING", k_kind_choice, 1, 0, 0, k_controller_aimings,
+      "original",
+      "how a controller's look stick turns the view: original (Halo 3's own) or modern (a small round\n"
+      "dead zone, even diagonals, turn acceleration only with the stick pushed right over)" },
 #define CONFIG_BINDING_ROW(id, key, label, modern, classic) \
     { k_section_bindings, key, "", k_kind_binding, 1, 0, 0, 0, modern, "" },
     PORT_KBM_ACTIONS(CONFIG_BINDING_ROW)
@@ -1526,6 +1531,15 @@ PORT_MS_ABI unsigned int port_config_mic_device(char *out, unsigned int capacity
 int port_config_raw_mouse(void) { return flag_now(PORT_SETTING_RAW_MOUSE, 1); }
 int port_config_invert_mouse_y(void) { return flag_now(PORT_SETTING_INVERT_MOUSE_Y, 0); }
 int port_config_crouch_hold(void) { return flag_now(PORT_SETTING_CROUCH_HOLD, 1); }
+
+int port_config_controller_aiming(void)
+{
+    char value[PORT_CONFIG_VALUE];
+    config_lock();
+    current(PORT_SETTING_CONTROLLER_AIMING, value);
+    config_unlock();
+    return same(value, "modern") ? 1 : 0;
+}
 
 static float decimal_now(int setting, unsigned long fallback)
 {

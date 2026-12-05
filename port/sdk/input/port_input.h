@@ -37,7 +37,8 @@
 // On X11 (and XWayland) the counts are XInput2 raw motion, on Windows Raw Input's (WM_INPUT) (unaccelerated, unclamped
 // by the window or screen edge), with the pointer hidden and confined to the window while it has focus; without them
 // the counts are the pointer's own motion with the pointer re-centred. Gamepad sticks are unchanged in every frame the
-// mouse did not move (in a frame it moved, the mouse's turn replaces the stick's); while the mouse aims
+// mouse did not move (in a frame it moved, the mouse's turn replaces a look stick at rest; a look stick that is pushed
+// keeps the turn, and the mouse's motion is dropped); while the mouse aims
 // (port_input_mouse_aiming) the game leaves out its aim-assist magnetism. crouch_hold (default 1) makes Crouch a hold;
 // 0 a toggle (a press crouches, the next stands; a jump or a new life stands too).
 //
@@ -117,12 +118,21 @@ PORT_MS_ABI int port_input_mouse_raw(void);
 PORT_MS_ABI void port_input_mouse_raw_motion(double dx, double dy);
 // Raw mouse look for controller `user` (the keyboard and mouse are controller 0's): the angles the mouse turned since
 // the last call (consumed), in radians, right and up positive ([input] invert_mouse_y applied). Returns 0, with both
-// zero, when raw mouse look is off, there is no keyboard, or the mouse did not move.
-PORT_MS_ABI int port_input_mouse_look(unsigned int user, float *right_radians, float *up_radians);
+// zero, when raw mouse look is off, there is no keyboard, or the mouse did not move. `stick_looking`: the controller's
+// look stick is out of its dead zone this poll; its player aims with it, so the mouse's motion is dropped (returns 0).
+PORT_MS_ABI int port_input_mouse_look(unsigned int user, int stick_looking, float *right_radians, float *up_radians);
 // Whether the mouse is controller `user`'s aiming device now: raw mouse look is on and the mouse turned in the last
 // 500 ms. The game leaves out the aim-assist magnetism (the slow-down and pull over a target) then, so mouse aim stays
-// linear; the sticks keep it otherwise.
+// linear; the sticks keep it otherwise. When the last input was a controller's, a turn counts only once the mouse has
+// really moved (8 counts one way in one movement): a nudged or twitching mouse does not take a controller player's
+// aim assist away.
 PORT_MS_ABI int port_input_mouse_aiming(unsigned int user);
+// Controller Aiming ([input] controller_aiming, HALO3_CONTROLLER_AIMING; live, the Start Menu's Settings > Gameplay /
+// HUD): 0 Original, Halo 3's own stick response; 1 Modern, every controller's look stick read as one direction and
+// distance (modern_stick.h: a small round dead zone), with the response curve and the turn acceleration taken from
+// how far the stick is pushed, not from each axis on its own (tu/blamlibxbox/player_control.cpp). The top turn
+// speeds, the profile's look sensitivity and the aim assist are the same in both.
+PORT_MS_ABI int port_input_modern_aiming(void);
 // Taps between two polls. The game polls a controller once a main-loop pass (60 times a second at HALO3_FPS=30);
 // a key, button or scripted press that goes down and up again between two polls would never be seen. The keyboard,
 // mouse buttons, input script and Linux gamepads report the events that change their state, so a "poll" (the title's

@@ -24,6 +24,7 @@
 
 #if !defined(_XBOX) || defined(__clang__)
 #include "input/input_abstraction_keyboard.h"
+#include "../../port/sdk/input/modern_stick.h"
 #include "rasterizer/rasterizer_globals.h"
 #include "camera/director_globals_types.h"
 #include "game/game_state_accessors.h"
@@ -122,6 +123,26 @@ bool input_abstraction_apply_camera_mouse(long controller, real_euler_angles2d *
     return true;
 }
 
+
+// GAME-CHANGES "Controller aiming": each controller's look stick as Modern reads it this frame (modern_stick.h),
+// beside s_game_input_state::look, which keeps Halo 3's own reading for everything else (driving, cameras, Forge).
+// player_control.cpp turns the view by it wherever the player aims: on foot, and in a turret or a vehicle's seat.
+struct s_input_abstraction_modern_look
+{
+    bool valid;
+    float yaw, pitch, aircraft_pitch;
+};
+static s_input_abstraction_modern_look g_input_abstraction_modern_look[4];
+
+bool input_abstraction_modern_look(long controller, bool aircraft, float *yaw, float *pitch)
+{
+    if (controller < 0 || controller >= 4 || !g_input_abstraction_modern_look[controller].valid)
+        return false;
+    const s_input_abstraction_modern_look *look = &g_input_abstraction_modern_look[controller];
+    *yaw = look->yaw;
+    *pitch = aircraft ? look->aircraft_pitch : look->pitch;
+    return true;
+}
 
 static const long k_input_abstraction_frame_rate = 60;
 static bool g_input_abstraction_frame_advanced = true;
@@ -358,6 +379,8 @@ void input_abstraction_update(void)
         const bool keyboard = port_input_keyboard_actions(controller_index, &keys) != 0;
         if (controller_index == _controller0)
             input_abstraction_update_keyboard(&keys);
+        s_input_abstraction_modern_look *modern_look = &g_input_abstraction_modern_look[controller_index & 3];
+        modern_look->valid = false;
 #endif
         if (gamepad)
         {
@@ -504,10 +527,32 @@ void input_abstraction_update(void)
                 input->throttle.i = input_abstraction_stronger(input->throttle.i, keys.move_y);
                 input->throttle.j = input_abstraction_stronger(input->throttle.j, -keys.move_x);
             }
+            // The controller's look stick is out of its dead zone (input_xinput.cpp zeroes it inside): its player is
+            // aiming with it, and the mouse's motion this frame (a nudge, a touchpad, a tool that turns the stick
+            // into mouse motion) does not replace the stick's turn or switch off its aim assist.
+            bool stick_looking = input->look.i != 0.0f || input->look.j != 0.0f;
+            // GAME-CHANGES "Controller aiming": with Modern, the look stick again from what the controller
+            // reported, as one direction and distance. Standard and Southpaw take the look from one stick; the
+            // Legacy layouts split it over two and keep the game's own reading.
+            point2d raw_sticks[2];
+            const long joystick_preset = settings->preferences.joystick_preset;
+            if (port_input_modern_aiming() && joystick_preset != 2 && joystick_preset != 3 &&
+                input_get_gamepad_raw_sticks((short)controller_index, raw_sticks))
+            {
+                const point2d *look_stick = &raw_sticks[joystick_preset == 1 ? 0 : 1];
+                float look_right, look_up;
+                stick_looking = port_modern_stick(look_stick->x, look_stick->y, &look_right, &look_up) != 0;
+                modern_look->valid = true;
+                modern_look->yaw = -look_right;
+                modern_look->pitch = settings->preferences.look_inverted ? -look_up : look_up;
+                modern_look->aircraft_pitch = !settings->preferences.look_inverted && settings->preferences.flight_stick
+                    ? -modern_look->pitch : modern_look->pitch;
+            }
             // ... and the mouse without raw look: a right stick in that layout, in a frame it moved (invert_mouse_y
             // is the mouse's own; the profile's inversion and flight stick are the controller's)
-            if (keyboard && keys.look)
+            if (keyboard && keys.look && !stick_looking)
             {
+                modern_look->valid = false; // the mouse is this frame's right stick
                 input->look.i = -keys.look_x;
                 input->look.j = keys.look_y;
                 input->vehicle_pitch = keys.look_y;
@@ -515,10 +560,11 @@ void input_abstraction_update(void)
             }
             // tmp/probe (GAME-CHANGES M3): raw mouse look (invert_mouse_y applied by port_input_mouse_look).
             float mouse_right, mouse_up;
-            if (port_input_mouse_look(controller_index, &mouse_right, &mouse_up)) {
+            if (port_input_mouse_look(controller_index, stick_looking, &mouse_right, &mouse_up)) {
                 g_camera_mouse.yaw = -mouse_right;
                 g_camera_mouse.pitch = mouse_up;
                 g_camera_mouse_moved = true;
+                modern_look->valid = false;
                 const float horizontal = settings->preferences.horizontal_look_sensitivity;
                 const float vertical = settings->preferences.vertical_look_sensitivity;
                 input->raw_look = true;

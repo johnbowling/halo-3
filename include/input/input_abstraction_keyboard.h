@@ -23,6 +23,14 @@ void input_abstraction_report_keyboard_context();
 void input_abstraction_editor_mouse(long controller, float dt, float *yaw, float *pitch);
 unsigned player_control_keyboard_context(long unit_index);
 bool input_abstraction_apply_camera_mouse(long controller, real_euler_angles2d *angles, float scale);
+// GAME-CHANGES "Controller aiming" (port_input_modern_aiming): the sticks before the game's dead zone
+// (input_xinput.cpp, input_xenon.cpp), and the look stick as Modern reads it this frame: yaw and pitch as
+// s_game_input_state::look has them (left and up positive, the profile's inversion applied; `aircraft`: its flight
+// stick setting too), no longer than 1 together. False when the setting is Original, the joystick layout takes
+// the look from two sticks (Legacy, Legacy Southpaw), or the mouse turned the view this frame.
+void input_xinput_raw_sticks(unsigned long user_index, point2d sticks[2]);
+bool input_get_gamepad_raw_sticks(short controller_index, point2d sticks[2]);
+bool input_abstraction_modern_look(long controller, bool aircraft, float *yaw, float *pitch);
 
 // One game action as player_control reads it: what get_button gives (the controller's button the preset maps the
 // action onto, with its access context and latch) merged with the keyboard's own button for the action (none for

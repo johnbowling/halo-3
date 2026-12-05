@@ -124,6 +124,20 @@ void input_update_gamepads_rumble(void)
     }
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+// PC (GAME-CHANGES "Controller aiming"): the sticks of the gamepad input_get_gamepad_state gives, as the
+// controller reported them (no dead zone). False, with both at rest, when there is none or input is suppressed.
+bool input_get_gamepad_raw_sticks(short controller_index, point2d sticks[2])
+{
+    memset(sticks, 0, 2 * sizeof(sticks[0]));
+    if (controller_index < 0 || controller_index >= 4 || !input_globals.gamepad_connected[controller_index] ||
+        input_globals.input_suppressed)
+        return false;
+    input_xinput_raw_sticks(controller_index, sticks);
+    return true;
+}
+#endif
+
 const gamepad_state *input_get_gamepad_state(short controller_index)
 {
     const gamepad_state *result = 0;

@@ -55,7 +55,7 @@ static int g_actions_valid;
 // ---- settings (port_config.h, live from the Guide), read again whenever they change ----
 
 static volatile unsigned long g_settings_revision = ~0ul;
-static volatile int g_setting_raw, g_setting_invert, g_setting_crouch_hold;
+static volatile int g_setting_raw, g_setting_invert, g_setting_crouch_hold, g_setting_modern_aiming;
 static volatile int g_setting_sensitivity;         // hundredths
 static volatile int g_setting_acceleration;        // hundredths (0 = off)
 static volatile int g_setting_zoom_sensitivity;    // hundredths
@@ -83,6 +83,7 @@ static void settings_refresh(void)
     __atomic_store_n(&g_setting_raw, port_config_raw_mouse(), __ATOMIC_RELAXED);
     __atomic_store_n(&g_setting_invert, port_config_invert_mouse_y(), __ATOMIC_RELAXED);
     __atomic_store_n(&g_setting_crouch_hold, port_config_crouch_hold(), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_setting_modern_aiming, port_config_controller_aiming(), __ATOMIC_RELAXED);
     __atomic_store_n(&g_setting_sensitivity, (int)(port_config_mouse_sensitivity() * 100.0f + 0.5f), __ATOMIC_RELAXED);
     __atomic_store_n(&g_setting_acceleration, (int)(port_config_mouse_acceleration() * 100.0f + 0.5f),
                      __ATOMIC_RELAXED);
@@ -397,16 +398,61 @@ PORT_MS_ABI void port_input_mouse_raw_motion(double dx, double dy)
     __atomic_fetch_add(&g_raw_dy, units_y, __ATOMIC_RELAXED);
 }
 
+PORT_MS_ABI int port_input_modern_aiming(void)
+{
+    settings_refresh();
+    return __atomic_load_n(&g_setting_modern_aiming, __ATOMIC_RELAXED);
+}
+
 static int script_active(void);
 
 // A keyboard is there: the window's, or the input script's (headless runs).
 static int keyboard_present(void) { return __atomic_load_n(&g_attached, __ATOMIC_ACQUIRE) || script_active(); }
 
+// How long after its last turn the mouse stays the aiming device, how far apart two motions of one movement
+// (a burst) may be, and how long a burst has to add up to a movement.
+#define PORT_INPUT_MOUSE_AIM_MS 500u
+#define PORT_INPUT_MOUSE_BURST_GAP_MS 100u
+#define PORT_INPUT_MOUSE_BURST_MS 250u
+
+static int mouse_aiming_at(unsigned long now)
+{
+    return __atomic_load_n(&g_raw_moved, __ATOMIC_RELAXED) &&
+           now - __atomic_load_n(&g_raw_last_motion, __ATOMIC_RELAXED) < PORT_INPUT_MOUSE_AIM_MS;
+}
+
 PORT_MS_ABI int port_input_mouse_aiming(unsigned int user)
 {
-    return user == 0 && port_input_mouse_raw() && keyboard_present() &&
-           __atomic_load_n(&g_raw_moved, __ATOMIC_RELAXED) &&
-           GetTickCount() - __atomic_load_n(&g_raw_last_motion, __ATOMIC_RELAXED) < 500u;
+    return user == 0 && port_input_mouse_raw() && keyboard_present() && mouse_aiming_at(GetTickCount());
+}
+
+// Whether a raw mouse motion makes (or keeps) the mouse the aiming device. For a keyboard and mouse player (the last
+// input was theirs) and while the mouse aims already, every motion does. After a controller's input a motion has to
+// be a movement first: PORT_INPUT_MOUSE_SOURCE_THRESHOLD counts one way within a burst. A count or two from a mouse
+// that was nudged, or whose sensor twitches, moves the view but leaves the controller's aim assist alone. A burst
+// has PORT_INPUT_MOUSE_BURST_MS to get there and then starts again from nothing, so a sensor that twitches without
+// pause does not drift over the line in the end.
+static double g_raw_burst_x, g_raw_burst_y; // where the burst's motions add up to (the game's thread)
+static unsigned long g_raw_burst_time;      // GetTickCount of the burst's last motion
+static unsigned long g_raw_burst_start;     // ... and of its first
+
+static int mouse_takes_aim(double dx, double dy, unsigned long now)
+{
+    if (__atomic_load_n(&g_last_source_is_kbm, __ATOMIC_RELAXED) || mouse_aiming_at(now)) {
+        g_raw_burst_x = g_raw_burst_y = 0.0;
+        return 1;
+    }
+    if (now - g_raw_burst_time > PORT_INPUT_MOUSE_BURST_GAP_MS || now - g_raw_burst_start > PORT_INPUT_MOUSE_BURST_MS) {
+        g_raw_burst_x = g_raw_burst_y = 0.0;
+        g_raw_burst_start = now;
+    }
+    g_raw_burst_time = now;
+    g_raw_burst_x += dx;
+    g_raw_burst_y += dy;
+    if (__builtin_fabs(g_raw_burst_x) + __builtin_fabs(g_raw_burst_y) < (double)PORT_INPUT_MOUSE_SOURCE_THRESHOLD)
+        return 0;
+    g_raw_burst_x = g_raw_burst_y = 0.0;
+    return 1;
 }
 
 // Pick the axis on the first mouse movement of a constrained drag and keep it until release.
@@ -420,7 +466,7 @@ static void constrain_rotation(double *dx, double *dy)
         *dx = 0;
 }
 
-PORT_MS_ABI int port_input_mouse_look(unsigned int user, float *right_radians, float *up_radians)
+PORT_MS_ABI int port_input_mouse_look(unsigned int user, int stick_looking, float *right_radians, float *up_radians)
 {
     *right_radians = 0.0f;
     *up_radians = 0.0f;
@@ -446,6 +492,13 @@ PORT_MS_ABI int port_input_mouse_look(unsigned int user, float *right_radians, f
     port_window_input_unlock();
     const unsigned long now = GetTickCount();
     const unsigned long prev_poll = __atomic_exchange_n(&g_raw_last_poll, now, __ATOMIC_RELAXED);
+    // The controller's look stick is pushed: its player aims with it, and whatever moves the mouse meanwhile (a
+    // nudge, a touchpad, a tool that turns the stick into mouse motion) is dropped, so the stick's turn and its
+    // aim assist stand.
+    if (stick_looking) {
+        g_raw_burst_x = g_raw_burst_y = 0.0;
+        return 0;
+    }
     constrain_rotation(&dx, &dy);
     if (dx == 0.0 && dy == 0.0)
         return 0;
@@ -453,8 +506,10 @@ PORT_MS_ABI int port_input_mouse_look(unsigned int user, float *right_radians, f
     if (adx + ady >= (double)PORT_INPUT_MOUSE_SOURCE_THRESHOLD)
         __atomic_store_n(&g_last_source_is_kbm, 1, __ATOMIC_RELAXED);
     const unsigned long dt_ms = prev_poll != 0 ? now - prev_poll : 16ul;
-    __atomic_store_n(&g_raw_last_motion, now, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_raw_moved, 1, __ATOMIC_RELAXED);
+    if (mouse_takes_aim(dx, dy, now)) {
+        __atomic_store_n(&g_raw_last_motion, now, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_raw_moved, 1, __ATOMIC_RELAXED);
+    }
     // 0.022 degrees a count at sensitivity 1.0 (Quake / Source m_yaw)
     const float radians_per_count = mouse_look_scale(dx, dy, dt_ms) * 0.022f * 0.017453292f;
     *right_radians = (float)(dx * radians_per_count);

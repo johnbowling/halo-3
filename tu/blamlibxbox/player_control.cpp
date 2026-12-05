@@ -999,6 +999,47 @@ static player_control_action player_control_trigger(s_game_input_state *actions,
 }
 #endif
 
+#if !defined(_XBOX) || defined(__clang__)
+// GAME-CHANGES "Controller aiming" (port_input_modern_aiming): the turn rates of a look stick read the Modern way
+// (input_abstraction_modern_look: one direction, one distance). Halo 3 itself runs each axis through the response
+// curve and the turn acceleration on its own, after stretching the stick to a square and boosting the diagonals:
+// the view pulls towards the axes, and a diagonal reaches the acceleration long before the stick is pushed over.
+// Here the curve takes how far the stick is pushed and the turn keeps the stick's direction, and one clock runs
+// the acceleration of both axes while the stick is pushed past the threshold, whichever way it points. Straight
+// left, right, up and down at full deflection turn exactly as fast, and accelerate exactly as, the original.
+static bool player_control_modern_look_rates(e_controller_index controller_index, bool aircraft,
+    const s_player_control_constants *constants, s_player_control_user_state *state, float yaw_speed, float pitch_speed,
+    float world_seconds_elapsed, float *yaw_rate, float *pitch_rate)
+{
+    float yaw, pitch;
+    if (!input_abstraction_modern_look(controller_index, aircraft, &yaw, &pitch))
+        return false;
+    float amount = sqrtf(yaw * yaw + pitch * pitch);
+    amount = PIN(amount, 0.0f, 1.0f);
+    float rate = 0.0f;
+    if (amount > 0.0f)
+        rate = evaluate_piecewise_linear_function((short)constants->look_function.count,
+            (float *)constants->look_function.address, amount) / amount;
+    *yaw_rate = yaw * rate * yaw_speed;
+    *pitch_rate = pitch * rate * pitch_speed;
+    if (amount >= constants->look_acceleration_threshold && constants->look_yaw_acceleration_time > 0.0f &&
+        constants->look_pitch_acceleration_time > 0.0f)
+    {
+        float yaw_t = state->yaw_acceleration_time / constants->look_yaw_acceleration_time;
+        float pitch_t = state->yaw_acceleration_time / constants->look_pitch_acceleration_time;
+        *yaw_rate *= 1.0f + PIN(yaw_t, 0.0f, 1.0f) * (constants->look_yaw_acceleration_scale - 1.0f);
+        *pitch_rate *= 1.0f + PIN(pitch_t, 0.0f, 1.0f) * (constants->look_pitch_acceleration_scale - 1.0f);
+        state->yaw_acceleration_time += world_seconds_elapsed;
+    }
+    else
+    {
+        state->yaw_acceleration_time = 0.0f;
+    }
+    state->pitch_acceleration_time = state->yaw_acceleration_time;
+    return true;
+}
+#endif
+
 // @address 0x211ea8 ?player_control_get_controller_input@@YAXJW4e_controller_index@@MMPAPAUs_game_input_state@@PAUs_player_control_input@@@Z
 void player_control_get_controller_input(long input_user_index, e_controller_index controller_index, float world_seconds_elapsed,
     float game_seconds_elapsed, s_game_input_state **input_states, s_player_control_input *input)
@@ -1142,6 +1183,12 @@ void player_control_get_controller_input(long input_user_index, e_controller_ind
             yaw_rate = yaw * yaw_speed * 0.47746482f;
             pitch_rate = pitch * pitch_speed * 0.95492965f;
         }
+#if !defined(_XBOX) || defined(__clang__)
+        else if (player_control_modern_look_rates(controller_index, user_currently_piloting_aircraft(input_user_index),
+                     constants, state, yaw_speed, pitch_speed, world_seconds_elapsed, &yaw_rate, &pitch_rate))
+        {
+        }
+#endif
         else
         {
             float scale;

@@ -43,6 +43,18 @@ static __forceinline void input_xinput_update_trigger(unsigned char *threshold, 
             *threshold = upper;
     }
 }
+#if !defined(_XBOX) || defined(__clang__)
+// PC (GAME-CHANGES "Controller aiming"): each controller's sticks as XInput reported them at the last update,
+// before the dead zone below; zero while it is not connected. Modern aiming reads the look stick from these.
+static point2d g_input_xinput_raw_sticks[4][2];
+
+void input_xinput_raw_sticks(unsigned long user_index, point2d sticks[2])
+{
+    sticks[0] = g_input_xinput_raw_sticks[user_index & 3][0];
+    sticks[1] = g_input_xinput_raw_sticks[user_index & 3][1];
+}
+#endif
+
 // @address 0x803e0 ?input_xinput_update_gamepad@@YA_NKKPAUgamepad_state@@PAUdebug_gamepad_data@@@Z
 bool input_xinput_update_gamepad(unsigned long user_index, unsigned long milliseconds,
     gamepad_state *out_state, debug_gamepad_data *out_debug_gamepad_data)
@@ -64,9 +76,21 @@ bool input_xinput_update_gamepad(unsigned long user_index, unsigned long millise
         }
         udpate_game_stick(true, &state->sticks[0], input.left_x, input.left_y);
         udpate_game_stick(false, &state->sticks[1], input.right_x, input.right_y);
+#if !defined(_XBOX) || defined(__clang__)
+        if (user_index < 4) {
+            g_input_xinput_raw_sticks[user_index][0].x = input.left_x;
+            g_input_xinput_raw_sticks[user_index][0].y = input.left_y;
+            g_input_xinput_raw_sticks[user_index][1].x = input.right_x;
+            g_input_xinput_raw_sticks[user_index][1].y = input.right_y;
+        }
+#endif
         result = true;
     } else {
         memset(out_state, 0, sizeof(*out_state));
+#if !defined(_XBOX) || defined(__clang__)
+        if (user_index < 4)
+            memset(g_input_xinput_raw_sticks[user_index], 0, sizeof(g_input_xinput_raw_sticks[user_index]));
+#endif
     }
     return result;
 }

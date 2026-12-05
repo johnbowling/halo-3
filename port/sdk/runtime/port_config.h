@@ -71,6 +71,7 @@ enum port_setting {
     PORT_SETTING_CROUCH_HOLD,   // [input]   crouch_hold    HALO3_CROUCH_HOLD    1 (hold) | 0 (toggle)            (live)
     PORT_SETTING_KBM_PRESET,    // [input]   kbm_preset     HALO3_KBM_PRESET     modern | classic                 (live)
     PORT_SETTING_VIBRATION,     // [input]   vibration      HALO3_VIBRATION      0 (off) .. 100 (percent)         (live)
+    PORT_SETTING_CONTROLLER_AIMING, // [input] controller_aiming HALO3_CONTROLLER_AIMING original | modern         (live)
     // [bindings] <action> = <inputs>: one per keyboard and mouse action (kbm_bindings.h's PORT_KBM_ACTIONS, in its
     // order: PORT_SETTING_BINDING_FIRST + port_kbm_action), "space", "1, wheel", "none"; no variable (live)
     PORT_SETTING_BINDING_FIRST,
@@ -157,6 +158,7 @@ float port_config_mouse_zoom_sensitivity(void);  // 0.1 .. 3.0
 float port_config_mouse_vehicle_sensitivity(void); // 0.1 .. 3.0
 int port_config_invert_mouse_y(void);            // 1: moving the mouse forward looks down
 int port_config_crouch_hold(void);          // 1 hold to crouch, 0 a press toggles it
+int port_config_controller_aiming(void);    // 0 original (Halo 3's own stick response), 1 modern
 int port_config_kbm_preset(void);           // port_kbm_preset: what the bindings started from
 // [bindings]: every action's inputs as they are now (a binding halo3.ini leaves out has kbm_preset's).
 void port_config_kbm_bindings(port_kbm_bindings *out);
