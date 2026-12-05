@@ -615,7 +615,7 @@ EOF
         chmod 0644 "$WIN_STAGE/bin/pipeline_keys.bin"
       fi
       stage_fonts "$WIN_STAGE/bin/fonts"
-      # The font of the launcher's window. Only the Windows launcher uses it so far.
+      # The font of the window of the launcher. Only the Windows launcher uses it so far.
       install -m644 /src/port/data/fonts/Lato-Regular.ttf /src/port/data/fonts/Lato-OFL.txt "$WIN_STAGE/bin/fonts/"
       printf "%s\n" "$version"                    > "$WIN_STAGE/VERSION"
       printf "%s\n" "$shader_abi"                 > "$WIN_STAGE/SHADER_ABI"
