@@ -241,6 +241,7 @@ static int sv_scan_col(int cx, int cy)
     g_sv_col_count[ci] = 0;
     float x = g_sv.x0 + ((float)cx + 0.5f) * g_sv.cell, y = g_sv.y0 + ((float)cy + 0.5f) * g_sv.cell;
     float z = g_sv.ztop;
+    int rock = 0;
     for (int guard = 0; guard < 14 && z > g_sv.zbot && g_sv_col_count[ci] < SV_MAX_PER_COL; guard++) {
         real_point3d from = { x, y, z };
         real_vector3d down = { 0.0f, 0.0f, g_sv.zbot - z };
@@ -248,6 +249,15 @@ static int sv_scan_col(int cx, int cy)
         if (!sv_ray(from, down, &t, &level))
             break;
         float zh = z + down.k * t;
+        // Started inside solid ground (the rock between Sandbox's desert and the crypt under it): on down through it
+        // a little at a time, not counted against the surfaces the column may have, to whatever is underneath.
+        if (z - zh < 0.02f) {
+            if (++rock > 100)
+                break;
+            z -= 0.6f;
+            guard--;
+            continue;
+        }
         if (level >= g_phys.walk_k) {
             real_point3d feet = { x, y, zh + 0.05f };
             real_vector3d up = { 0.0f, 0.0f, g_phys.stand_height };
@@ -448,18 +458,84 @@ static void sv_begin(long now_tick)
             const s_object_header *hdr = (const s_object_header *)((const unsigned char *)objs->data + i * objs->size);
             if (!hdr || hdr->identifier == 0 || !hdr->datum)
                 continue;
+            const object_datum *obj = (const object_datum *)hdr->datum;
             if (hdr->object_type == _object_type_weapon || hdr->object_type == _object_type_equipment) {
-                const object_datum *obj = (const object_datum *)hdr->datum;
                 if (obj->parent_object_index == NONE)
                     sv_add_seed(obj->position, 1);
+                continue;
+            }
+            // Where this game's players really are and start: the players themselves, and the game type's and the
+            // map variant's own markers (Forge spawn points, respawn zones, flags, bombs, hills, territories). A
+            // Forge map can be built anywhere over the level - a court up in the sky, a floor far under it - and the
+            // level's own start points say nothing about it. (Kind 2: may be up in the air over where they land.)
+            if (hdr->object_type == _object_type_biped)
+                continue; // (players come in once there are some: sv_add_player_seeds)
+            const s_multiplayer_object_properties *mp = (obj->multiplayer_data_offset != NONE) ?
+                (const s_multiplayer_object_properties *)((const char *)obj + obj->multiplayer_properties.offset) : 0;
+            if (mp && mp->object_type >= _multiplayer_object_type_spawn_point &&
+                mp->object_type <= _multiplayer_object_type_juggernaut_destination)
+            {
+                sv_add_seed(obj->position, 2);
             }
         }
+    }
+}
+
+// The players themselves, wherever they are (on foot, not in a vehicle): there is at least one by the time the
+// physics has been read from one.
+static void sv_add_player_seeds(void)
+{
+    s_data_array *objs = tls_object_header_data();
+    if (!objs || !objs->data)
+        return;
+    long limit = objs->first_unallocated;
+    if (limit > 2048)
+        limit = 2048;
+    for (long i = 0; i < limit; i++) {
+        const s_object_header *hdr = (const s_object_header *)((const unsigned char *)objs->data + i * objs->size);
+        if (!hdr || hdr->identifier == 0 || !hdr->datum || hdr->object_type != _object_type_biped)
+            continue;
+        const object_datum *obj = (const object_datum *)hdr->datum;
+        if (obj->parent_object_index == NONE)
+            sv_add_seed(obj->position, 3);
     }
 }
 
 // Once the physics is known: the grid over the playable space, and the seeds put on it.
 static bool sv_start_spreading(void)
 {
+    sv_add_player_seeds();
+    // Where this game is known to be played (its players, its own markers), the level's start points are left out:
+    // a Forge map built in the sky over Sandbox has nothing to do with the desert floor the level starts players on,
+    // and surveying that too spent the time and the waypoints on it. (The survey spreads from any start over all the
+    // floor joined to it, so a map played where the level starts players loses nothing. Not when baking a map to
+    // ship: that is the level as it comes.)
+    // And with the players known, nothing far below or more than a storey or two above where they are: a court dug far under Sandbox's
+    // desert (or hung far over it) is played there, and the weapons and markers the variant left on the desert are
+    // not part of it. (Kind 3: players, 2: markers, 1: weapons, 0: the level's start points.)
+    bool own = false, players = false;
+    float pmin = 1e30f, pmax = -1e30f;
+    for (int i = 0; i < g_sv.seed_count; i++) {
+        const s_sv_seed &s = g_sv.seeds[i];
+        own = own || s.kind >= 2;
+        if (s.kind == 3) {
+            players = true;
+            if (s.pos.z < pmin) pmin = s.pos.z;
+            if (s.pos.z > pmax) pmax = s.pos.z;
+        }
+    }
+    if (own && !bot_nav_bake_enabled()) {
+        int kept = 0;
+        for (int i = 0; i < g_sv.seed_count; i++) {
+            const s_sv_seed &s = g_sv.seeds[i];
+            if (s.kind == 0)
+                continue;
+            if (players && (s.pos.z < pmin - 45.0f || s.pos.z > pmax + 15.0f))
+                continue;
+            g_sv.seeds[kept++] = s;
+        }
+        g_sv.seed_count = kept;
+    }
     if (g_sv.seed_count == 0)
         return false;
     float min_x = 1e30f, max_x = -1e30f, min_y = 1e30f, max_y = -1e30f, min_z = 1e30f, max_z = -1e30f;
@@ -483,8 +559,12 @@ static bool sv_start_spreading(void)
     if (g_sv.h > 640) g_sv.h = 640;
     g_sv.x0 = min_x;
     g_sv.y0 = min_y;
+    // (Further down when something starts up in the air: players dropped in over a floor far below.)
+    bool sky = false;
+    for (int i = 0; i < g_sv.seed_count; i++)
+        sky = sky || g_sv.seeds[i].kind >= 2;
     g_sv.ztop = max_z + 20.0f;
-    g_sv.zbot = min_z - 25.0f;
+    g_sv.zbot = min_z - (sky ? 45.0f : 25.0f);
     for (int i = 0; i < g_sv.w * g_sv.h; i++)
         g_sv_col_first[i] = -2;
     // Each seed onto the floor it stands on.
@@ -498,8 +578,10 @@ static bool sv_start_spreading(void)
         for (int k = 0; first >= 0 && k < g_sv_col_count[ci]; k++) {
             if (g_sv_layers[first + k].z <= s.pos.z + 0.6f) {
                 s.layer = first + k;
-                if (g_sv_layers[s.layer].z < s.pos.z - 1.6f)
-                    s.layer = -1; // (in the air over a floor a long way down: not somewhere to start from)
+                // (In the air over a floor a long way down: not somewhere to start from. Except a player, or a spawn
+                // point dropped in from the sky: the floor it falls to is where the game is.)
+                if (g_sv_layers[s.layer].z < s.pos.z - (s.kind >= 2 ? 40.0f : 1.6f))
+                    s.layer = -1;
                 break;
             }
         }

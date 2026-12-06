@@ -29,6 +29,7 @@ const fs = require('fs');
 const http = require('http');
 const net = require('net');
 const path = require('path');
+const zlib = require('zlib');
 
 const API_PORT = +(process.env.API_PORT || 8080);
 const API_HOST = process.env.API_HOST || '127.0.0.1';
@@ -213,6 +214,39 @@ function saveAchievements() {
         achievementsTimer = setTimeout(writeAchievementsFile, 1000);
 }
 
+// Careers, for the website's service record: what each player did in the games whose results the host uploaded at the
+// end (see routeGameResult): xuid -> { games, won, tied, kills, deaths, assists, betrayals, suicides, headshots,
+// bestSpree, score, medals: { medal name -> count }, weapons: { damage reporting type -> [kills, deaths, headshots] },
+// recent: the last RECENT_GAMES games, newest first }. games: game unique id -> when it was counted, so each counts once.
+const CAREERS_FILE = path.join(DATA_DIR, 'careers.json');
+const RECENT_GAMES = 10;
+const GAME_KEEP_MS = 7 * 86400000;
+const careers = new Map();
+const countedGames = new Map();
+try {
+    const kept = JSON.parse(fs.readFileSync(CAREERS_FILE, 'utf8'));
+    for (const [xuid, career] of Object.entries(kept.players || {}))
+        careers.set(xuid, career);
+    for (const [id, t] of Object.entries(kept.games || {}))
+        if (Date.now() - t < GAME_KEEP_MS)
+            countedGames.set(id, t);
+} catch (e) {
+    if (e.code !== 'ENOENT')
+        throw e;
+}
+let careersTimer = null;
+function writeCareersFile() {
+    careersTimer = null;
+    const tmp = CAREERS_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ players: Object.fromEntries(careers), games: Object.fromEntries(countedGames) }),
+        { mode: 0o600 });
+    fs.renameSync(tmp, CAREERS_FILE);
+}
+function saveCareers() {
+    if (!careersTimer)
+        careersTimer = setTimeout(writeCareersFile, 1000);
+}
+
 // a restart (systemd sends SIGTERM) must not lose the results or the friends of the last second
 for (const signal of ['SIGTERM', 'SIGINT'])
     process.on(signal, () => {
@@ -232,6 +266,10 @@ for (const signal of ['SIGTERM', 'SIGINT'])
         if (achievementsTimer) {
             clearTimeout(achievementsTimer);
             writeAchievementsFile();
+        }
+        if (careersTimer) {
+            clearTimeout(careersTimer);
+            writeCareersFile();
         }
         process.exit(0);
     });
@@ -319,6 +357,7 @@ const HEX16 = /^[0-9A-Fa-f]{16}$/;
 const HEX12 = /^[0-9A-Fa-f]{12}$/;
 const HEX8 = /^[0-9A-Fa-f]{8}$/;
 const upper = (s) => String(s).toUpperCase();
+const plainIp = (ip) => String(ip || '').replace(/^::ffff:/i, ''); // an IPv4 address as an IPv6 socket gives it
 const guestNumber = (xuid) => Number((BigInt('0x' + xuid) >> 54n) & 3n);
 const sponsorOf = (xuid) => (BigInt('0x' + xuid) & ~(3n << 54n)).toString(16).toUpperCase().padStart(16, '0');
 
@@ -481,7 +520,7 @@ function routePlayers(req, body) {
     const gamertag = guest === 0 ? account.gamertag : String(body.gamertag || '').slice(0, 31);
     players.set(xuid, {
         xuid, gamertag, machineId, mac: upper(body.macAddress || ''), lastSeen: now(),
-        sponsor: guest === 0 ? null : sponsorOf(xuid),
+        sponsor: guest === 0 ? null : sponsorOf(xuid), ip: plainIp(req.clientIp),
     });
     return [200, {}];
 }
@@ -1395,6 +1434,22 @@ function serviceRecord(account) {
         achievements: Object.entries(achievementsOf.get(account.xuid) || {})
             .map(([id, t]) => ({ id: +id, earned: new Date(t * 1000).toISOString() }))
             .sort((a, b) => a.earned.localeCompare(b.earned) || a.id - b.id),
+        career: careerRecord(careers.get(account.xuid)),
+    };
+}
+
+// From the games whose results came (routeGameResult); null before the first. medals: { the game's medal name ->
+// count }; weapons: [{ id: damage reporting type, kills, deaths, headshots }], most kills first; recent: newest first.
+function careerRecord(c) {
+    if (!c)
+        return null;
+    return {
+        games: c.games, won: c.won, tied: c.tied, kills: c.kills, deaths: c.deaths, assists: c.assists,
+        betrayals: c.betrayals, suicides: c.suicides, headshots: c.headshots, bestSpree: c.bestSpree, score: c.score,
+        medals: c.medals,
+        weapons: Object.entries(c.weapons).map(([id, [kills, deaths, headshots]]) => ({ id: +id, kills, deaths, headshots }))
+            .sort((a, b) => b.kills - a.kills || b.headshots - a.headshots || a.id - b.id),
+        recent: c.recent,
     };
 }
 
@@ -1705,6 +1760,192 @@ relay.on('message', (msg, rinfo) => {
 });
 
 // ---------------------------------------------------------------------------------------------------------------
+// Game results: at the end of a game its host uploads the whole carnage report (game_lsp_submit_multiplayer_result,
+// tu/blamlibxbox/game_lsp_statistics.cpp) to /upload_server/stats.ashx on the title storage server, as it once did to
+// Bungie.net for its service records. The body: { size, version (1), uncompressed size } as three 32-bit words, then the
+// zlib-compressed file. The file is a run of BLF chunks, each a 12-byte header { type, size, major, minor } and its
+// data. Four of them are read (offsets from the chunk's start; sizes the game checks at compile time):
+//   mpgd  game description: teams enabled at 12, unique id at 13 (8 bytes), map name at 285 (32 UTF-16 characters)
+//   mpmo  matchmaking options: playlist name at 14 (32 UTF-16 characters), ranked at 78; no name in a custom game
+//   mppl  players, 0x11f0 bytes: 16 of 0x11e bytes from 16: exists at 0, the configuration from the client at 10 (its
+//         name: 16 UTF-16 characters; its xuid at +0x40), standing at 0x11a, final score at 0x11c
+//   mps1  statistics, 0x4190 bytes: 16 of 0x418 bytes from 16: 51 game statistics, 58 medals, 49 achievements, then
+//         61 damage reporting types (one per weapon or vehicle) of { active, pad, kills, deaths, betrayals, suicides,
+//         headshots }. Every statistic is a halfword holding its value in the high 15 bits.
+// The PC port writes them in its own little-endian order, so a chunk type ('mppl') reads backwards; a port that keeps
+// the console's memory writes them big-endian. Either is read.
+
+// the game's medal statistics, in its order (g_game_results_medal_statistic_definitions, less "medeal-"; the last
+// three are unused)
+const MEDALS = ['extermination', 'perfection', 'multiple-kill-2', 'multiple-kill-3', 'multiple-kill-4',
+    'multiple-kill-5', 'multiple-kill-6', 'multiple-kill-7', 'multiple-kill-8', 'multiple-kill-9', 'multiple-kill-10',
+    '5-kills-in-a-row', '10-kills-in-a-row', '15-kills-in-a-row', '20-kills-in-a-row', '25-kills-in-a-row',
+    '30-kills-in-a-row', 'sniper-kill-5', 'sniper-kill-10', 'shotgun-kill-5', 'shotgun-kill-10', 'collision-kill-5',
+    'collision-kill-10', 'sword-kill-5', 'sword-kill-10', 'juggernaut-kill-5', 'juggernaut-kill-10', 'zombie-kill-5',
+    'zombie-kill-10', 'human-kill-5', 'human-kill-10', 'human-kill-15', 'koth-kill-5', 'shotgun-kill-sword',
+    'vehicle-impact-kill', 'vehicle-hijack', 'aircraft-hijack', 'deadplayer-kill', 'player-kill-spreeplayer',
+    'spartanlaser-kill', 'stickygrenade-kill', 'sniper-kill', 'bashbehind-kill', 'bash-kill', 'flame-kill',
+    'driver-assist-gunner', 'assault-bomb-planted', 'assault-player-kill-carrier', 'vip-player-kill-vip',
+    'juggernaut-player-kill-juggernaut', 'oddball-carrier-kill-player', 'ctf-flag-captured',
+    'ctf-flag-player-kill-carrier', 'ctf-flag-carrier-kill-player', 'infection-survive'];
+// game statistics (e_game_results_statistic)
+const STAT_WON = 2, STAT_TIED = 3, STAT_SCORE = 7, STAT_KILLS = 8, STAT_ASSISTS = 9, STAT_DEATHS = 10,
+    STAT_BETRAYALS = 11, STAT_SUICIDES = 12, STAT_SPREE = 13;
+const MAX_UPLOAD = 12 + 0x9ff4; // s_webstats_upload_buffer
+
+function blfChunk(file, type, lowest, highest, le) {
+    const tag = Buffer.from(le ? [...type].reverse().join('') : type, 'latin1');
+    for (let at = file.indexOf(tag); at >= 0 && at + 12 <= file.length; at = file.indexOf(tag, at + 1)) {
+        const size = le ? file.readInt32LE(at + 4) : file.readInt32BE(at + 4);
+        if (size >= lowest && size <= highest && at + size <= file.length)
+            return file.subarray(at, at + size);
+    }
+    return null;
+}
+
+// UTF-16 text of at most `count` characters, to its first 0
+function blfText(chunk, at, count, le) {
+    if (!chunk || at + count * 2 > chunk.length)
+        return '';
+    const raw = Buffer.from(chunk.subarray(at, at + count * 2));
+    if (!le)
+        raw.swap16();
+    const text = raw.toString('utf16le');
+    const end = text.indexOf('\0');
+    return (end >= 0 ? text.slice(0, end) : text).trim();
+}
+
+function parseGameResult(body) {
+    if (body.length < 16 || body.length > MAX_UPLOAD)
+        return null;
+    let file = null;
+    for (const inflate of [zlib.inflateSync, zlib.inflateRawSync]) {
+        try {
+            file = inflate(body.subarray(12), { maxOutputLength: 1 << 20 });
+            break;
+        } catch { /* try the other */ }
+    }
+    if (!file)
+        return null;
+    const le = !!blfChunk(file, 'mppl', 0x11f0, 0x11f0, true);
+    const roster = blfChunk(file, 'mppl', 0x11f0, 0x11f0, le);
+    const statistics = blfChunk(file, 'mps1', 0x4190, 0x4190, le);
+    if (!roster || !statistics)
+        return null;
+    const description = blfChunk(file, 'mpgd', 378, 1024, le);
+    const options = blfChunk(file, 'mpmo', 82, 1024, le);
+    const u16 = (b, at) => (le ? b.readUInt16LE(at) : b.readUInt16BE(at));
+    const id = description && description.readBigUInt64LE(13) !== 0n
+        ? description.subarray(13, 21).toString('hex')
+        : crypto.createHash('sha256').update(statistics).digest('hex').slice(0, 16);
+    const game = {
+        id,
+        map: blfText(description, 285, 32, le),
+        playlist: blfText(options, 14, 32, le),
+        ranked: !!(options && options[78]),
+        teams: !!(description && description[12]),
+        players: [],
+    };
+    for (let i = 0; i < 16; i++) {
+        const p = 16 + i * 0x11e, s = 16 + i * 0x418;
+        if (!roster[p])
+            continue;
+        const stat = (k) => u16(statistics, s + k * 2) >> 1;
+        const xuid = (le ? roster.readBigUInt64LE(p + 10 + 0x40) : roster.readBigUInt64BE(p + 10 + 0x40))
+            .toString(16).toUpperCase().padStart(16, '0');
+        const medals = {};
+        MEDALS.forEach((name, m) => {
+            const n = stat(51 + m);
+            if (n)
+                medals[name] = n;
+        });
+        const weapons = {};
+        for (let d = 0; d < 61; d++) {
+            const at = s + 316 + d * 12;
+            const kills = u16(statistics, at + 2) >> 1, deaths = u16(statistics, at + 4) >> 1;
+            const headshots = u16(statistics, at + 10) >> 1;
+            if (statistics[at] && (kills || deaths || headshots))
+                weapons[d] = [kills, deaths, headshots];
+        }
+        game.players.push({
+            xuid, name: blfText(roster, p + 10, 16, le), standing: roster[p + 0x11a],
+            score: le ? roster.readInt16LE(p + 0x11c) : roster.readInt16BE(p + 0x11c),
+            won: stat(STAT_WON) > 0, tied: stat(STAT_TIED) > 0, kills: stat(STAT_KILLS), deaths: stat(STAT_DEATHS),
+            assists: stat(STAT_ASSISTS), betrayals: stat(STAT_BETRAYALS), suicides: stat(STAT_SUICIDES),
+            spree: stat(STAT_SPREE), medals, weapons,
+        });
+    }
+    return game;
+}
+
+// A game result counts once, for the players in it who have an account here, and only when it comes from the machine
+// of one of those players (the storage connection has no sign-in: its address must be one a player signed in from)
+// and this server saw those players in a session together. Returns why not, or null.
+function routeGameResult(body, ip) {
+    let game = null;
+    try {
+        game = parseGameResult(body);
+    } catch { /* a broken file */ }
+    if (!game)
+        return 'not a game result';
+    if (countedGames.has(game.id))
+        return 'counted already';
+    const seen = new Set();
+    const known = game.players.filter((p) => {
+        const account = accounts.get(p.xuid);
+        if (seen.has(p.xuid) || !account || guestNumber(p.xuid) !== 0 || account.gamertag.toLowerCase() !== p.name.toLowerCase())
+            return false;
+        seen.add(p.xuid);
+        return true;
+    });
+    if (!known.length)
+        return 'no players with accounts';
+    if (!known.some((p) => players.has(p.xuid) && players.get(p.xuid).ip === ip))
+        return 'not sent by a player in it';
+    if (![...matches.values()].some((m) => known.every((p) => m.players.has(p.xuid))))
+        return 'its players were not in a session together';
+    const t = now();
+    countedGames.set(game.id, t);
+    for (const [id, when] of countedGames)
+        if (t - when > GAME_KEEP_MS)
+            countedGames.delete(id);
+    const at = new Date(t).toISOString();
+    for (const p of known) {
+        const c = careers.get(p.xuid) || { games: 0, won: 0, tied: 0, kills: 0, deaths: 0, assists: 0, betrayals: 0,
+            suicides: 0, headshots: 0, bestSpree: 0, score: 0, medals: {}, weapons: {}, recent: [] };
+        c.games++;
+        c.won += p.won ? 1 : 0;
+        c.tied += p.tied ? 1 : 0;
+        for (const k of ['kills', 'deaths', 'assists', 'betrayals', 'suicides'])
+            c[k] += p[k];
+        c.score += Math.max(0, p.score);
+        c.bestSpree = Math.max(c.bestSpree, p.spree);
+        let medals = 0, headshots = 0;
+        for (const [name, n] of Object.entries(p.medals)) {
+            c.medals[name] = (c.medals[name] || 0) + n;
+            medals += n;
+        }
+        for (const [d, [kills, deaths, heads]] of Object.entries(p.weapons)) {
+            const w = c.weapons[d] || (c.weapons[d] = [0, 0, 0]);
+            w[0] += kills;
+            w[1] += deaths;
+            w[2] += heads;
+            headshots += heads;
+        }
+        c.headshots += headshots;
+        c.recent.unshift({ at, map: game.map, playlist: game.playlist, ranked: game.ranked, teams: game.teams,
+            won: p.won, tied: p.tied, place: p.standing + 1, score: p.score, kills: p.kills, deaths: p.deaths,
+            assists: p.assists, medals });
+        c.recent.length = Math.min(c.recent.length, RECENT_GAMES);
+        careers.set(p.xuid, c);
+    }
+    saveCareers();
+    log('game result:', JSON.stringify(game.map), JSON.stringify(game.playlist || 'custom game'), 'for',
+        known.map((p) => JSON.stringify(accounts.get(p.xuid).gamertag)).join(', '));
+    return null;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // title storage: the game's own HTTP/1.0 client (no Host header, needs an exact "Content-Length: n" header)
 
 const TITLE_PREFIX = /^\/storage\/title\/tracked\/\d+\/[^/]+\/(.+)$/;
@@ -1755,6 +1996,14 @@ const storage = net.createServer((sock) => {
             const data = m ? storageFile(m[1]) : null;
             storageReply(sock, data ? 200 : 404, data || Buffer.alloc(0));
         } else if (method === 'POST' && /^\/upload_server\/stats\.ashx$/i.test(p)) {
+            // the game sends its campaign results and matchmaking quality here too: only a multiplayer game is kept.
+            // Always DONE: the game would only send it again.
+            const type = (/\r\ncontent-type:\s*([^\r]*)/i.exec(head) || [])[1] || '';
+            if (/x-halo3-multi/i.test(type)) {
+                const why = routeGameResult(buf.subarray(end + 4, end + 4 + length), plainIp(sock.remoteAddress));
+                if (why)
+                    log('game result not kept:', why);
+            }
             storageReply(sock, 200, Buffer.from('DONE'));
         } else {
             storageReply(sock, 404, Buffer.alloc(0));

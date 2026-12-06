@@ -12,7 +12,7 @@
 
 typedef unsigned long long u64;
 
-#define BOT_PROFILES 64                              // bots remembered (the game has 32)
+#define BOT_PROFILES 256                             // bots remembered: every persona (mp_bots_personas.inl has 150)
 #define BOT_PROFILES_BATCH 16                        // xuids the server answers about in one call
 #define BOT_PROFILES_FRESH_US (3ull * 60 * 1000000)  // a bot's numbers are asked again after this (it may have played)
 
@@ -27,6 +27,9 @@ static const unsigned short k_global_columns[] = { G_EXP, G_PENALTY, G_FIRST, G_
     G_RANKED_PLAYED, G_RANKED_WON, G_SOCIAL_COMPLETED, G_SOCIAL_PLAYED, G_SOCIAL_WON };
 static const unsigned short k_custom_columns[] = { C_COMPLETED, C_WON };
 static const unsigned short k_playlist_columns[] = { P_COMPLETED, P_PLAYED, P_WON, P_SKILL };
+// the TrueSkill rating the server works out after each match, as doubles (server/server.js MU_COLUMN, SIGMA_COLUMN)
+enum { R_MU = 63, R_SIGMA = 64 };
+static const unsigned short k_rating_columns[] = { R_MU, R_SIGMA };
 #define COUNT(a) ((unsigned int)(sizeof(a) / sizeof((a)[0])))
 
 typedef struct {
@@ -35,6 +38,10 @@ typedef struct {
     unsigned int asked_view;
     unsigned int stats_view; // the playlist the playlist part of stats is from
     port_bot_stats stats;
+    unsigned int asked_rating_view;
+    unsigned int rating_view; // the playlist rating below is from (0: none known)
+    int rating_valid;
+    double mu, sigma;
 } bot_entry;
 
 static struct {
@@ -61,6 +68,7 @@ static bot_entry *find_locked(u64 xuid)
 typedef struct {
     unsigned int count;
     unsigned int playlist_view;
+    unsigned int rating_view;
     u64 xuids[BOT_PROFILES_BATCH];
 } fetch_job;
 
@@ -81,6 +89,18 @@ static long column(const port_live_stats_view *view, unsigned int row, unsigned 
     return column_value(view, row, id, &found);
 }
 
+static double column_double(const port_live_stats_view *view, unsigned int row, unsigned int id, int *found)
+{
+    const port_live_property *c = view->columns + (unsigned long)row * view->column_count;
+    for (unsigned int i = 0; i < view->rows[row].column_count; i++)
+        if (c[i].id == id && (c[i].type == PORT_LIVE_PROP_DOUBLE || c[i].type == PORT_LIVE_PROP_FLOAT)) {
+            *found = 1;
+            return c[i].double_val;
+        }
+    *found = 0;
+    return 0;
+}
+
 static int row_of(const port_live_stats_view *view, u64 xuid)
 {
     for (unsigned int r = 0; r < view->row_count; r++)
@@ -92,17 +112,21 @@ static int row_of(const port_live_stats_view *view, u64 xuid)
 static PORT_MS_ABI void fetch(const void *data)
 {
     const fetch_job *job = (const fetch_job *)data;
-    port_live_stats_row rows[3][BOT_PROFILES_BATCH];
+    port_live_stats_row rows[4][BOT_PROFILES_BATCH];
     port_live_property global[BOT_PROFILES_BATCH * COUNT(k_global_columns)];
     port_live_property custom[BOT_PROFILES_BATCH * COUNT(k_custom_columns)];
     port_live_property playlist[BOT_PROFILES_BATCH * COUNT(k_playlist_columns)];
-    port_live_stats_view views[3];
+    port_live_property rating[BOT_PROFILES_BATCH * COUNT(k_rating_columns)];
+    port_live_stats_view views[4];
     __builtin_memset(views, 0, sizeof(views));
-    const unsigned short *ids[3] = { k_global_columns, k_custom_columns, k_playlist_columns };
-    const unsigned int counts[3] = { COUNT(k_global_columns), COUNT(k_custom_columns), COUNT(k_playlist_columns) };
-    port_live_property *columns[3] = { global, custom, playlist };
-    const unsigned int view_ids[3] = { VIEW_GLOBAL, VIEW_CUSTOM, job->playlist_view };
-    const unsigned int view_count = job->playlist_view ? 3u : 2u;
+    // global, custom, then the playlist's numbers and its rating when there is a playlist (the rating's index is 3
+    // either way: with no playlist view there is no rating view either)
+    const unsigned short *ids[4] = { k_global_columns, k_custom_columns, k_playlist_columns, k_rating_columns };
+    const unsigned int counts[4] = { COUNT(k_global_columns), COUNT(k_custom_columns), COUNT(k_playlist_columns),
+        COUNT(k_rating_columns) };
+    port_live_property *columns[4] = { global, custom, playlist, rating };
+    const unsigned int view_ids[4] = { VIEW_GLOBAL, VIEW_CUSTOM, job->playlist_view, job->rating_view };
+    const unsigned int view_count = !job->playlist_view ? 2u : job->rating_view ? 4u : 3u;
     for (unsigned int v = 0; v < view_count; v++) {
         views[v].view_id = view_ids[v];
         views[v].column_count = counts[v];
@@ -148,11 +172,23 @@ static PORT_MS_ABI void fetch(const void *data)
         }
         e->stats = s;
         e->stats_view = stats_view;
+        if (view_count == 4) {
+            // no row: the server has no rating for this bot in this playlist (it has not played there yet)
+            const int r = row_of(&views[3], job->xuids[i]);
+            int has_mu = 0, has_sigma = 0;
+            const double mu = r < 0 ? 0 : column_double(&views[3], (unsigned int)r, R_MU, &has_mu);
+            const double sigma = r < 0 ? 0 : column_double(&views[3], (unsigned int)r, R_SIGMA, &has_sigma);
+            e->rating_view = job->rating_view;
+            e->rating_valid = has_mu && has_sigma && sigma > 0;
+            e->mu = e->rating_valid ? mu : 0;
+            e->sigma = e->rating_valid ? sigma : 0;
+        }
     }
     unlock();
 }
 
-PORT_MS_ABI void port_bot_profiles_request(const unsigned long long *xuids, unsigned int count, unsigned int playlist_view)
+PORT_MS_ABI void port_bot_profiles_request(const unsigned long long *xuids, unsigned int count, unsigned int playlist_view,
+    unsigned int rating_view)
 {
     if (xuids == 0 || count == 0 || !port_live_enabled() || !port_live_signed_in())
         return;
@@ -160,6 +196,7 @@ PORT_MS_ABI void port_bot_profiles_request(const unsigned long long *xuids, unsi
     fetch_job job;
     job.count = 0;
     job.playlist_view = playlist_view;
+    job.rating_view = playlist_view ? rating_view : 0;
     for (unsigned int i = 0; i < count; i++) {
         if (xuids[i] == 0)
             continue;
@@ -178,10 +215,12 @@ PORT_MS_ABI void port_bot_profiles_request(const unsigned long long *xuids, unsi
             __builtin_memset(e, 0, sizeof(*e));
             e->xuid = xuids[i];
         }
-        const int due = e->asked_us == 0 || now - e->asked_us > BOT_PROFILES_FRESH_US || e->asked_view != playlist_view;
+        const int due = e->asked_us == 0 || now - e->asked_us > BOT_PROFILES_FRESH_US || e->asked_view != playlist_view ||
+            e->asked_rating_view != job.rating_view;
         if (due) {
             e->asked_us = now;
             e->asked_view = playlist_view;
+            e->asked_rating_view = job.rating_view;
         }
         unlock();
         if (!due)
@@ -208,6 +247,22 @@ PORT_MS_ABI int port_bot_profiles_get(unsigned long long xuid, unsigned int play
         *out = e->stats;
         if (e->stats_view != playlist_view || playlist_view == 0)
             out->playlist_valid = 0;
+    }
+    unlock();
+    return known;
+}
+
+PORT_MS_ABI int port_bot_profiles_get_rating(unsigned long long xuid, unsigned int rating_view, double *mu, double *sigma)
+{
+    int known = 0;
+    lock();
+    const bot_entry *e = find_locked(xuid);
+    if (e != 0 && xuid != 0 && rating_view != 0 && e->rating_view == rating_view && e->rating_valid) {
+        known = 1;
+        if (mu)
+            *mu = e->mu;
+        if (sigma)
+            *sigma = e->sigma;
     }
     unlock();
     return known;

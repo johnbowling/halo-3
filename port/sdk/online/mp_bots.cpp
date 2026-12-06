@@ -644,7 +644,7 @@ static bool add_virtual_bot_peer(c_network_session *session, unsigned __int64 fo
     if (!membership->add_peer(free_peer, (e_network_session_peer_state)8, peer_version, &bot_addr, party_nonce, join_nonce))
         return false;
 
-    int persona_idx = pick_unused_persona(membership);
+    int persona_idx = bot_profile_pick_persona(membership); // near the lobby's people's rating (mp_bots_profiles.inl)
     const s_bot_persona &persona = k_bot_personas[persona_idx];
 
     s_player_identifier pid;
@@ -684,7 +684,7 @@ static bool add_virtual_bot_peer(c_network_session *session, unsigned __int64 fo
     cfg.cheat_flags = 0;
     cfg.player_flags = 0;          // ban flags: never banned
     cfg.experience_growth_banned = false;
-    cfg.repeated_play_coefficient = 0;
+    cfg.repeated_play_coefficient = 100; // a new opponent to this machine every time: a match counts in full for it
     cfg.desired_team_index = -1;
     bot_profile_start_statistics(&cfg); // its own rank and skill (mp_bots_profiles.inl), not the host's
 
@@ -937,7 +937,7 @@ static const long k_bot_map_file_version = 3; // 3: the survey's special links a
 // BUMP THIS whenever the way the graph is built changes (what counts as ground, a wall, a link, how positions are
 // scored). Every remembered map is then learned afresh instead of being used as the old rules left it.
 // 2: waypoints stand a body's width clear of walls. 3: no links down through a floor to the storey below.
-static const long k_bot_map_builder_version = 8; // 4: ledges up to k_bot_hop are jumped. 5: the survey (mp_bots_survey.inl). 6: pre-built maps shipped in the game (mp_bots_shipped.inl). 7: player training no longer edits a surveyed map. 8: the floor kept for walking on (mp_bots_surface.inl)
+static const long k_bot_map_builder_version = 9; // 9: Forge variants surveyed where they are played (maps saved from 8 on those were of the wrong place). 4: ledges up to k_bot_hop are jumped. 5: the survey (mp_bots_survey.inl). 6: pre-built maps shipped in the game (mp_bots_shipped.inl). 7: player training no longer edits a surveyed map. 8: the floor kept for walking on (mp_bots_surface.inl)
 #define BOT_MAP_MAX_DOUBTS 256
 
 // Something bots gave up on: a link they kept getting stuck on, or a waypoint they could not reach. One match of
@@ -989,6 +989,7 @@ struct s_bot_map_memory {
 };
 
 static s_bot_map_memory g_map_memory;
+static bool g_map_force_survey; // the next map build surveys the level as it stands (see nav_ensure_built)
 // The waypoints as the file has them: what the graph was before anything bots gave up on in this match.
 static s_bot_waypoint g_map_shadow[BOT_MAX_WAYPOINTS];
 
@@ -2469,7 +2470,7 @@ static unsigned long bot_map_layout_hash(const c_map_variant *variant)
 // What the bots' map depends on beyond the level itself: the large solid objects standing on it (crates, walls,
 // machines, scenery), each by what it is and where it stands to the nearest world unit. Weapons, flags, hills and
 // spawn points do not count, so game types that place the same solid objects share one map. Taken in any order.
-static unsigned long bot_map_terrain_hash(void)
+static unsigned long bot_map_terrain_hash(unsigned long *out_count = 0)
 {
     s_data_array *objs = tls_object_header_data();
     if (!objs || !objs->data)
@@ -2512,6 +2513,8 @@ static unsigned long bot_map_terrain_hash(void)
             port_write_error(line);
         }
     }
+    if (out_count)
+        *out_count = count;
     return bot_map_hash_bytes(2166136261ul ^ sum, &count, sizeof(count));
 }
 
@@ -2788,7 +2791,15 @@ static bool bot_map_memory_begin(void)
     unsigned int status = port_storage_data_read(g_map_memory.name, g_map_file_buffer, sizeof(g_map_file_buffer), &size);
     const s_bot_map_file_header *header = (const s_bot_map_file_header *)g_map_file_buffer;
     const s_bot_waypoint *in = (const s_bot_waypoint *)(g_map_file_buffer + sizeof(s_bot_map_file_header));
-    const char *why = (status != 0) ? "not played before" : 0;
+    // (Sims only, HALO3_BOT_SIM_SURVEY=1: neither this machine's file nor the shipped map, but the level surveyed as it
+    // loads, as a Forge map variant is - to test the survey itself.)
+    bool sim_survey = bot_sim_enabled() && getenv("HALO3_BOT_SIM_SURVEY") != 0;
+    // (And after pieces of a Forge map appeared some seconds into the match - "place at start: no" - the map is
+    // surveyed again as it now stands, whatever was saved or shipped: see nav_ensure_built.)
+    const bool forced = g_map_force_survey;
+    g_map_force_survey = false;
+    const char *why = (status != 0) ? "not played before" : sim_survey ? "surveyed afresh (sim)" :
+        forced ? "surveyed again: more of the map appeared" : 0;
     long file_specials = 0;
     // What is kept of an older file when the map comes with the game: matches played and where bots fell.
     static s_bot_map_file_header s_older;
@@ -2796,7 +2807,7 @@ static bool bot_map_memory_begin(void)
     // The personal file first; if it cannot be used as it is, the shipped map (once).
     for (int pass = 0; pass < 2; pass++) {
     if (pass == 1) {
-        if (!why || bot_nav_bake_enabled())
+        if (!why || bot_nav_bake_enabled() || sim_survey || forced)
             break;
         unsigned int shipped = bot_map_shipped_fill();
         if (shipped == 0)
@@ -3553,8 +3564,44 @@ static void nav_ensure_built(long current_tick)
     long scenario_key = (long)(size_t)global_scenario;
     if (scenario_key == 0)
         return;
-    // Rebuild on new map or new match (game_time restarted).
-    if (g_nav.built_for_scenario != scenario_key || current_tick < g_nav.last_trail_tick - 60) {
+    // Rebuild on new map or new match (game_time restarted). The clock is watched here, every tick: on a surveyed map
+    // nothing else moves last_trail_tick on, so two matches in a row on one level (two Forge variants of Sandbox) were
+    // played on the first one's map.
+    static long s_seen_tick = -1;
+    bool restarted = (s_seen_tick >= 0 && current_tick < s_seen_tick - 60);
+    s_seen_tick = current_tick;
+    // More of the map some seconds in: a Forge map's pieces set not to be placed at the start (floors and walls that
+    // appear in mid-air 10-15 s into the match) were not there when the map was made. In the first minute, every
+    // three seconds, the solid objects are counted again (from 1.5 s in, when everything placed at the start is
+    // there); more of them than before, and the map is made again from the level as it now stands. (A count, not the
+    // hash: a crate knocked about by a grenade is not a new piece of the map.) At most three times a match.
+    static unsigned long s_solid_base;
+    static int s_regrowths;
+    if (restarted || g_nav.built_for_scenario != scenario_key)
+        s_regrowths = 0;
+    bool grown = false;
+    if (!restarted && g_nav.built_for_scenario == scenario_key && g_map_memory.active && !bot_nav_bake_enabled() &&
+        current_tick >= 45 && current_tick <= 1800 && (current_tick % 90) == 45 && s_regrowths < 3)
+    {
+        unsigned long n = 0;
+        bot_map_terrain_hash(&n);
+        if (current_tick == 45) {
+            s_solid_base = n;
+        } else if (n >= s_solid_base + 5) {
+            // (Five or more: a player's deployable cover is a solid object too, one at a time; a Forge map's late
+            // pieces come in by the dozen.)
+            if (bot_tele_on()) {
+                char line[120];
+                csnzprintf(line, sizeof(line), "botsim REGROW t=%ld solids=%lu was=%lu\n", current_tick, n, s_solid_base);
+                bot_tele_out(line);
+            }
+            s_solid_base = n;
+            s_regrowths++;
+            g_map_force_survey = true;
+            grown = true;
+        }
+    }
+    if (g_nav.built_for_scenario != scenario_key || current_tick < g_nav.last_trail_tick - 60 || restarted || grown) {
         // (What was learned in the match just left, if it never got written.)
         if (g_map_memory.active && g_map_memory.dirty && g_map_memory.saved)
             bot_map_memory_save(current_tick);
@@ -3859,6 +3906,10 @@ static int nav_find_nearest_reachable(const real_point3d &pos, long ignore_unit,
                 return near_node[k];
         }
     }
+    // (Not one a long way over or under it: a map that does not cover where the bot is - a Forge court far below the
+    // floor the map was made on - gives it no waypoint at all, rather than one it can never get to.)
+    if (best[0] >= 0 && fabsf(g_nav.nodes[best[0]].pos.z - pos.z) > 15.0f)
+        return -1;
     return best[0];
 }
 
@@ -9603,6 +9654,10 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     // since the last tick (pushing at an angle against a railing, a player slides along it)?
     const real_vector3d moved_vec = { my_pos.x - brain.last_pos.x, my_pos.y - brain.last_pos.y, 0.0f };
     const float moved_up = my_pos.z - brain.last_pos.z;
+    // The bottom of the map for this bot: never above the floor it stands on. (A map out of date with where the game
+    // is - a Forge court built far under the level's own floor - put every bot "over a bottomless drop" on solid
+    // ground, in every direction, and none of them moved.)
+    const float floor_bottom_here = (nav_floor_bottom() < my_pos.z - 1.5f) ? nav_floor_bottom() : my_pos.z - 1.5f;
     // How far below the bot's feet the ground is at a point that way: 0 when something solid is in the way before
     // it, 99 when there is none within max_drop.
     auto drop_toward = [&](float world_yaw, float dist, float max_drop) -> float {
@@ -9621,7 +9676,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             if (!bot_ray_solid(again, down, me->unit_index, &t, &level))
                 return 99.0f;
         }
-        if (chest.z - t * (max_drop + 0.62f) < nav_floor_bottom())
+        if (chest.z - t * (max_drop + 0.62f) < floor_bottom_here)
             return 99.0f; // something solid, but under the bottom of the map
         // Downhill and too steep to stand on: a slide, not a floor. What counts is where it ends: on level ground a
         // little further on and further down (the banked foot of a wall, the side of a ramp), or nowhere (the rim
@@ -9636,7 +9691,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 if (!bot_ray_solid(further, deep, me->unit_index, &t2, &level2))
                     return 99.0f;
                 float fall = t2 * (max_drop + 0.62f + 1.5f);
-                if (chest.z - fall < nav_floor_bottom())
+                if (chest.z - fall < floor_bottom_here)
                     return 99.0f;
                 if (level2 >= k_bot_steep)
                     return fall - 0.62f;
@@ -9724,7 +9779,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                     // Where it comes down: only where players walk. (The top of the railing round a map, and the
                     // rim outside it, are solid too.)
                     real_point3d land = { over.x, over.y, over.z + down.k * tl };
-                    if (land.z < nav_floor_bottom())
+                    if (land.z < floor_bottom_here)
                         return;
                     dbg_land[k] = (int)((land.z - my_pos.z) * 100.0f);
                     // (At the height they walk at, when it is not a drop down: the top of a railing and the rim
@@ -10141,8 +10196,9 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     // holding a spot, fighting, falling back or riding. Whatever kept it still (a waypoint just over its head,
     // a stop short of a pad, a step it reads as "there"), that is being stuck, and is dealt with as such.
     {
-        bool idle_ok = holding || best_enemy_unit || retreating || in_vehicle || on_portal_ride || !has_nav_target ||
-            !on_ground;
+        // (Off the ground counts too: a bot wedged on a lip the game takes for mid-air hangs there motionless. One
+        // really in the air has moved well over a unit in four seconds.)
+        bool idle_ok = holding || best_enemy_unit || retreating || in_vehicle || on_portal_ride || !has_nav_target;
         bool far_to_go = (task.kind != _bot_task_none && vec_dist(my_pos, task.pos) > 3.0f) ||
             (brain.route_step_node >= 0 && vec_dist(my_pos, nav_target) > 0.6f);
         if (idle_ok || !far_to_go || brain.idle_watch_tick == 0 || now_tick < brain.idle_watch_tick ||
