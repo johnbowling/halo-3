@@ -924,8 +924,8 @@ static int build_level_items(int pane_index, const guide_level *level, guide_ite
             const char *text;
         } k_menu[] = {
             { GUIDE_ITEM_RESUME, 0, "Resume Game" },
+            { GUIDE_ITEM_PROFILES, 0, "Manage Profiles" },
             { GUIDE_ITEM_CONNECT_LIVE, 0, 0 },
-            { GUIDE_ITEM_PROFILES, 0, "Profiles" },
             { GUIDE_ITEM_BLADE, GUIDE_BLADE_ACHIEVEMENTS, "Achievements" },
             { GUIDE_ITEM_BLADE, GUIDE_BLADE_FRIENDS, "Friends" },
             { GUIDE_ITEM_BLADE, GUIDE_BLADE_PLAYERS, "Recent Players" },
@@ -973,7 +973,7 @@ static int build_level_items(int pane_index, const guide_level *level, guide_ite
         {
             guide_item *item = &items[count++];
             item->id = GUIDE_ITEM_CLOSE_GAME;
-            copy(item->text, GUIDE_LABEL, "Close Game");
+            copy(item->text, GUIDE_LABEL, "Quit Game");
             item->enabled = 1;
         }
         break;
