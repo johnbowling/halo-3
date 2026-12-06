@@ -4,6 +4,9 @@
 #include "interface/gui_widget.h"
 #include "interface/core_widget_definition.h"
 #include "interface/c_gui_screen_widget.h"
+#if defined(HALO3_64BIT)
+#include "interface/gui_screens/main_menu/gui_screen_main_menu.h"
+#endif
 #include "math/real_math_types.h"
 #include <string.h>
 #include "math/real_math.h"
@@ -625,4 +628,34 @@ void c_gui_text_widget::assemble_render_data(s_gui_widget_render_data *render_da
     ustrnzcpy(render_text, get_text(), text_length);
     if (get_text_internal()->get_render_uppercase())
         ustrnupr(render_text, NUMBEROF(text_render_data->text));
+
+#if defined(HALO3_64BIT)
+    // The PC Guide prompt adds a third shortcut online. Keyboard prompts can be wider than
+    // the footer's background, so fit the resolved glyphs to the menu panel's inner edge.
+    c_gui_widget *parent = get_parent();
+    if (parent && parent->m_type == _gui_button_key_widget &&
+        (text_source.source_id == _main_menu_string_main_menu_online ||
+            text_source.source_id == _main_menu_string_main_menu_offline))
+    {
+        auto *screen = get_parent_screen();
+        if (screen && screen->m_name == _main_menu_string_main_menu)
+        {
+            constexpr long k_main_menu_panel_background = 0x2462;
+            for (auto *group = screen->get_children(); group; group = group->get_next())
+            {
+                c_gui_widget *panel = group->get_child_widget(_gui_bitmap_widget, k_main_menu_panel_background);
+                if (!panel)
+                    continue;
+                gui_real_rectangle2d panel_bounds;
+                panel->get_unprojected_bounds(&panel_bounds, true, true, false);
+                const auto &edge = panel_bounds.points[3];
+                real_point3d panel_right = { edge.x, edge.y, panel->get_animated_state()->position.z };
+                gui_real_rectangle2d::transform_real_point3d(&panel_right, window_bounds);
+                const float right_edge = panel_right.x - 6.0f * text_render_data->scale;
+                user_interface_text_fit_single_line(text_render_data, render_text, right_edge);
+                break;
+            }
+        }
+    }
+#endif
 }

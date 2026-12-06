@@ -958,6 +958,27 @@ static __forceinline void user_interface_text_set_font(c_draw_string *draw, long
     draw->m_font_id = (e_font_id)clamped;
     draw->m_font_header = font_get_header(clamped);
 }
+#if defined(HALO3_64BIT)
+void user_interface_text_fit_single_line(s_user_interface_text_render_data *data, const wchar_t *text, float right_edge)
+{
+    const float available = right_edge - data->bounds.x0;
+    if (available <= 0.0f || !text[0])
+        return;
+
+    // Measure the resolved text without the clipping that applies when drawing it.
+    const rectangle2d measure_area = { 0, 0, 1024, 8192 };
+    c_user_interface_draw_string draw;
+    user_interface_text_set_font(&draw, data->font);
+    draw.set_style((e_text_style)data->style);
+    draw.set_bounds(&measure_area);
+    c_font_cache cache;
+    rectangle2d ink;
+    if (draw.compute_wchar_string_bounds(&cache, text, &ink, nullptr) && ink.x1 > 0 &&
+        ink.x1 * data->scale > available)
+        data->scale = available / ink.x1;
+}
+#endif
+
 static __forceinline short user_interface_text_tab_count(const c_draw_string *draw)
 {
     return draw->m_tab_count;
