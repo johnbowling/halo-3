@@ -1,0 +1,27 @@
+name: Feature / QoL Request
+description: Suggest an opt-in PC quality-of-life option or improvement.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This project prioritizes **faithfulness to retail Halo 3 (2007)**. Quality-of-life improvements are considered as **opt-in settings** that leave retail behavior as the default.
+  - type: textarea
+    id: description
+    attributes:
+      label: What would you like to see?
+      description: Describe the feature or setting clearly.
+    validations:
+      required: true
+  - type: textarea
+    id: rationale
+    attributes:
+      label: Why is this useful?
+      description: What problem does it solve on modern PC hardware or online play?
+    validations:
+      required: true
+  - type: textarea
+    id: faithfulness
+    attributes:
+      label: Retail faithfulness
+      description: Should this be opt-in with retail behavior as the default? Are there any competitive/multiplayer implications?
