@@ -121,6 +121,7 @@ extern __declspec(thread) chud_scripting_globals_tls *g_chud_scripting_globals;
 #include "scenario/scenario_tag.h"
 #include "scenario/scenario_player_starting_location.h"
 #include "simulation/player_action.h"
+#include "simulation/game_interface/simulation_game_action.h"
 #include "game/aim_assist.h"
 #include "camera/first_person_camera.h"
 #include "networking/transport/transport_security.h"
@@ -9807,6 +9808,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
 
     // ---- 6. Firing, Shot-Melee Combos, Cover-Flush Grenades, Equipment, Reload & Pickups ----
     float primary_trigger = 0.0f;
+    bool release_charge = false;
 
     // Helper check: make sure no teammate is right next to a grenade target before tossing.
     auto grenade_safe_from_allies = [&](const real_point3d &target_pt) -> bool {
@@ -9974,16 +9976,17 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         if (charge_trigger != NONE) {
             const auto &trigger = primary_weapon->triggers[charge_trigger];
             const bool charging = trigger.state == 1;
-            // Hold the input through wind-up. Once the weapon enters its charged state, release it.
-            // Losing the shot during wind-up removes the input so the engine can cancel.
             const float charge_cone = charging ? fire_cone + 0.08f : fire_cone;
-            const bool ready = primary_weapon->ready_ticks == 0 && primary_weapon->time_184 == 0 &&
-                (primary_weapon->control_flags & (1u << 5)) == 0 && !primary_weapon->weapon_flags.test(1);
-            if (can_shoot && (charging || (trigger.state == 0 && ready)) &&
-                aim_err < charge_cone && !ally_in_line_of_fire(best_enemy_dist))
-            {
-                primary_trigger = 1.0f;
-                flags |= (1UL << 18);
+            if (can_shoot && aim_err < charge_cone && !ally_in_line_of_fire(best_enemy_dist)) {
+                release_charge = trigger.state == 2;
+                const bool rearmed = primary_definition->triggers[charge_trigger].behavior != 6 ||
+                    (trigger.flags & 1) != 0;
+                const bool ready = rearmed && primary_weapon->ready_ticks == 0 && primary_weapon->time_184 == 0 &&
+                    (primary_weapon->control_flags & (1u << 5)) == 0 && !primary_weapon->weapon_flags.test(1);
+                if (charging || (trigger.state == 0 && ready)) {
+                    primary_trigger = 1.0f;
+                    flags |= (1UL << 18);
+                }
             }
         } else if (can_shoot && aim_err < fire_cone && !ally_in_line_of_fire(best_enemy_dist)) {
             // Fast trigger cycling: 5-on/1-off up close (max AR/SMG melt + instant BR/Magnum edge),
@@ -10202,6 +10205,22 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         flags &= ~((1UL << 18) | (1UL << 28));
         if ((flags & (1UL << 6)) == 0)
             primary_trigger = 0.0f;
+    }
+
+    if (charge_trigger != NONE) {
+        const auto state = primary_weapon->triggers[charge_trigger].state;
+        const bool interrupted = (flags & ((1UL << 4) | (1UL << 5) | (1UL << 6) | (1UL << 28))) != 0;
+        // A trigger release from full charge fires. Cancel through the native recovery path instead,
+        // including on the last wind-up tick when the weapon would otherwise advance to full charge.
+        if ((state == 1 && (primary_trigger == 0.0f || interrupted)) ||
+            (state == 2 && (!release_charge || interrupted))) {
+            weapon_trigger_recover(primary_weapon_index, charge_trigger, false);
+            if (primary_weapon->weapon_state == charge_trigger + 7)
+                weapon_set_state(primary_weapon_index, 0, true);
+            simulation_action_weapon_state_update(primary_weapon_index);
+            flags &= ~(1UL << 18);
+            primary_trigger = 0.0f;
+        }
     }
 
     // Clamp bit-packed fields to player_action_encode ranges so bitstream encoding & Theater films stay valid.
