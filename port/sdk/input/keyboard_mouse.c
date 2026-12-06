@@ -151,6 +151,7 @@ static float mouse_look_scale(double dx, double dy, unsigned long dt_ms)
 
 #define PORT_INPUT_MOUSE_SOURCE_THRESHOLD 8
 static volatile int g_last_source_is_kbm;
+static volatile int g_mouse_travel; // pixels the pointer moved since the controller was last used
 
 // Window dispatch and the title's event drain share the window input lock. A button
 // keeps its own position even if the mouse moves again between two UI updates.
@@ -338,8 +339,11 @@ PORT_MS_ABI void port_input_mouse_wheel(int notches)
 
 PORT_MS_ABI void port_input_mouse_motion(int dx, int dy)
 {
+    // the distance moved since the controller was last used: a slow movement of many small steps counts too, a
+    // bumped mouse's few pixels do not
     const int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
-    if (adx + ady >= PORT_INPUT_MOUSE_SOURCE_THRESHOLD)
+    const int moved = __atomic_add_fetch(&g_mouse_travel, adx + ady < 1 << 20 ? adx + ady : 1 << 20, __ATOMIC_RELAXED);
+    if (moved >= PORT_INPUT_MOUSE_SOURCE_THRESHOLD)
         __atomic_store_n(&g_last_source_is_kbm, 1, __ATOMIC_RELAXED);
     if (g_ui_cursor)
         return;
@@ -1273,6 +1277,7 @@ PORT_MS_ABI int port_input_last_source_is_kbm(void)
 
 PORT_MS_ABI void port_input_note_gamepad_activity(void)
 {
+    __atomic_store_n(&g_mouse_travel, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_last_source_is_kbm, 0, __ATOMIC_RELAXED);
 }
 

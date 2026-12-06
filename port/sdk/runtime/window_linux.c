@@ -1002,6 +1002,7 @@ static struct {
     uint32_t pointer_enter_serial;
     uint32_t last_serial;
     int grabbed, capture_seen;
+    int pad_hidden; // the pointer hidden while a controller was the last thing used
     double motion_frac_x, motion_frac_y;
 
     int wheel_v120_accum;
@@ -1506,7 +1507,7 @@ static void wl_update_cursor_image(void)
 {
     if (g_wl.pointer == 0 || !g_wl.pointer_inside)
         return;
-    if (g_wl.grabbed) {
+    if (g_wl.grabbed || g_wl.pad_hidden) {
         g_wl_api.proxy_marshal(g_wl.pointer, 0u, g_wl.pointer_enter_serial, NULL, 0, 0);
         return;
     }
@@ -2747,6 +2748,12 @@ static void wayland_poll_input(void)
         g_wl.capture_seen = capture;
         wl_mouse_grab(g_wl.focused && !g_wl.guide);
     }
+    // a controller was the last thing used: no pointer over the window, in the menus too, until the mouse moves
+    const int pad_hidden = !port_input_last_source_is_kbm();
+    if (pad_hidden != g_wl.pad_hidden) {
+        g_wl.pad_hidden = pad_hidden;
+        wl_update_cursor_image();
+    }
 
     // Non-blocking read of pending Wayland socket events into the default queue, safe alongside Mesa's WSI queue.
     while (g_wl_api.display_prepare_read(g_wl.display) != 0) {
@@ -3060,6 +3067,7 @@ static struct {
     unsigned long custom_cursor;
     int grabbed;
     int capture_seen;
+    int pad_hidden; // the pointer hidden while a controller was the last thing used
     unsigned int width, height;
     unsigned long extent_revision;
     int pointer_x, pointer_y, pointer_known, focused;
@@ -3200,6 +3208,17 @@ static void x11_raw_mouse_setup(void)
         g_x.XDefineCursor(g_x.display, g_x.window, g_x.custom_cursor);
 }
 
+// The window's pointer while it is not grabbed: none while a controller was the last thing used, else the game's.
+static void x11_define_pointer(void)
+{
+    if (g_x.pad_hidden && g_x.blank_cursor != 0 && g_x.XDefineCursor != 0)
+        g_x.XDefineCursor(g_x.display, g_x.window, g_x.blank_cursor);
+    else if (g_x.custom_cursor != 0 && g_x.XDefineCursor != 0)
+        g_x.XDefineCursor(g_x.display, g_x.window, g_x.custom_cursor);
+    else if (g_x.XUndefineCursor != 0)
+        g_x.XUndefineCursor(g_x.display, g_x.window);
+}
+
 static void x11_mouse_grab(int grab)
 {
     grab = grab && port_input_mouse_capture();
@@ -3216,10 +3235,7 @@ static void x11_mouse_grab(int grab)
     } else {
         if (g_x.XUngrabPointer != 0)
             g_x.XUngrabPointer(g_x.display, 0);
-        if (g_x.custom_cursor != 0 && g_x.XDefineCursor != 0)
-            g_x.XDefineCursor(g_x.display, g_x.window, g_x.custom_cursor);
-        else if (g_x.XUndefineCursor != 0)
-            g_x.XUndefineCursor(g_x.display, g_x.window);
+        x11_define_pointer();
     }
     g_x.grabbed = grab;
 }
@@ -3515,6 +3531,13 @@ static void x11_poll_input(void)
     if (capture != g_x.capture_seen) {
         g_x.capture_seen = capture;
         x11_mouse_grab(g_x.focused && !g_x.guide);
+    }
+    // a controller was the last thing used: no pointer over the window, in the menus too, until the mouse moves
+    const int pad_hidden = !port_input_last_source_is_kbm();
+    if (pad_hidden != g_x.pad_hidden) {
+        g_x.pad_hidden = pad_hidden;
+        if (!g_x.grabbed)
+            x11_define_pointer();
     }
     while (g_x.XPending(g_x.display) > 0) {
         x_event event;
