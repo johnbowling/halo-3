@@ -47,7 +47,7 @@ def parse(path):
                 continue
             if not line.startswith("botsim "):
                 continue
-            kind = line[7:8]
+            kind = line[7:].split(" ", 1)[0]  # (S2, SF, SU ... are other lines than S)
             f_ = dict(PAIR.findall(line))
             if kind == "M":
                 if f_.get("ev") == "start":
@@ -58,7 +58,7 @@ def parse(path):
                 elif f_.get("ev") == "end" and cur is not None:
                     cur["ended"] = True
                 continue
-            if cur is None or kind not in "SEKF":
+            if cur is None or kind not in ("S", "E", "K", "F"):
                 continue
             try:
                 t = int(f_["t"])

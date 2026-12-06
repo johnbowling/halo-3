@@ -136,6 +136,27 @@ static bool nav_obj_line_footing(const real_point3d &a, const real_point3d &b)
     return true;
 }
 
+// The line from one waypoint to another, at knee and at chest height, meets the vehicle before anything of the level
+// (or where the level leaves it clear). Leaves vehicles solid, as nav_obj_work has them.
+static bool nav_obj_blocks_line(const real_point3d &a, const real_point3d &b)
+{
+    static const float k_heights[2] = { 0.5f, 1.2f };
+    bool blocked = false;
+    for (int h = 0; h < 2 && !blocked; h++) {
+        real_point3d from = { a.x, a.y, a.z + k_heights[h] };
+        real_vector3d delta = { b.x - a.x, b.y - a.y, b.z - a.z };
+        float t_level = 1.0f, t_all = 1.0f;
+        g_nav_solid_vehicles = false;
+        bool hit_level = bot_ray_static(from, delta, &t_level);
+        g_nav_solid_vehicles = true;
+        bool hit_all = bot_ray_static(from, delta, &t_all);
+        if (hit_all && (!hit_level || t_all < t_level - 0.02f))
+            blocked = true;
+    }
+    g_nav_solid_vehicles = true;
+    return blocked;
+}
+
 // One piece of the work on one object (each a few hundred rays at most, so no tick stalls).
 static void nav_obj_work(s_nav_object &o)
 {
@@ -180,9 +201,9 @@ static void nav_obj_work(s_nav_object &o)
                 float px = a.x + ax * u - o.pos.x, py = a.y + ay * u - o.pos.y;
                 if (px * px + py * py > reach * reach)
                     continue;
-                bool fwd = false, back = false;
-                nav_test_edge(i, j, &fwd, &back);
-                if (!fwd)
+                // Closed only when it is the vehicle that is in the way. (Not the link's own rules tested again: a
+                // surveyed hop, climb, drop or gap fails the old walking test whether a vehicle is there or not.)
+                if (nav_obj_blocks_line(a, b))
                     nav_obj_cut(o, i, j);
             }
         }

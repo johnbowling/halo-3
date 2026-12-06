@@ -16,7 +16,7 @@ def main():
     for path in sys.argv[1:]:
         bots = {}
         for line in open(path, errors="replace"):
-            if not line.startswith("botsim S"):
+            if not line.startswith("botsim S "):
                 continue
             k = dict(re.findall(r"(\w+)=(-?\w+)", line))
             b = bots.setdefault(int(k["p"]), {"n": 0, "idle": 0, "run": 0, "best": 0, "where": None})

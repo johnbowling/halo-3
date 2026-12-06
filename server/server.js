@@ -114,7 +114,9 @@ try {
 // counts once. Kept on disk and apart from the sessions themselves: a result still counts when it arrives after its
 // session is gone (the host left first, or this server was restarted in the middle of the match).
 // session id -> { players: Set of xuids that were in it, hosts: Set of xuids that hosted it (their machine runs its
-// bots), stats: Map xuid -> { before, closed }, touched: time }
+// bots), stats: Map xuid -> { before, closed, matchNo, skill }, matchNo: the match being played (each one numbered
+// when its opening results come), opened: when they last came, ended: its closing results have come, skillSettings: the playlist's TrueSkill settings,
+// touched: time }
 const MATCHES_FILE = path.join(DATA_DIR, 'matches.json');
 const MATCH_KEEP_MS = 6 * 3600000;
 const matches = new Map();
@@ -122,7 +124,8 @@ try {
     for (const [sid, m] of Object.entries(JSON.parse(fs.readFileSync(MATCHES_FILE, 'utf8'))))
         if (Date.now() - m.touched < MATCH_KEEP_MS)
             matches.set(sid, { players: new Set(m.players), hosts: new Set(m.hosts || []),
-                stats: new Map(Object.entries(m.stats)), touched: m.touched });
+                stats: new Map(Object.entries(m.stats)), touched: m.touched, matchNo: m.matchNo || 0,
+                opened: m.opened || 0, ended: !!m.ended, skillSettings: m.skillSettings || null });
 } catch (e) {
     if (e.code !== 'ENOENT')
         throw e;
@@ -139,7 +142,8 @@ let statsTimer = null;
 function writeStatsFiles() {
     statsTimer = null;
     const kept = Object.fromEntries([...matches].map(([sid, m]) =>
-        [sid, { players: [...m.players], hosts: [...m.hosts], stats: Object.fromEntries(m.stats), touched: m.touched }]));
+        [sid, { players: [...m.players], hosts: [...m.hosts], stats: Object.fromEntries(m.stats), touched: m.touched,
+            matchNo: m.matchNo || 0, opened: m.opened || 0, ended: !!m.ended, skillSettings: m.skillSettings || null }]));
     for (const [file, value] of [[STATS_FILE, Object.fromEntries(stats)], [MATCHES_FILE, kept]]) {
         const tmp = file + '.tmp';
         fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
@@ -212,6 +216,11 @@ function saveAchievements() {
 // a restart (systemd sends SIGTERM) must not lose the results or the friends of the last second
 for (const signal of ['SIGTERM', 'SIGINT'])
     process.on(signal, () => {
+        for (const m of matches.values()) // a match whose results are still settling: rate it now
+            if (m.skillTimer) {
+                clearTimeout(m.skillTimer);
+                rateMatch(m, m.skillXuid);
+            }
         if (statsTimer) {
             clearTimeout(statsTimer);
             writeStatsFiles();
@@ -230,7 +239,8 @@ for (const signal of ['SIGTERM', 'SIGINT'])
 function matchPlayers(sid, xuids, hosts = []) {
     let match = matches.get(sid);
     if (!match)
-        matches.set(sid, match = { players: new Set(), hosts: new Set(), stats: new Map(), touched: 0 });
+        matches.set(sid, match = { players: new Set(), hosts: new Set(), stats: new Map(), touched: 0, matchNo: 0,
+            opened: 0, ended: false, skillSettings: null });
     match.touched = Date.now();
     for (const xuid of xuids)
         if (match.players.size < 64)
@@ -634,9 +644,25 @@ function writeStats(session, xuid, body) {
     const opening = !!global && !(global.properties.get('1000000A') > 0) && !(global.properties.get('1000000D') > 0);
     const t = now();
     session.touched = t;
+    // A matchmaking match is numbered when its opening results come (every machine sends them within moments of each
+    // other; the next match's come after this one's closing results, or a whole match later), and a player's record
+    // belongs to one numbered match: so a player who quit one match starts afresh in the next, and a late result never
+    // opens a match of its own. Custom games send no opening results: there a result more than STATS_REPEAT_MS after
+    // the last one is another game.
+    if (global) {
+        if (!session.matchNo || (opening && (session.ended || t - (session.opened || 0) > STATS_REPEAT_MS))) {
+            session.matchNo = (session.matchNo || 0) + 1;
+            session.ended = false;
+        }
+        if (opening)
+            session.opened = t;
+        else
+            session.ended = true;
+    }
     let match = session.stats.get(xuid);
-    if (!match || (match.closed && (opening || t - match.closed > STATS_REPEAT_MS))) {
-        match = { before: {}, closed: 0 }; // the next match played in this session
+    if (!match || (global ? match.matchNo !== session.matchNo
+            : match.closed && t - match.closed > STATS_REPEAT_MS)) {
+        match = { before: {}, closed: 0, matchNo: global ? session.matchNo : 0 }; // the next match played here
         session.stats.set(xuid, match);
     }
     if (!opening && !match.closed)
@@ -666,11 +692,243 @@ function writeStats(session, xuid, body) {
         }
         mine[v.viewId] = columns;
     }
+    noteSkillResult(session, xuid, match, mine, body, views, opening);
     saveStats();
     if (JSON.stringify(mine) !== was) // every machine sends the same numbers: say it once
         log('stats', accounts.has(xuid) ? JSON.stringify(accounts.get(xuid).gamertag) : 'bot ' + xuid,
             opening ? 'started a match:' : 'finished a match:',
             'exp', (mine[1] || {})[4] || 0, 'penalty', (mine[1] || {})[5] || 0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Skill. The game shows max(the level its games won give, the level its TrueSkill rating gives), and games won stop
+// at level 5 (9 wins: the network configuration's thresholds). Above that, the rating did it: Xbox Live worked out
+// each player's TrueSkill (mu, sigma) per playlist from every match's result, and the game reads it back from
+// view 0xFFFF00xx (ranked) or 0xFFFE00xx (social), columns 63 (mu) and 64 (sigma), as level = 8.33 * (mu - k * sigma).
+// This does Live's part. The game's scale: a new player is mu 3, sigma 1.
+//
+// What the game writes for it (network_leaderboard.cpp): with each player's numbers, view 0xFFFF0000 holds their
+// place (relative score: higher is better, teammates share it), team and update weight (1-100); and once per match,
+// for no player (xuid 0), the playlist's TrueSkill settings: beta, tau and the chance of a draw.
+const SKILL_WRITE_VIEW = 0xFFFF0000;
+const P_RELATIVE_SCORE = '1000800A', P_TEAM = '1000800B', P_UPDATE_WEIGHT = '1000800D';
+const P_BETA = '3000800E', P_TAU = '3000800F', P_DRAW = '10008010';
+const MU_COLUMN = 63, SIGMA_COLUMN = 64;
+const SKILL_START = { mu: 3, sigma: 1 };
+const SKILL_DEFAULTS = { beta: 0.5, tau: 0.01, draw: 0.1 }; // Live's defaults on the game's scale (25/6, 25/300 at mu 25)
+const SKILL_SETTLE_MS = +(process.env.SKILL_SETTLE_MS || 10000); // after a match's last result: each machine sends its results one by one, up to 5 s each
+
+const isSkillView = (viewId) => viewId > 0xFFFE0000 && viewId <= 0xFFFF0020 && (viewId & 0xFFFF) >= 1 &&
+    (viewId & 0xFFFF) <= 0x20;
+
+// the playlist's rating view for a playlist view: XLAST index 0 is view 2 and index n is view n + 3, except that
+// indexes 20 and 30 swap theirs (0x21 and 0x17: online_statistics_xenon.cpp); its ratings are 0xFFFx0000 + index + 1
+function skillViewOf(playlistView, ranked) {
+    const xlast = playlistView === 2 ? 0 : playlistView === 0x21 ? 20 : playlistView === 0x17 ? 30 : playlistView - 3;
+    return (ranked ? 0xFFFF0000 : 0xFFFE0000) + xlast + 1;
+}
+
+function rawProperties(body, viewId) {
+    const v = (Array.isArray(body.views) ? body.views : []).find((x) => x && Number(x.viewId) === viewId);
+    const out = new Map();
+    for (const p of (v && Array.isArray(v.properties) ? v.properties : []).slice(0, 16))
+        if (p && typeof p.value === 'number' && Number.isFinite(p.value))
+            out.set(upper(p.id), p.value);
+    return out;
+}
+
+// the playlist's settings, from the host's write for no player
+function noteSkillSettings(session, body) {
+    const p = rawProperties(body, SKILL_WRITE_VIEW);
+    const beta = p.get(P_BETA), tau = p.get(P_TAU), draw = p.get(P_DRAW);
+    if (beta > 0.05 && beta < 5 && tau >= 0 && tau < 0.5)
+        session.skillSettings = { beta, tau, draw: draw >= 0 && draw < 100 ? draw / 100 : SKILL_DEFAULTS.draw };
+}
+
+function noteSkillResult(session, xuid, match, mine, body, views, opening) {
+    const p = rawProperties(body, SKILL_WRITE_VIEW);
+    const playlist = views.find((v) => statRules(v.viewId) === PLAYLIST_STATS);
+    const global = views.find((v) => v.viewId === 1);
+    if (!playlist || !global || !p.has(P_TEAM))
+        return;
+    const view = skillViewOf(playlist.viewId, global.properties.get('10000009') > 0);
+    if (!(view in match.before))
+        match.before[view] = { ...mine[view] };
+    // Rated with the result this player's last write gave, as Live was: a player who left before the end keeps the
+    // opening one (relative score 0, the bottom place, and their team), since the closing writes leave them out.
+    const weight = Math.min(100, Math.max(1, Math.trunc(p.has(P_UPDATE_WEIGHT) ? p.get(P_UPDATE_WEIGHT) : 100)));
+    match.skill = { view, team: Math.trunc(p.get(P_TEAM)), weight, score: Math.trunc(p.get(P_RELATIVE_SCORE) || 0),
+        finished: !opening };
+    if (!opening) {
+        clearTimeout(session.skillTimer);
+        session.skillXuid = xuid;
+        session.skillTimer = setTimeout(() => rateMatch(session, xuid), SKILL_SETTLE_MS);
+    }
+}
+
+const normPdf = (x) => Math.exp(-x * x / 2) / Math.sqrt(2 * Math.PI);
+// Mills' ratio Φ(-z) / φ(z), to full double precision and without underflow however far out z is: the
+// series for Φ near the middle, the continued fraction z + 1/(z + 2/(z + 3/(z + ...))) further out
+function mills(z) {
+    if (z < -3) // Φ(-z) is all but 1 here
+        return 1 / normPdf(z) - mills(-z);
+    if (z < 3) {
+        let term = z, sum = z;
+        for (let k = 1; k < 200 && Math.abs(term) > 1e-17 * Math.abs(sum); k++)
+            sum += term *= z * z / (2 * k + 1);
+        return (0.5 - normPdf(z) * sum) / normPdf(z);
+    }
+    let r = 0;
+    for (let k = 400; k >= 1; k--)
+        r = k / (z + r);
+    return 1 / (z + r);
+}
+const normCdf = (x) => x < 0 ? normPdf(x) * mills(-x) : 1 - normPdf(x) * mills(x);
+function normInv(p) {
+    let lo = -40, hi = 40;
+    for (let i = 0; i < 200; i++) {
+        const mid = (lo + hi) / 2;
+        if (normCdf(mid) < p)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return (lo + hi) / 2;
+}
+// TrueSkill's corrections for one side winning (t: the gap in its favour, e: the draw margin), and for a draw;
+// worked through Mills' ratio so that a result the ratings call all but impossible still comes out right
+const vWin = (t, e) => 1 / mills(e - t);
+const wWin = (t, e) => { const v = vWin(t, e); return v * (v + t - e); };
+function drawParts(t, e) {
+    const a = Math.abs(t), p = a - e, q = a + e;
+    if (p < 3) { // near the middle: the plain formulas
+        const d = normCdf(e - a) - normCdf(-e - a);
+        const v = (normPdf(q) - normPdf(p)) / d;
+        return { v, w: v * v + (-p * normPdf(p) + q * normPdf(q)) / d };
+    }
+    const r = Math.exp(-2 * a * e), d = mills(p) - r * mills(q); // both over φ(p)
+    const v = (r - 1) / d;
+    return { v, w: v * v + (-p + q * r) / d };
+}
+const vDraw = (t, e) => (t < 0 ? -1 : 1) * drawParts(t, e).v;
+const wDraw = (t, e) => drawParts(t, e).w;
+
+// One match, rated with TrueSkill as Herbrich, Minka and Graepel published it: the sides are ranked by place (teams in
+// team games, players in free-for-all; a player who left before the end comes last), a side's performance is the sum
+// of its players', and the chain of comparisons between neighbouring sides is solved by message passing until it
+// settles. The game's update weight then sets how far each player moves from their old rating towards the new one.
+const gauss = (pi, tau) => ({ pi, tau });                 // natural form: precision, precision × mean
+const fromMoments = (mu, v) => gauss(1 / v, mu / v);
+const mul = (a, b) => gauss(a.pi + b.pi, a.tau + b.tau);
+const div = (a, b) => gauss(a.pi - b.pi, a.tau - b.tau);
+const meanOf = (g) => g.tau / g.pi;
+// a + b or a - b of two independent variables, in natural form (a flat one gives a flat result)
+function sumOf(a, b, sign) {
+    if (!(a.pi > 0) || !(b.pi > 0))
+        return gauss(0, 0);
+    return fromMoments(meanOf(a) + sign * meanOf(b), 1 / a.pi + 1 / b.pi);
+}
+
+function rateSides(sides, settings) {
+    const { beta, tau, draw } = settings;
+    sides.sort((a, b) => b.place - a.place);
+    for (const side of sides)
+        for (const pl of side.players)
+            pl.var = pl.sigma * pl.sigma + tau * tau;
+    // each side's performance as its players' ratings and the game's luck predict it
+    const prior = sides.map((s) => fromMoments(s.players.reduce((t, pl) => t + pl.mu, 0),
+        s.players.reduce((t, pl) => t + pl.var + beta * beta, 0)));
+    const n = sides.length;
+    const toDiff = Array.from({ length: n - 1 }, () => gauss(0, 0));   // what each outcome says about its difference
+    const up = Array.from({ length: n - 1 }, () => [gauss(0, 0), gauss(0, 0)]); // and so about its two sides
+    const margin = (k) => normInv((draw + 1) / 2) * Math.sqrt(sides[k].players.length + sides[k + 1].players.length) * beta;
+    const fromLeft = (k) => k > 0 ? up[k - 1][1] : gauss(0, 0);       // side k as the comparison before it sees it
+    const fromRight = (k) => k < n - 1 ? up[k][0] : gauss(0, 0);      // and the one after it
+    const update = (k) => {
+        const a = mul(prior[k], fromLeft(k)), b = mul(prior[k + 1], fromRight(k + 1));
+        const cavity = sumOf(a, b, -1);
+        const sq = Math.sqrt(cavity.pi), t = cavity.tau / sq, e = margin(k) * sq;
+        const tie = sides[k].place === sides[k + 1].place;
+        const v = tie ? vDraw(t, e) : vWin(t, e), w = tie ? wDraw(t, e) : wWin(t, e);
+        if (!(w > 0 && w < 1) || !Number.isFinite(v)) // cannot happen with real numbers: keep the last message
+            return 0;
+        const after = gauss(cavity.pi / (1 - w), (cavity.tau + sq * v) / (1 - w));
+        const msg = div(after, cavity), change = Math.abs(msg.pi - toDiff[k].pi) + Math.abs(msg.tau - toDiff[k].tau);
+        toDiff[k] = msg;
+        up[k] = [sumOf(msg, b, 1), sumOf(a, msg, -1)];
+        return change;
+    };
+    for (let pass = 0; pass < 50; pass++) {
+        let change = 0;
+        for (let k = 0; k < n - 1; k++)
+            change += update(k);
+        for (let k = n - 3; k >= 0; k--)
+            change += update(k);
+        if (n === 2 || change < 1e-9)
+            break;
+    }
+    // what the outcome says about each side's performance, passed down to its players
+    sides.forEach((side, k) => {
+        const outcome = mul(fromLeft(k), fromRight(k));
+        for (const pl of side.players) {
+            const rest = side.players.reduce((t, o) => o === pl ? t : t + o.mu, 0);
+            const restVar = side.players.reduce((t, o) => o === pl ? t : t + o.var + beta * beta, 0);
+            let mu = pl.mu, v = pl.var;
+            if (outcome.pi > 0) {
+                const own = fromMoments(meanOf(outcome) - rest, 1 / outcome.pi + restVar + beta * beta);
+                const post = mul(fromMoments(pl.mu, pl.var), own);
+                mu = meanOf(post), v = 1 / post.pi;
+            }
+            const f = pl.weight / 100;
+            const newMu = pl.mu + f * (mu - pl.mu), newVar = pl.var + f * (v - pl.var);
+            const ok = Number.isFinite(newMu) && Number.isFinite(newVar) && newVar > 0;
+            pl.newMu = ok ? newMu : pl.mu;
+            pl.newSigma = ok ? Math.sqrt(newVar) : pl.sigma;
+        }
+    });
+}
+
+// Rate the match whose result `xuid` just sent: everyone in the session with a record of the same numbered match.
+// Each player's rating from before the match is kept with their match record, so a result that comes again (every
+// machine sends it) works the same rating out again rather than counting twice.
+function rateMatch(session, xuid) {
+    session.skillTimer = null;
+    const mine = session.stats.get(xuid);
+    if (!mine || !mine.skill)
+        return;
+    const view = mine.skill.view;
+    const players = [];
+    for (const [x, rec] of session.stats)
+        if (rec.skill && rec.skill.view === view && rec.matchNo === mine.matchNo) {
+            const before = rec.before[view] || {};
+            const mu = typeof before[MU_COLUMN] === 'number' ? before[MU_COLUMN] : SKILL_START.mu;
+            const sigma = typeof before[SIGMA_COLUMN] === 'number' ? before[SIGMA_COLUMN] : SKILL_START.sigma;
+            players.push({ xuid: x, mu, sigma, weight: rec.skill.weight, team: rec.skill.team,
+                place: rec.skill.score === null ? 0 : rec.skill.score, left: !rec.skill.finished });
+        }
+    const bySide = new Map();
+    for (const pl of players) {
+        const key = pl.team + '/' + pl.place;
+        if (!bySide.has(key))
+            bySide.set(key, { place: pl.place, players: [] });
+        bySide.get(key).players.push(pl);
+    }
+    const sides = [...bySide.values()];
+    if (sides.length < 2 || !players.some((pl) => !pl.left))
+        return;
+    rateSides(sides, session.skillSettings || SKILL_DEFAULTS);
+    for (const pl of players) {
+        let theirs = stats.get(pl.xuid);
+        if (!theirs)
+            stats.set(pl.xuid, theirs = {});
+        theirs[view] = { [MU_COLUMN]: pl.newMu, [SIGMA_COLUMN]: pl.newSigma };
+    }
+    saveStats();
+    log('skill', (view >>> 16 === 0xFFFF ? 'ranked' : 'social') + ' view ' + view.toString(16).toUpperCase() + ':',
+        players.sort((a, b) => b.place - a.place).map((pl) =>
+            (accounts.has(pl.xuid) ? JSON.stringify(accounts.get(pl.xuid).gamertag) : 'bot ' + pl.xuid.slice(-2)) +
+            ' ' + pl.mu.toFixed(2) + '>' + pl.newMu.toFixed(2) + '/' + pl.newSigma.toFixed(2) + ' w' + pl.weight +
+            (pl.left ? ' left' : '')).join(', '));
 }
 
 // a result that could not be kept, once per session and reason (the journal is how a lost result gets explained)
@@ -701,8 +959,8 @@ function routeStatsRead(body) {
                 continue; // nothing kept: the game starts the player from zero (a bot from its profile's level)
             rows.push({
                 xuid, rank: 1, rating: 0, gamertag: account ? account.gamertag : 'bot',
-                columns: wanted.filter((id) => typeof columns[id] === 'number')
-                    .map((id) => ({ id, type: 2, value: columns[id] })), // 2 = a 64-bit integer
+                columns: wanted.filter((id) => typeof columns[id] === 'number') // 3 = a double, 2 = a 64-bit integer
+                    .map((id) => ({ id, type: isSkillView(viewId) ? 3 : 2, value: columns[id] })),
             });
         }
         views.push({ viewId, rows });
@@ -809,7 +1067,9 @@ function routeSession(req, sid, action, body) {
         }
         // people with an account here who were in this session (not guests), and the bots, from their host only
         const xuid = upper(body.xuid || '');
-        if (accounts.has(xuid) ? match.players.has(xuid) : isBotXuid(xuid) && match.hosts.has(account.xuid))
+        if (xuid === '0000000000000000' && match.hosts.has(account.xuid))
+            noteSkillSettings(match, body); // the match's own numbers, for no player
+        else if (accounts.has(xuid) ? match.players.has(xuid) : isBotXuid(xuid) && match.hosts.has(account.xuid))
             writeStats(match, xuid, body);
         return [200, {}];
     }

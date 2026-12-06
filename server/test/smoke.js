@@ -18,7 +18,7 @@ fs.mkdirSync(path.join(storageDir, 'default_hoppers', '00109'), { recursive: tru
 fs.writeFileSync(path.join(storageDir, 'default_hoppers', '00109', 'game_set_006.bin'), 'GSET');
 
 const start = () => spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-    env: { ...process.env, API_PORT: API, RELAY_PORT: RELAY, STORAGE_PORT: STORAGE, DATA_DIR: path.join(dir, 'data'),
+    env: { ...process.env, SKILL_SETTLE_MS: '1000', API_PORT: API, RELAY_PORT: RELAY, STORAGE_PORT: STORAGE, DATA_DIR: path.join(dir, 'data'),
         STORAGE_DIR: storageDir, PUBLIC_IP: '127.0.0.1' },
     stdio: ['ignore', 'inherit', 'inherit'],
 });
@@ -501,6 +501,55 @@ async function main() {
             macAddress: oldMate.macHex, port: 3074, xnaddr: b64(36, 9), xnkey: b64(16, 10) }, oldMate.token);
         assert.strictEqual(st, 200, 'a match of the old game moves host as before');
     }
+
+    // skill: a ranked match on playlist view 4 (XLAST index 1), a on team 0 beats c on team 1; the server works out
+    // their TrueSkill and the game reads it from view 0xFFFF0002, columns 63 (mu) and 64 (sigma), as doubles
+    const ssid = '5C0FFEE000000042';
+    [st] = await call('POST', `${T}/sessions`, { sessionId: ssid, flags: 0x3b, hostAddress: '127.0.0.1',
+        macAddress: a.macHex, port: 3074, xnaddr: b64(36, 3), xnkey: b64(16, 4), publicSlots: 4, privateSlots: 0,
+        properties: props, contexts: ctxs }, a.token);
+    assert.strictEqual(st, 200);
+    [st] = await call('POST', `${T}/sessions/${ssid}/join`, { players: [{ xuid: a.xuid }, { xuid: c.xuid }] }, a.token);
+    assert.strictEqual(st, 200);
+    const rankedWrite = (token, xuid, team, place, completed, view = 4) => call('POST', `${T}/sessions/${ssid}/stats`, { xuid,
+        flush: false, views: [
+            { viewId: 4294901760, properties: [int('1000800A', place), int('1000800B', team), int('1000800D', 100)] },
+            { viewId: view, properties: [int('10000016', 1), int('10000003', 1), int('10000004', completed)] },
+            { viewId: 1, properties: [int('10000009', 1), int('1000000A', completed)] }] }, token);
+    const skillOf = async (xuid) => (await read(xuid))[2];
+    const played = async (aPlace, cPlace, view = 4) => {
+        for (const t of [a.token, c.token]) {
+            await rankedWrite(t, a.xuid, 0, 0, 0, view);
+            await rankedWrite(t, c.xuid, 1, 0, 0, view);
+        }
+        [st] = await call('POST', `${T}/sessions/${ssid}/stats`, { xuid: '0000000000000000', views: [{ viewId: 4294901760,
+            properties: [int('10008010', 10), { id: '3000800E', type: 'double', value: 0.5 },
+                { id: '3000800F', type: 'double', value: 0.01 }] }] }, a.token);
+        assert.strictEqual(st, 200);
+        for (const t of [a.token, c.token]) {
+            await rankedWrite(t, a.xuid, 0, aPlace, 1, view);
+            if (cPlace !== null)
+                await rankedWrite(t, c.xuid, 1, cPlace, 1, view);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 3500));
+    };
+    assert.strictEqual(await skillOf(a.xuid), null, 'no rating before a ranked match');
+    await played(1, 0);
+    const aSkill = await skillOf(a.xuid), cSkill = await skillOf(c.xuid);
+    assert.ok(aSkill[63] > 3.1 && aSkill[64] < 1 && cSkill[63] < 2.9 && cSkill[64] < 1, JSON.stringify([aSkill, cSkill]));
+    assert.ok(Math.abs(aSkill[63] - 3 - (3 - cSkill[63])) < 1e-6, 'a two-player match moves both the same way');
+    [st, body] = await call('POST', `${T}/stats/read`, { xuids: [a.xuid], specs: [{ viewId: 4294901762,
+        columnIds: [63, 64] }] }, c.token);
+    assert.deepStrictEqual(body.views[0].rows[0].columns.map((x) => x.type), [3, 3], 'sent as doubles');
+    await played(1, null); // c leaves before the end: a loss for c
+    const aSkill2 = await skillOf(a.xuid), cSkill2 = await skillOf(c.xuid);
+    assert.ok(aSkill2[63] > aSkill[63] && cSkill2[63] < cSkill[63], JSON.stringify([aSkill2, cSkill2]));
+    // XLAST index 30 (Team Swat) writes playlist view 0x17 and reads its rating from 0xFFFF001F, not 0xFFFF0015
+    await played(1, 0, 0x17);
+    [st, body] = await call('POST', `${T}/stats/read`, { xuids: [a.xuid], specs: [{ viewId: 0xFFFF001F, columnIds: [63] },
+        { viewId: 0xFFFF0015, columnIds: [63] }] }, a.token);
+    assert.ok(body.views[0].rows.length === 1 && body.views[1].rows.length === 0, JSON.stringify(body));
+    assert.ok(Math.abs(body.views[0].rows[0].columns[0].value - aSkill[63]) < 1e-9, 'a fresh rating per playlist');
 
     console.log('smoke test passed');
 }
