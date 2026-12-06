@@ -126,7 +126,7 @@ jobs:
 
           targets=()
           for tu in "${changed_tus[@]}"; do
-            obj=$(grep -E "^build CMakeFiles/halo3_game\.dir/.*${tu}\.obj:" build-ci/build.ninja | head -n1 | sed -E 's/^build ([^:]+):.*/\1/')
+            obj=$(grep -E "^build CMakeFiles/halo3_game\.dir/.*${tu}\.o(bj)?:" build-ci/build.ninja | head -n1 | sed -E 's/^build ([^:]+):.*/\1/' || true)
             if [ -n "$obj" ]; then
               targets+=("$obj")
             fi
