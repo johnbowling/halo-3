@@ -7850,7 +7850,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         float trip = (task.kind == _bot_task_take || task.kind == _bot_task_carry || task.kind == _bot_task_hunt ||
             task.kind == _bot_task_stand) ? vec_dist(my_pos, task.pos)
             : (has_enemy_area ? enemy_area_dist : 0.0f);
-        if (experimental && trip == 0.0f && brain.goal_node >= 0 && brain.goal_node < g_nav.count)
+        if (experimental && task.kind == _bot_task_none && brain.goal_node >= 0 && brain.goal_node < g_nav.count)
             trip = vec_dist(my_pos, g_nav.nodes[brain.goal_node].pos);
         bool enemy_near = (best_enemy_unit != 0 && best_enemy_dist < 20.0f) || recently_hit;
         bool posted = (task.kind == _bot_task_guard || task.kind == _bot_task_escort);
