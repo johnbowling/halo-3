@@ -980,6 +980,15 @@ static __forceinline void ctf_engine_build_goal_nav_point(s_chud_navpoint *navpo
     navpoint->position = *position;
 }
 
+bool ctf_loose_flag_has_waypoint(long team_index, long viewer_team, const s_multiplayer_weapon_tracker *tracker)
+{
+    if (!game_engine_in_round() || !tracker || tracker->carrier_player_index != NONE ||
+        team_index < 0 || team_index >= k_maximum_teams)
+        return false;
+    const bool away = (ctf_globals_get()->bytes_f834[team_index] & 1) == 0;
+    return team_index != viewer_team || !away || side_switch_ctf();
+}
+
 // @address 0x2e57c8 ?submit_nav_points@c_ctf_engine@@UBAXJJ@Z
 void c_ctf_engine::submit_nav_points(long user_index, long target_player_index) const
 {
@@ -1011,17 +1020,12 @@ void c_ctf_engine::submit_nav_points(long user_index, long target_player_index) 
         for (long team_index = 0; team_index < k_maximum_teams; ++team_index)
         {
             const s_multiplayer_weapon_tracker *tracker = game_engine_multiplayer_weapon_get((short)team_index);
-            if (tracker != 0 && tracker->carrier_player_index == NONE)
+            if (ctf_loose_flag_has_waypoint(team_index, player->configuration.host.team_index, tracker))
             {
                 bool away = (ctf_globals_get()->bytes_f834[team_index] & 1) == 0;
                 bool enemy_team = team_index != player->configuration.host.team_index;
-                if (enemy_team || !away || side_switch_ctf())
-                {
-                    if (ctf_engine_build_flag_nav_point(&navpoint, tracker->weapon_index, true, enemy_team, away))
-                    {
-                        ctf_chud_submit_navpoint(user_index, &navpoint);
-                    }
-                }
+                if (ctf_engine_build_flag_nav_point(&navpoint, tracker->weapon_index, true, enemy_team, away))
+                    ctf_chud_submit_navpoint(user_index, &navpoint);
             }
         }
     }

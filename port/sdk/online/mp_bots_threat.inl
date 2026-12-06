@@ -35,7 +35,8 @@ struct s_bot_threat {
 
 static void bot_assess_threat(long now_tick, const s_bot_brain &brain, const real_point3d &my_pos,
     const s_bot_weapon_use &my_use, bool my_gun_empty, long other_handle, long other_unit_index, const unit_datum *eu,
-    const real_point3d &epos, float dist, bool weak, s_bot_threat *out)
+    const real_point3d &epos, float dist, bool weak, const s_bot_view *view,
+    const s_bot_visual_contact *contact, s_bot_threat *out)
 {
     memset(out, 0, sizeof(*out));
     out->vehicle = NONE;
@@ -48,7 +49,10 @@ static void bot_assess_threat(long now_tick, const s_bot_brain &brain, const rea
         long wi = (slot >= 0 && slot < 4) ? eu->unit.weapon_object_indices[slot] : NONE;
         const object_datum *w = (wi != NONE)
             ? (const object_datum *)object_try_and_get_unsafe_and_verify_type(wi, _object_mask_weapon) : 0;
-        if (w) {
+        real_point3d weapon_pos = epos;
+        if (w && view)
+            object_get_origin(wi, &weapon_pos);
+        if (w && (!view || bot_observes_point(*view, weapon_pos, other_unit_index))) {
             s_bot_weapon_use their;
             bot_weapon_use(w->definition_index, weapon_is_melee_only(wi), &their);
             if (their.valid)
@@ -58,7 +62,8 @@ static void bot_assess_threat(long now_tick, const s_bot_brain &brain, const rea
     // Is he looking this way?
     float tx = my_pos.x - epos.x, ty = my_pos.y - epos.y;
     float tl = sqrtf(tx * tx + ty * ty);
-    float facing = (tl > 0.1f) ? (eu->unit.aiming_vector.i * tx + eu->unit.aiming_vector.j * ty) / tl : 1.0f;
+    const real_vector3d &facing_direction = view ? eu->object.forward : eu->unit.aiming_vector;
+    float facing = (tl > 0.1f) ? (facing_direction.i * tx + facing_direction.j * ty) / tl : 1.0f;
     out->facing = facing;
     float danger = gun * (facing > 0.85f ? 1.2f : (facing < 0.0f ? 0.6f : 1.0f));
 
@@ -67,13 +72,14 @@ static void bot_assess_threat(long now_tick, const s_bot_brain &brain, const rea
     if (eu->object.parent_object_index != NONE) {
         long root = object_get_ultimate_parent(other_unit_index);
         const s_bot_vehicle *v = veh_find(root);
-        if (v) {
+        if (v && veh_can_see(view, *v)) {
             const s_bot_seat *s = veh_seat_of(*v, eu->object.parent_object_index, eu->unit.parent_seat_index);
             int role = s ? (int)s->role : _veh_seat_passenger;
             bool heavy = (v->cls >= 3);
             out->vehicle = root;
             out->seat_role = role;
-            out->vehicle_speed = v->speed;
+            const real_vector3d &motion = contact ? contact->velocity : v->vel;
+            out->vehicle_speed = contact ? sqrtf(motion.i * motion.i + motion.j * motion.j + motion.k * motion.k) : v->speed;
             out->kind = veh_type_flies(v->type) ? _threat_air : (heavy ? _threat_heavy : _threat_light);
             // (A vehicle's guns carry a long way: all they can do out to 45 world units, less beyond.)
             float range = dist < 45.0f ? 1.0f : (dist < 85.0f ? 1.0f - (dist - 45.0f) / 40.0f * 0.6f : 0.4f);
@@ -83,7 +89,7 @@ static void bot_assess_threat(long now_tick, const s_bot_brain &brain, const rea
                 danger = 2.8f * range;
             } else if (role == _veh_seat_driver) {
                 // Nothing to fire: what he can do is run the bot over, when he is coming this way.
-                float closing = (tl > 0.1f) ? (v->vel.i * tx + v->vel.j * ty) / tl : 0.0f;
+                float closing = (tl > 0.1f) ? (motion.i * tx + motion.j * ty) / tl : 0.0f;
                 danger = (dist < 16.0f && closing > 3.0f) ? 2.2f : 0.3f;
             } else {
                 danger *= 0.8f;
@@ -105,8 +111,13 @@ static void bot_assess_threat(long now_tick, const s_bot_brain &brain, const rea
         chance = clampf(chance * 1.5f + 0.15f, 0.0f, 1.0f);
 
     float value = 1.0f;
-    if (bot_carried_objective(other_handle))
-        value += 2.0f;
+    if (const auto *objective = bot_carried_objective(other_handle)) {
+        real_point3d item_pos = epos;
+        if (view)
+            object_get_origin(objective->weapon_index, &item_pos);
+        if (!view || bot_observes_point(*view, item_pos, other_unit_index))
+            value += 2.0f;
+    }
     if (brain.task.kind == _bot_task_hunt && other_abs == brain.task.player_abs)
         value += 2.0f;
     if ((brain.task.kind == _bot_task_guard || brain.task.kind == _bot_task_stand || brain.task.kind == _bot_task_escort) &&

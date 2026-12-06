@@ -49,6 +49,7 @@ public:
     virtual void render_debug(long user_index) const;                                   // 21
     virtual void submit_nav_points(long user_index, long target_player_index) const;      // 22
     virtual bool build_player_nav_point(long user_index, long player_index, long target_player_index, bool target, s_chud_navpoint *navpoint) const; // 23
+    bool player_has_waypoint(long viewing_player_index, long player_index) const;
     virtual bool should_draw_nav_point(long user_index, long player_index) const;         // 24
     virtual void update() const;                                                       // 25
     virtual void player_update(long player_index) const;                                // 26

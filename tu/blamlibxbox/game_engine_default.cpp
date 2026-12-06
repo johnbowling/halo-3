@@ -361,21 +361,23 @@ nav_point_complete:
     return result;
 }
 
+bool c_game_engine::player_has_waypoint(long viewing_player_index, long player_index) const
+{
+    if (viewing_player_index == NONE || viewing_player_index == player_index)
+        return false;
+    const player_datum *viewing_player = player_get(tls_player_data(), viewing_player_index);
+    const player_datum *player = player_get(tls_player_data(), player_index);
+    const bool friendly = !team_is_enemy((e_game_team)viewing_player->configuration.host.team_index,
+        (e_game_team)player->configuration.host.team_index);
+    const e_waypoint_setting setting = player->traits.get_appearance_traits()->get_waypoint_setting();
+    return (friendly || player->unit_index != NONE) &&
+        (setting == _waypoint_everyone || (friendly && setting == _waypoint_allies));
+}
+
 // @address 0x2e16a8 ?should_draw_nav_point@c_game_engine@@UBA_NJJ@Z
 bool c_game_engine::should_draw_nav_point(long user_index, long player_index) const
 {
-    long viewing_player_index = player_index_from_user_index_render(user_index);
-    bool result = false;
-    if (viewing_player_index != -1 && viewing_player_index != player_index) {
-        const player_datum *viewing_player = player_get(tls_player_data(), viewing_player_index);
-        const player_datum *player = player_get(tls_player_data(), player_index);
-        bool friendly = !team_is_enemy((e_game_team)viewing_player->configuration.host.team_index,
-            (e_game_team)player->configuration.host.team_index);
-        result = (friendly || player->unit_index != -1) &&
-            (player->traits.get_appearance_traits()->get_waypoint_setting() == _waypoint_everyone ||
-             friendly && player->traits.get_appearance_traits()->get_waypoint_setting() == _waypoint_allies);
-    }
-    return result;
+    return player_has_waypoint(player_index_from_user_index_render(user_index), player_index);
 }
 
 void c_game_engine::assemble_baseline_traits_for_player(long player_index, c_player_traits *traits) const

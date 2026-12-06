@@ -1178,6 +1178,14 @@ static __forceinline bool assault_bomb_armed(const s_game_engine_globals *global
     return (globals->bomb_weapon_flags[bomb_index] & 4) != 0;
 }
 
+bool assault_loose_bomb_has_waypoint(long bomb_index, const s_multiplayer_weapon_tracker *tracker)
+{
+    if (!game_engine_in_round() || !tracker || !assault_weapon_tracker_dropped(tracker))
+        return false;
+    return bomb_index == 8 ? assault_neutral_flag() :
+        bomb_index >= 0 && bomb_index < 8 && game_engine_is_team_active((e_game_team)bomb_index);
+}
+
 // @address 0x2a0da0 ?submit_nav_points@c_assault_engine@@UBAXJJ@Z
 void c_assault_engine::submit_nav_points(long user_index, long target_player_index) const
 {
@@ -1251,7 +1259,7 @@ void c_assault_engine::submit_nav_points(long user_index, long target_player_ind
                         }
                     }
                 }
-                if (tracker != 0 && assault_weapon_tracker_dropped(tracker))
+                if (assault_loose_bomb_has_waypoint(team_index, tracker))
                 {
                     s_chud_navpoint navpoint;
                     bool enemy_team = team_index != player->configuration.host.team_index;
@@ -1272,7 +1280,7 @@ void c_assault_engine::submit_nav_points(long user_index, long target_player_ind
         if (assault_neutral_flag())
         {
             const s_multiplayer_weapon_tracker *tracker = game_engine_multiplayer_weapon_get(8);
-            if (tracker != 0 && assault_weapon_tracker_dropped(tracker))
+            if (assault_loose_bomb_has_waypoint(8, tracker))
             {
                 s_chud_navpoint navpoint;
                 if (ctf_engine_build_flag_nav_point(&navpoint, tracker->weapon_index, false, false, false))

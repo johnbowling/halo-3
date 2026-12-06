@@ -373,22 +373,24 @@ static int veh_nearest_drivable(const real_point3d &pos, int cls)
 struct s_veh_block {
     short node;
     long until_tick;
+    long observer;
 };
 static s_veh_block g_veh_blocks[12];
 static int g_veh_block_next;
 
-static void veh_block_node(int node, long now_tick)
+static void veh_block_node(int node, long now_tick, long observer)
 {
     s_veh_block &b = g_veh_blocks[g_veh_block_next++ % 12];
     b.node = (short)node;
     b.until_tick = now_tick + 900;
+    b.observer = observer;
 }
 
-static bool veh_node_blocked(int node, long now_tick)
+static bool veh_node_blocked(int node, long now_tick, long observer)
 {
     for (int i = 0; i < 12; i++) {
         const s_veh_block &b = g_veh_blocks[i];
-        if (b.until_tick != 0 && b.node == node && now_tick < b.until_tick && b.until_tick - now_tick <= 900)
+        if ((observer == NONE || b.observer == observer) && b.until_tick != 0 && b.node == node && now_tick < b.until_tick && b.until_tick - now_tick <= 900)
             return true;
     }
     return false;
@@ -397,7 +399,7 @@ static bool veh_node_blocked(int node, long now_tick)
 // The way to drive from one waypoint to another: writes the waypoints to pass, in order (not the one it starts
 // from), and returns how many. When the goal cannot be driven to, the way ends at the nearest place to it that can
 // (*complete is then false): from there it is on foot.
-static int veh_route(int start, int goal, int cls, short *out, int max_out, bool *complete, long now_tick = 0)
+static int veh_route(int start, int goal, int cls, short *out, int max_out, bool *complete, long now_tick = 0, long observer = NONE)
 {
     *complete = false;
     if (start < 0 || goal < 0 || start >= g_nav.count || goal >= g_nav.count)
@@ -452,7 +454,7 @@ static int veh_route(int start, int goal, int cls, short *out, int max_out, bool
             if (!veh_link_ok(cur, k, cls))
                 continue;
             int nb = wp.neighbors[k];
-            if (now_tick != 0 && nb != goal && veh_node_blocked(nb, now_tick))
+            if (now_tick != 0 && nb != goal && veh_node_blocked(nb, now_tick, observer))
                 continue;
             float step = vec_dist(wp.pos, g_nav.nodes[nb].pos);
             float nd = top.d + step;
@@ -711,7 +713,15 @@ static bool veh_in_bounds(const s_bot_vehicle &v)
     return ok;
 }
 
-static bool veh_choose(long now_tick, int abs, const real_point3d &my_pos, bool carrying, float trip, bool posted)
+static bool veh_can_see(const s_bot_view *view, const s_bot_vehicle &vehicle)
+{
+    real_point3d body = vehicle.pos;
+    body.z += 0.6f;
+    return !view || bot_observes_point(*view, body, vehicle.index);
+}
+
+static bool veh_choose(long now_tick, int abs, const real_point3d &my_pos, bool carrying, float trip, bool posted,
+    const s_bot_view *view)
 {
     s_bot_brain &brain = g_brains[abs];
     // In a game won on the objective, a vehicle is for getting to it from far off, not a detour on the way to a
@@ -726,12 +736,12 @@ static bool veh_choose(long now_tick, int abs, const real_point3d &my_pos, bool 
         const s_bot_vehicle &v = g_vehicles[i];
         if (v.index == brain.veh_shun && now_tick < brain.veh_shun_until_tick)
             continue;
-        if (v.radius > 4.5f || v.speed > 2.0f || v.flipped || veh_is_wedged(v, now_tick))
+        if (v.radius > 4.5f || v.speed > 2.0f || v.flipped || (!view && veh_is_wedged(v, now_tick)))
             continue; // (too big to be anyone's to drive, on the move, on its roof, stuck where it is)
         if (v.side != -1 && v.side != side)
             continue;
         float d = vec_dist(my_pos, v.pos);
-        if (d > 30.0f || fabsf(my_pos.z - v.pos.z) > 6.0f)
+        if (d > 30.0f || fabsf(my_pos.z - v.pos.z) > 6.0f || !veh_can_see(view, v))
             continue;
         if (brain.plan_kind != 0 && d > 12.0f)
             continue; // (set off somewhere with a plan: only one close by is worth the turn)
@@ -756,7 +766,7 @@ static bool veh_choose(long now_tick, int abs, const real_point3d &my_pos, bool 
                 if (worth > 0.0f && trip > 40.0f)
                     worth += 2.0f; // a long way to go
             } else if (s.role == _veh_seat_gunner) {
-                if (carrying || posted || !veh_driver_coming(abs, v))
+                if (carrying || posted || !(view ? v.driver != NONE : veh_driver_coming(abs, v)))
                     continue;
                 worth = (v.type == _vehicle_type_human_jeep) ? 6.0f : 3.5f;
             } else if (carrying) {
@@ -766,11 +776,11 @@ static bool veh_choose(long now_tick, int abs, const real_point3d &my_pos, bool 
                     continue;
                 worth = 6.0f;
             } else {
-                if (posted || !veh_driver_coming(abs, v))
+                if (posted || !(view ? v.driver != NONE : veh_driver_coming(abs, v)))
                     continue;
                 worth = (trip > 40.0f) ? 3.0f : 0.0f;
             }
-            if (worth <= 0.0f || veh_seat_spoken_for(abs, s.unit_index, s.seat_index))
+            if (worth <= 0.0f || (!view && veh_seat_spoken_for(abs, s.unit_index, s.seat_index)))
                 continue;
             float score = worth - d * 0.22f;
             if (score > best) {
@@ -788,6 +798,7 @@ static bool veh_choose(long now_tick, int abs, const real_point3d &my_pos, bool 
     brain.veh_role = best_s->role;
     brain.veh_want_tick = now_tick;
     brain.veh_door_tick = 0;
+    brain.veh_board_seen_tick = 0;
     brain.veh_near = vec_dist(my_pos, best_v->pos);
     brain.veh_near_tick = now_tick;
     tele_event(now_tick, abs, "vwant", best_v->type, best_s->role);
@@ -831,7 +842,7 @@ static bool veh_seat_entry(const s_bot_seat &s, const real_point3d &from, real_p
 // On foot: is there a vehicle to get into? When there is, `task` becomes the walk to its seat and `look` what to
 // look at once there.
 static bool veh_on_foot(long now_tick, int abs, const real_point3d &my_pos, bool carrying, bool enemy_near, float trip,
-    bool posted, s_bot_task *task, real_point3d *look)
+    bool posted, const s_bot_view *view, s_bot_task *task, real_point3d *look)
 {
     s_bot_brain &brain = g_brains[abs];
     if (brain.veh_in != NONE) {
@@ -850,7 +861,7 @@ static bool veh_on_foot(long now_tick, int abs, const real_point3d &my_pos, bool
     }
     if (brain.veh_flip != NONE) {
         const s_bot_vehicle *fv = veh_find(brain.veh_flip);
-        if (!fv || !fv->flipped || now_tick >= brain.veh_flip_until_tick || enemy_near || carrying ||
+        if (!fv || !veh_can_see(view, *fv) || !fv->flipped || now_tick >= brain.veh_flip_until_tick || enemy_near || carrying ||
             vec_dist(my_pos, fv->pos) > 12.0f)
         {
             brain.veh_flip = NONE;
@@ -872,10 +883,21 @@ static bool veh_on_foot(long now_tick, int abs, const real_point3d &my_pos, bool
     const s_bot_seat *s = 0;
     if (brain.veh_want != NONE) {
         v = veh_find(brain.veh_want);
+        const bool visible = v && veh_can_see(view, *v);
+        if (view && !visible && brain.veh_board_seen_tick > 0 &&
+            now_tick - brain.veh_board_seen_tick <= 90 && !carrying) {
+            // Walk to the last observed entry point. Refresh the seat and vehicle state only after another sighting.
+            obj_task(task, _bot_task_board, 1, brain.veh_board_pos);
+            task->object_index = brain.veh_seat_unit;
+            task->key = (int)brain.veh_seat;
+            task->radius = 1.0f;
+            *look = brain.veh_board_look;
+            return true;
+        }
         s = v ? veh_seat_of(*v, brain.veh_seat_unit, brain.veh_seat) : 0;
-        bool ok = (v && s && s->occupant == NONE && !v->flipped && v->speed < 3.0f && (v->side == -1 || v->side == side) &&
+        bool ok = (visible && s && s->occupant == NONE && !v->flipped && v->speed < 3.0f && (v->side == -1 || v->side == side) &&
             !(carrying && s->role != _veh_seat_passenger));
-        if (ok && s->role != _veh_seat_driver && !veh_driver_coming(abs, *v))
+        if (ok && s->role != _veh_seat_driver && !(view ? v->driver != NONE : veh_driver_coming(abs, *v)))
             ok = false;
         if (ok) {
             float d = vec_dist(my_pos, v->pos);
@@ -902,7 +924,7 @@ static bool veh_on_foot(long now_tick, int abs, const real_point3d &my_pos, bool
         if (now_tick < brain.veh_think_tick || enemy_near)
             return false;
         brain.veh_think_tick = now_tick + 40 + (long)(bot_rand() % 40u);
-        if (!veh_choose(now_tick, abs, my_pos, carrying, trip, posted))
+        if (!veh_choose(now_tick, abs, my_pos, carrying, trip, posted, view))
             return false;
         v = veh_find(brain.veh_want);
         s = v ? veh_seat_of(*v, brain.veh_seat_unit, brain.veh_seat) : 0;
@@ -923,6 +945,9 @@ static bool veh_on_foot(long now_tick, int abs, const real_point3d &my_pos, bool
     // Nearly there, and it is something to fight from: getting in comes before the fight.
     if (vec_dist(my_pos, stand) < 7.0f && (s->role == _veh_seat_gunner || veh_type_driver_armed(v->type)))
         task->weight = 2;
+    brain.veh_board_seen_tick = now_tick;
+    brain.veh_board_pos = stand;
+    brain.veh_board_look = mark;
     *look = mark;
     // Standing at the door and not let in: leave this one alone for a while.
     if (vec_dist_2d(my_pos, stand) < 1.0f) {
@@ -951,7 +976,9 @@ struct s_veh_ctx {
     const s_bot_skill_profile *skill;
     float dt;
     real_point3d my_pos, my_eye;
-    unit_datum *enemy_unit; // whoever the bot is fighting (in sight), or 0
+    bool has_enemy; // a recognized enemy in sight
+    bool experimental;
+    const s_obj_player *known_players;
     real_point3d enemy_pos;
     real_vector3d enemy_vel;
     float enemy_dist;
@@ -1005,6 +1032,7 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
 {
     s_bot_brain &brain = *c.brain;
     const long now_tick = c.now_tick;
+    const long route_observer = c.experimental ? c.abs : NONE;
     const long abs = c.abs;
     const s_bot_skill_profile &skill = *c.skill;
     const float dt = c.dt;
@@ -1088,7 +1116,7 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
     }
 
     // ---- Aiming at whoever is in sight, as on foot: a reaction time, a slightly old read of them, a hand that drifts
-    bool reaction_ready = (c.enemy_unit != 0 && now_tick >= brain.target_reaction_until_tick);
+    bool reaction_ready = (c.has_enemy && now_tick >= brain.target_reaction_until_tick);
     if (now_tick >= brain.aim_drift_next_tick) {
         brain.aim_drift_goal_yaw = bot_rand_signed() * skill.aim_jitter;
         brain.aim_drift_goal_pitch = bot_rand_signed() * skill.aim_jitter * 0.55f;
@@ -1102,7 +1130,7 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
     bool aiming = false;
     float enemy_yaw = brain.yaw, enemy_pitch = 0.0f;
     real_point3d aim_pt = c.enemy_pos;
-    if (c.enemy_unit && reaction_ready) {
+    if (c.has_enemy && reaction_ready) {
         int delay = skill.track_delay_ticks;
         if (delay > brain.track_count - 1)
             delay = brain.track_count - 1;
@@ -1130,7 +1158,7 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
         enemy_pitch = clampf(atan2f(dz, hd > 0.05f ? hd : 0.05f) + brain.aim_drift_pitch, -1.35f, 1.35f);
         aiming = true;
     }
-    const bool enemy_on_foot = (c.enemy_unit != 0 && c.enemy_vehicle_index == NONE);
+    const bool enemy_on_foot = (c.has_enemy && c.enemy_vehicle_index == NONE);
 
     // ---- Reasons to get out that hold for any seat
     if (!v || !seat) {
@@ -1150,7 +1178,7 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
     }
     if (v && seat && role != _veh_seat_driver) {
         // Nobody at the wheel and nobody coming to it, and nothing to shoot at from here: this is going nowhere.
-        if (v->driver != NONE || veh_driver_coming((int)abs, *v) || (c.enemy_unit && role == _veh_seat_gunner))
+        if (v->driver != NONE || (!c.experimental && veh_driver_coming((int)abs, *v)) || (c.has_enemy && role == _veh_seat_gunner))
             brain.veh_alone_tick = now_tick;
         else if (!leave && now_tick - brain.veh_alone_tick > 120)
             leave = _veh_leave_no_driver;
@@ -1256,7 +1284,7 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
                 brain.veh_route_made_tick = now_tick;
                 int goal_node = nav_find_nearest(goal);
                 bool complete = false;
-                brain.veh_route_count = veh_route(here, goal_node, v->cls, brain.veh_route, BOT_VEH_ROUTE, &complete, now_tick);
+                brain.veh_route_count = veh_route(here, goal_node, v->cls, brain.veh_route, BOT_VEH_ROUTE, &complete, now_tick, route_observer);
                 if (!complete) {
                     // (No way round what it got stuck on: the same way again is better than none.)
                     static short plain[BOT_VEH_ROUTE];
@@ -1403,7 +1431,7 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
         if (driving && v->speed > 1.0f) {
             float cy = cosf(hull_yaw), sy = sinf(hull_yaw);
             for (int p = 0; p < 16; p++) {
-                const s_obj_player &o = g_obj_players[p];
+                const s_obj_player &o = c.known_players[p];
                 if (p == abs || !o.present || !o.alive || o.side != g_obj_players[abs].side)
                     continue;
                 float rx = o.pos.x - vpos.x, ry = o.pos.y - vpos.y;
@@ -1421,7 +1449,7 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
         }
 
         // Teammates on their way to its other seats: wait for them (a few seconds, and not with an enemy in sight).
-        if (driving && !c.enemy_unit && now_tick - brain.veh_in_tick < 300) {
+        if (!c.experimental && driving && !c.has_enemy && now_tick - brain.veh_in_tick < 300) {
             for (int b = 0; b < 16; b++) {
                 if (b == abs || !g_obj_players[b].present || !g_obj_players[b].alive)
                     continue;
@@ -1432,7 +1460,7 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
 
         // The fight, from the driver's seat.
         bool fighting = false;
-        if (c.enemy_unit && reaction_ready) {
+        if (c.has_enemy && reaction_ready) {
             float bearing = veh_yaw_to(vpos, aim_pt);
             float off_nose = fabsf(angle_diff(hull_yaw, bearing));
             bool level = fabsf(c.enemy_pos.z - vpos.z) < 2.5f;
@@ -1645,8 +1673,8 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
                 brain.veh_route_at < brain.veh_route_count)
             {
                 int node = brain.veh_route[brain.veh_route_at];
-                if (node >= 0 && node < g_nav.count && !veh_node_blocked(node, now_tick)) {
-                    veh_block_node(node, now_tick);
+                if (node >= 0 && node < g_nav.count && !veh_node_blocked(node, now_tick, route_observer)) {
+                    veh_block_node(node, now_tick, route_observer);
                     tele_event(now_tick, abs, "vreroute", node, brain.veh_stuck_count);
                 }
             }
@@ -1668,7 +1696,18 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
 
     // ---- Turning the camera: as on foot, quickly when far off and gently as it arrives. (Steering is quicker than
     // aiming: there is nothing to line up.)
-    {
+    if (c.experimental) {
+        const float acceleration = skill.aim_turn_rate * 6.0f;
+        brain.turn_yaw_rate = bot_turn_rate(brain.turn_yaw_rate, angle_diff(brain.yaw, want_yaw),
+            skill.aim_gain * turn_gain, skill.aim_turn_rate, acceleration, dt);
+        brain.turn_pitch_rate = bot_turn_rate(brain.turn_pitch_rate, want_pitch - brain.pitch,
+            skill.aim_gain * turn_gain, skill.aim_turn_rate * 0.85f, acceleration * 0.85f, dt);
+        brain.yaw = wrap_yaw(brain.yaw + brain.turn_yaw_rate * dt);
+        const float next_pitch = brain.pitch + brain.turn_pitch_rate * dt;
+        brain.pitch = clampf(next_pitch, -1.40f, 1.40f);
+        if (brain.pitch != next_pitch)
+            brain.turn_pitch_rate = 0.0f;
+    } else {
         float max_step = skill.aim_turn_rate * dt * (turn_gain > 1.0f ? 1.3f : 1.0f);
         float close_frac = clampf(skill.aim_gain * turn_gain * dt, 0.0f, 0.9f);
         float d_yaw = clampf(angle_diff(brain.yaw, want_yaw) * close_frac, -max_step, max_step);
@@ -1687,7 +1726,11 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
         bool lined_up = (err < size + 0.03f);
         if (role == _veh_seat_driver && veh_type_hull_guns(type))
             lined_up = lined_up && fabsf(angle_diff(hull_yaw, enemy_yaw)) < size + 0.12f;
+        if (c.experimental)
+            lined_up = brain.first_fire_alignment.update(now_tick, lined_up);
         if (lined_up && c.enemy_dist <= reach) {
+            if (c.experimental)
+                brain.first_fire_alignment.requested = true;
             trigger = 1.0f;
             flags |= (1UL << 18);
         }
@@ -1723,7 +1766,7 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
         }
     }
 
-    brain.mode = (c.enemy_unit != 0) ? 1 : 0;
+    brain.mode = (c.has_enemy) ? 1 : 0;
 
     if (bot_tele_on()) {
         brain.tele_distance += vec_dist_2d(c.my_pos, brain.tele_last_pos);
@@ -1738,9 +1781,9 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
             csnzprintf(line, sizeof(line),
                 "botsim S t=%ld p=%ld x=%ld y=%ld z=%ld sh=%ld m=%s tg=%ld vis=%d v=-999 d=%ld f=%d br=%d w=0 ed=%ld rz=0 wd=-1 pi=%ld aa=-1 tk=%d td=%ld vt=%d vs=%ld vr=%d am=%d\n",
                 now_tick, abs, (long)(c.my_pos.x * 100.0f), (long)(c.my_pos.y * 100.0f), (long)(c.my_pos.z * 100.0f),
-                (long)(c.cur_shield * 100.0f), k_bot_mode_names[brain.mode], -1L, c.enemy_unit ? 1 : 0,
+                (long)(c.cur_shield * 100.0f), k_bot_mode_names[brain.mode], -1L, c.has_enemy ? 1 : 0,
                 (long)(brain.tele_distance * 100.0f), trigger > 0.0f ? 1 : 0, branch,
-                c.enemy_unit ? (long)(c.enemy_dist * 100.0f) : -1L, (long)(brain.pitch * 100.0f),
+                c.has_enemy ? (long)(c.enemy_dist * 100.0f) : -1L, (long)(brain.pitch * 100.0f),
                 task.kind * 10 + task.weight, task.kind != _bot_task_none ? (long)(vec_dist(c.my_pos, task.pos) * 100.0f) : -1L,
                 type, v ? (long)(v->speed * 100.0f) : -1L, brain.veh_route_count - brain.veh_route_at, rounds);
             bot_tele_out(line);

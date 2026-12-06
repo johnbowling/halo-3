@@ -38,6 +38,7 @@ public:
     virtual bool is_team_near_object(long object_index, float distance) const;
     virtual bool verify_state() const;
 };
+bool assault_loose_bomb_has_waypoint(long bomb_index, const struct s_multiplayer_weapon_tracker *tracker);
 extern c_assault_engine internal_assault_engine;
 
 // Functions defined in tu/blamlibxbox/game_engine_assault.cpp.

@@ -68,6 +68,7 @@ public:
 struct s_chud_navpoint;
 
 bool ensure_all_flags_exist(void);
+bool ctf_loose_flag_has_waypoint(long team_index, long viewer_team, const struct s_multiplayer_weapon_tracker *tracker);
 bool ctf_engine_build_flag_nav_point(s_chud_navpoint *navpoint, long object_index, bool carried, bool at_home, bool away);
 bool team_near_object(long object_index, float distance, bool include_all);
 

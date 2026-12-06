@@ -59,6 +59,9 @@
 #include "game/game_engine_territories_types.h"
 #include "game/game_engine_team.h"
 #include "game/game_engine.h"
+#include "game/game_engine_get_inline.h"
+#include "game/game_engine_ctf.h"
+#include "game/game_engine_assault.h"
 #include "game/game_engine_variant.h"
 #include "game/game_engine_area_set_types.h"
 #include "game/game_engine_ctf_variant.h"
@@ -1301,6 +1304,8 @@ struct s_bot_brain {
     unsigned char veh_role;           // ... and what that seat is (driver, gunner, passenger)
     long veh_want_tick;
     long veh_think_tick;              // when it next looks for one
+    long veh_board_seen_tick;
+    real_point3d veh_board_pos, veh_board_look;
     long veh_door_tick;               // since when it has stood at the seat without being let in
     float veh_near;                   // the nearest it has got to it, and when it last got nearer
     long veh_near_tick;
@@ -4051,6 +4056,28 @@ static void obj_update_roster(long now_tick, s_data_array *players)
     }
 }
 
+// A HUD waypoint can reveal a position behind cover. Only a current sight sample supplies motion.
+static void obj_observed_roster(int self, long viewer, const s_bot_perception &perception, long now_tick,
+    s_obj_player (&known)[16])
+{
+    const c_game_engine *engine = game_engine_get();
+    for (int i = 0; i < 16; ++i) {
+        const auto &player = g_obj_players[i];
+        known[i] = player;
+        if (i == self || !player.present || !player.alive)
+            continue;
+        const auto &observation = perception.players[i];
+        const auto *contact = observation.read(now_tick);
+        if (contact && contact->recognized && contact->unit_index == player.unit && observation.tick == now_tick) {
+            known[i].pos = contact->position;
+        } else if (!engine || !engine->player_has_waypoint(viewer, player.handle)) {
+            known[i].alive = false;
+            known[i].unit = NONE;
+            known[i].pos = {};
+        }
+    }
+}
+
 // Is this bot one of the `share` of its side's bots that stay back: the ones that like positions best? (Never all
 // of them. People playing on the side are not counted: nobody can tell them what to do, and they mostly attack.)
 static bool obj_stays_back(int abs, float share, int at_least)
@@ -4074,13 +4101,13 @@ static bool obj_stays_back(int abs, float share, int at_least)
 }
 
 // How many living players on this bot's side are nearer to a point than it is.
-static int obj_nearer_friends(int abs, const real_point3d &pos)
+static int obj_nearer_friends(const s_obj_player *known, int abs, const real_point3d &pos)
 {
-    const s_obj_player &me = g_obj_players[abs];
+    const s_obj_player &me = known[abs];
     float mine = vec_dist_sq(me.pos, pos);
     int nearer = 0;
     for (int i = 0; i < 16; i++) {
-        const s_obj_player &o = g_obj_players[i];
+        const s_obj_player &o = known[i];
         if (i != abs && o.present && o.alive && o.side == me.side && vec_dist_sq(o.pos, pos) < mine)
             nearer++;
     }
@@ -4088,13 +4115,13 @@ static int obj_nearer_friends(int abs, const real_point3d &pos)
 }
 
 // The middle of the living players on this bot's side, itself left out. False when there are none.
-static bool obj_friends_middle(int abs, real_point3d *out)
+static bool obj_friends_middle(const s_obj_player *known, int abs, real_point3d *out)
 {
-    const s_obj_player &me = g_obj_players[abs];
+    const s_obj_player &me = known[abs];
     float x = 0.0f, y = 0.0f, z = 0.0f;
     int n = 0;
     for (int i = 0; i < 16; i++) {
-        const s_obj_player &o = g_obj_players[i];
+        const s_obj_player &o = known[i];
         if (i == abs || !o.present || !o.alive || o.side != me.side)
             continue;
         x += o.pos.x;
@@ -4122,18 +4149,37 @@ static void obj_task(s_bot_task *t, int kind, int weight, const real_point3d &po
 }
 
 // Where a flag, bomb or ball is: with whoever carries it, or where it lies.
-static bool obj_tracker_pos(const s_multiplayer_weapon_tracker &tr, real_point3d *out)
+static bool obj_tracker_pos(const s_obj_player *known, int abs, const s_bot_view *view,
+    const s_multiplayer_weapon_tracker &tr, real_point3d *out)
 {
     if (tr.weapon_index == NONE)
         return false;
-    if (tr.carrier_unit_index != NONE && object_try_and_get_unsafe_and_verify_type(tr.carrier_unit_index, _object_mask_unit)) {
-        object_get_origin(tr.carrier_unit_index, out);
+    if (view && tr.carrier_player_index != NONE) {
+        const unsigned int slot = tr.carrier_player_index & 0xFFFF;
+        if (slot >= 16 || !known[slot].alive || known[slot].unit != tr.carrier_unit_index)
+            return false;
+        *out = known[slot].pos;
         return true;
+    }
+    if (tr.carrier_unit_index != NONE) {
+        if (view)
+            return false;
+        if (object_try_and_get_unsafe_and_verify_type(tr.carrier_unit_index, _object_mask_unit)) {
+            object_get_origin(tr.carrier_unit_index, out);
+            return true;
+        }
     }
     if (!object_try_and_get_unsafe_and_verify_type(tr.weapon_index, _object_mask_all))
         return false;
     object_get_origin(tr.weapon_index, out);
-    return true;
+    if (!view || bot_observes_point(*view, *out, tr.weapon_index))
+        return true;
+    switch (game_engine_globals->game_engine_index) {
+    case _game_engine_oddball: return tr.id >= 0 && tr.id < 5;
+    case _game_engine_ctf: return ctf_loose_flag_has_waypoint(tr.id, known[abs].team, &tr);
+    case _game_engine_assault: return assault_loose_bomb_has_waypoint(tr.id, &tr);
+    default: return false;
+    }
 }
 
 // The flag, bomb or ball this player is carrying, if any.
@@ -4222,10 +4268,10 @@ static bool obj_in_area(const c_area *area, const real_point3d &feet)
 
 // Capture the Flag. A flag's number is the team it belongs to (8: one nobody owns). A team scores by carrying an
 // enemy flag into its own return area; its own flag, dropped, goes home when a teammate stands by it.
-static void obj_choose_ctf(int abs, long my_handle, const real_point3d &my_pos, s_bot_task *t)
+static void obj_choose_ctf(const s_obj_player *known, const s_bot_view *view, int abs, long my_handle, const real_point3d &my_pos, s_bot_task *t)
 {
     s_game_engine_globals *ge = game_engine_globals;
-    const s_obj_player &me = g_obj_players[abs];
+    const s_obj_player &me = known[abs];
     int team = me.team;
     int des = (int)game_engine_team_index_to_team_designator((e_game_team)team);
     long count = ge->multiplayer_weapon_count;
@@ -4262,23 +4308,23 @@ static void obj_choose_ctf(int abs, long my_handle, const real_point3d &my_pos, 
     bool back = own ? obj_stays_back(abs, anything_to_take ? 0.34f : 0.67f, 1) : false;
     if (own_away) {
         real_point3d fp;
-        if (obj_tracker_pos(*own, &fp)) {
+        if (obj_tracker_pos(known, abs, view, *own, &fp)) {
             if (own->carrier_player_index != NONE) {
                 // Someone is running off with it: whoever is back, near, or among the nearest goes after them.
-                if (back || vec_dist(my_pos, fp) < 30.0f || obj_nearer_friends(abs, fp) < 3) {
+                if (back || vec_dist(my_pos, fp) < 30.0f || obj_nearer_friends(known, abs, fp) < 3) {
                     obj_task(t, _bot_task_hunt, 2, fp);
                     t->object_index = own->carrier_unit_index;
                     t->player_abs = own->carrier_player_index & 0xFFFF;
                     // Where they are taking it: their own goal. (Worth cutting them off on the way.)
                     int c = (int)t->player_abs;
-                    if (c >= 0 && c < 16 && g_obj_players[c].present) {
-                        int cdes = (int)game_engine_team_index_to_team_designator((e_game_team)g_obj_players[c].team);
+                    if (c >= 0 && c < 16 && known[c].present) {
+                        int cdes = (int)game_engine_team_index_to_team_designator((e_game_team)known[c].team);
                         if (cdes >= 0 && cdes < 9 && obj_nearest_area(ge->assault_goal_areas[cdes], fp, &t->dest))
                             t->has_dest = true;
                     }
                     return;
                 }
-            } else if (obj_nearer_friends(abs, fp) < 2 || vec_dist(my_pos, fp) < 10.0f) {
+            } else if (obj_nearer_friends(known, abs, fp) < 2 || vec_dist(my_pos, fp) < 10.0f) {
                 // Lying where it was dropped: stand on it till it goes home (and so that nobody picks it up).
                 obj_task(t, _bot_task_stand, 2, fp);
                 t->radius = 0.45f;
@@ -4295,11 +4341,11 @@ static void obj_choose_ctf(int abs, long my_handle, const real_point3d &my_pos, 
         if (tr.weapon_index == NONE || tr.id < 0 || tr.id > 8 || tr.id == team)
             continue;
         real_point3d p;
-        if (!obj_tracker_pos(tr, &p))
+        if (!obj_tracker_pos(known, abs, view, tr, &p))
             continue;
         if (tr.carrier_player_index != NONE) {
             int c = (int)(tr.carrier_player_index & 0xFFFF);
-            if (c >= 0 && c < 16 && g_obj_players[c].present && g_obj_players[c].side == me.side) {
+            if (c >= 0 && c < 16 && known[c].present && known[c].side == me.side) {
                 friend_carry = &tr;
                 friend_pos = p;
                 continue;
@@ -4316,7 +4362,7 @@ static void obj_choose_ctf(int abs, long my_handle, const real_point3d &my_pos, 
         // Guard the flag where it stands; with it gone, the place it comes back to.
         real_point3d post = home;
         if (!own_away)
-            obj_tracker_pos(*own, &post);
+            obj_tracker_pos(known, abs, view, *own, &post);
         else if (des >= 0 && des < 9)
             obj_nearest_area(ge->assault_bomb_spawn_areas[des], my_pos, &post);
         obj_task(t, _bot_task_guard, 1, post);
@@ -4326,6 +4372,7 @@ static void obj_choose_ctf(int abs, long my_handle, const real_point3d &my_pos, 
     if (friend_carry) {
         obj_task(t, _bot_task_escort, 1, friend_pos);
         t->object_index = friend_carry->carrier_unit_index;
+        t->player_abs = friend_carry->carrier_player_index & 0xFFFF;
         t->radius = 6.0f;
         return;
     }
@@ -4345,10 +4392,10 @@ static void obj_choose_ctf(int abs, long my_handle, const real_point3d &my_pos, 
 
 // Assault. A bomb's number is the team that plants it (8: anybody's). It is armed by standing with it in an enemy
 // goal for a few seconds, then goes off after its fuse unless a defender stands in that goal long enough first.
-static void obj_choose_assault(int abs, long my_handle, const real_point3d &my_pos, s_bot_task *t)
+static void obj_choose_assault(const s_obj_player *known, const s_bot_view *view, int abs, long my_handle, const real_point3d &my_pos, s_bot_task *t)
 {
     s_game_engine_globals *ge = game_engine_globals;
-    const s_obj_player &me = g_obj_players[abs];
+    const s_obj_player &me = known[abs];
     int team = me.team;
     int des = (int)game_engine_team_index_to_team_designator((e_game_team)team);
     long count = ge->multiplayer_weapon_count;
@@ -4402,7 +4449,7 @@ static void obj_choose_assault(int abs, long my_handle, const real_point3d &my_p
         if (tr.weapon_index == NONE || tr.id < 0 || tr.id > 8 || (ge->bomb_weapon_flags[tr.id] & 4) == 0)
             continue;
         real_point3d bomb, goal = my_pos;
-        if (!obj_tracker_pos(tr, &bomb))
+        if (!obj_tracker_pos(known, abs, view, tr, &bomb))
             continue;
         int at_des = -1;
         const c_area *area = goal_near(bomb, false, &goal, &at_des);
@@ -4420,12 +4467,13 @@ static void obj_choose_assault(int abs, long my_handle, const real_point3d &my_p
     bool back = ours ? (theirs != 0 && obj_stays_back(abs, 0.34f, 1)) : obj_stays_back(abs, 0.67f, 1);
     if (ours && !back) {
         real_point3d p;
-        if (obj_tracker_pos(*ours, &p)) {
+        if (obj_tracker_pos(known, abs, view, *ours, &p)) {
             if (ours->carrier_player_index != NONE) {
                 int c = (int)(ours->carrier_player_index & 0xFFFF);
-                if (c >= 0 && c < 16 && g_obj_players[c].present && g_obj_players[c].side == me.side) {
+                if (c >= 0 && c < 16 && known[c].present && known[c].side == me.side) {
                     obj_task(t, _bot_task_escort, 1, p);
                     t->object_index = ours->carrier_unit_index;
+                    t->player_abs = c;
                     t->radius = 6.0f;
                 } else {
                     obj_task(t, _bot_task_hunt, 2, p);
@@ -4446,7 +4494,7 @@ static void obj_choose_assault(int abs, long my_handle, const real_point3d &my_p
     // Their bomb on its way in: the ones who stayed back go out to meet it once it is near.
     if (theirs && theirs->carrier_player_index != NONE) {
         real_point3d p;
-        if (obj_tracker_pos(*theirs, &p) && vec_dist(p, post) < 30.0f) {
+        if (obj_tracker_pos(known, abs, view, *theirs, &p) && vec_dist(p, post) < 30.0f) {
             obj_task(t, _bot_task_hunt, 2, p);
             t->object_index = theirs->carrier_unit_index;
             t->player_abs = theirs->carrier_player_index & 0xFFFF;
@@ -4463,10 +4511,10 @@ static void obj_choose_assault(int abs, long my_handle, const real_point3d &my_p
 
 // Oddball. Holding the ball scores. Whoever has it cannot shoot (the ball is a club): it keeps out of the way,
 // among its teammates if it has any, and they stay round it. Everyone else goes for the carrier.
-static void obj_choose_oddball(int abs, long my_handle, const real_point3d &my_pos, s_bot_task *t)
+static void obj_choose_oddball(const s_obj_player *known, const s_bot_view *view, int abs, long my_handle, const real_point3d &my_pos, s_bot_task *t)
 {
     s_game_engine_globals *ge = game_engine_globals;
-    const s_obj_player &me = g_obj_players[abs];
+    const s_obj_player &me = known[abs];
     long count = ge->multiplayer_weapon_count;
     if (count > 8)
         count = 8;
@@ -4479,14 +4527,14 @@ static void obj_choose_oddball(int abs, long my_handle, const real_point3d &my_p
             continue;
         if (tr.carrier_player_index == my_handle) {
             real_point3d middle = my_pos;
-            bool with_team = game_engine_has_teams() && obj_friends_middle(abs, &middle);
+            bool with_team = game_engine_has_teams() && obj_friends_middle(known, abs, &middle);
             obj_task(t, _bot_task_guard, 2, middle);
             t->radius = with_team ? 8.0f : 14.0f;
             t->shy = true;
             return;
         }
         real_point3d p;
-        if (!obj_tracker_pos(tr, &p))
+        if (!obj_tracker_pos(known, abs, view, tr, &p))
             continue;
         float d = vec_dist(my_pos, p);
         if (d < best_d) {
@@ -4499,9 +4547,10 @@ static void obj_choose_oddball(int abs, long my_handle, const real_point3d &my_p
         return;
     if (best->carrier_player_index != NONE) {
         int c = (int)(best->carrier_player_index & 0xFFFF);
-        if (c >= 0 && c < 16 && g_obj_players[c].present && g_obj_players[c].side == me.side) {
+        if (c >= 0 && c < 16 && known[c].present && known[c].side == me.side) {
             obj_task(t, _bot_task_escort, 1, best_pos);
             t->object_index = best->carrier_unit_index;
+            t->player_abs = c;
             t->radius = 7.0f;
         } else {
             obj_task(t, _bot_task_hunt, best_d < 12.0f ? 2 : 1, best_pos);
@@ -4509,7 +4558,7 @@ static void obj_choose_oddball(int abs, long my_handle, const real_point3d &my_p
             t->player_abs = c;
         }
     } else {
-        obj_task(t, _bot_task_take, (best_d < 12.0f || obj_nearer_friends(abs, best_pos) < 2) ? 2 : 1, best_pos);
+        obj_task(t, _bot_task_take, (best_d < 12.0f || obj_nearer_friends(known, abs, best_pos) < 2) ? 2 : 1, best_pos);
         t->object_index = best->weapon_index;
     }
 }
@@ -4519,7 +4568,7 @@ static float world_king_guard_share(int side); // (mp_bots_game.inl)
 // King of the Hill. Time inside the hill scores. Most of a team goes in; the rest hold the ground around it. How
 // many hold the ground goes by who has the hill: theirs or fought over, everyone goes in; safely ours, half watch the
 // ways in.
-static void obj_choose_king(int abs, const real_point3d &my_pos, s_bot_task *t)
+static void obj_choose_king(const s_obj_player *known, const s_bot_view *view, int abs, const real_point3d &my_pos, s_bot_task *t)
 {
     (void)my_pos;
     s_game_engine_globals *ge = game_engine_globals;
@@ -4528,7 +4577,7 @@ static void obj_choose_king(int abs, const real_point3d &my_pos, s_bot_task *t)
         return;
     real_point3d centre;
     hill->get_center(&centre);
-    if (game_engine_has_teams() && obj_stays_back(abs, world_king_guard_share(g_obj_players[abs].side), 0)) {
+    if (game_engine_has_teams() && obj_stays_back(abs, view ? 0.3f : world_king_guard_share(known[abs].side), 0)) {
         obj_task(t, _bot_task_guard, 1, centre);
         t->radius = 11.0f;
         return;
@@ -4539,10 +4588,10 @@ static void obj_choose_king(int abs, const real_point3d &my_pos, s_bot_task *t)
 
 // Territories. A territory is taken by standing in it with no enemy in it, faster with more players. One being
 // taken from this side is saved by standing in it.
-static void obj_choose_territories(int abs, const real_point3d &my_pos, s_bot_task *t)
+static void obj_choose_territories(const s_obj_player *known, const s_bot_view *view, int abs, const real_point3d &my_pos, s_bot_task *t)
 {
     s_game_engine_globals *ge = game_engine_globals;
-    const s_obj_player &me = g_obj_players[abs];
+    const s_obj_player &me = known[abs];
     s_territories_globals &tg = ge->territories();
     int des = (int)game_engine_team_index_to_team_designator((e_game_team)me.team);
     long n = tg.count;
@@ -4570,7 +4619,7 @@ static void obj_choose_territories(int abs, const real_point3d &my_pos, s_bot_ta
         real_point3d c;
         a.get_center(&c);
         float d = vec_dist(my_pos, c);
-        if (d < save_d && (d < 15.0f || obj_nearer_friends(abs, c) < 2)) {
+        if (d < save_d && (d < 15.0f || obj_nearer_friends(known, abs, c) < 2)) {
             save_d = d;
             save = (int)i;
         }
@@ -4595,14 +4644,15 @@ static void obj_choose_territories(int abs, const real_point3d &my_pos, s_bot_ta
         float d = vec_dist(my_pos, c);
         int going = 0;
         for (int b = 0; b < 16; b++) {
-            if (b != abs && g_obj_players[b].present && g_obj_players[b].side == me.side && g_brains[b].alive &&
-                g_brains[b].task.kind == _bot_task_stand && g_brains[b].task.key == (int)i)
+            if (b != abs && known[b].present && known[b].side == me.side &&
+                (view ? known[b].alive && obj_in_area(&a, known[b].pos) :
+                    g_brains[b].alive && g_brains[b].task.kind == _bot_task_stand && g_brains[b].task.key == (int)i))
             {
                 going++;
             }
         }
         float score = d + 9.0f * (float)going;
-        if (des >= 0 && des < 8 && a.capture_progress[des] > 0)
+        if (des >= 0 && des < 8 && (!view || bot_observes_point(*view, c, a.m_object_index)) && a.capture_progress[des] > 0)
             score *= 0.7f;
         if (score < take_score) {
             take_score = score;
@@ -4640,10 +4690,10 @@ static void obj_choose_territories(int abs, const real_point3d &my_pos, s_bot_ta
 
 // VIP. A team scores by killing the other side's VIP (and, where the game type has them, by getting its own to
 // the marked zones).
-static void obj_choose_vip(int abs, long my_handle, const real_point3d &my_pos, s_bot_task *t)
+static void obj_choose_vip(const s_obj_player *known, const s_bot_view *view, int abs, long my_handle, const real_point3d &my_pos, s_bot_task *t)
 {
     s_game_engine_globals *ge = game_engine_globals;
-    const s_obj_player &me = g_obj_players[abs];
+    const s_obj_player &me = known[abs];
     s_vip_globals &vg = ge->vip();
     int des = (int)game_engine_team_index_to_team_designator((e_game_team)me.team);
     long my_vip = (des >= 0 && des < 8) ? vg.vip_player_indices[des] : NONE;
@@ -4660,7 +4710,7 @@ static void obj_choose_vip(int abs, long my_handle, const real_point3d &my_pos, 
             }
         }
         real_point3d middle = my_pos;
-        if (obj_friends_middle(abs, &middle)) {
+        if (obj_friends_middle(known, abs, &middle)) {
             obj_task(t, _bot_task_guard, 1, middle);
             t->radius = 6.0f;
             t->shy = true;
@@ -4675,33 +4725,34 @@ static void obj_choose_vip(int abs, long my_handle, const real_point3d &my_pos, 
         if (d == des || h == NONE)
             continue;
         int c = (int)(h & 0xFFFF);
-        if (c < 0 || c >= 16 || !g_obj_players[c].present || !g_obj_players[c].alive || g_obj_players[c].side == me.side)
+        if (c < 0 || c >= 16 || !known[c].present || !known[c].alive || known[c].side == me.side)
             continue;
-        float dist = vec_dist(my_pos, g_obj_players[c].pos);
+        float dist = vec_dist(my_pos, known[c].pos);
         if (dist < quarry_d) {
             quarry_d = dist;
             quarry = c;
         }
     }
     int own = (my_vip != NONE) ? (int)(my_vip & 0xFFFF) : -1;
-    bool own_alive = (own >= 0 && own < 16 && g_obj_players[own].present && g_obj_players[own].alive);
+    bool own_alive = (own >= 0 && own < 16 && known[own].present && known[own].alive);
     // (One in three stays with their own; the rest go after the other side's, which is the only way to score.)
     if (own_alive && (quarry < 0 || obj_stays_back(abs, 0.34f, 1))) {
-        obj_task(t, _bot_task_escort, 1, g_obj_players[own].pos);
-        t->object_index = g_obj_players[own].unit;
+        obj_task(t, _bot_task_escort, 1, known[own].pos);
+        t->object_index = known[own].unit;
+        t->player_abs = own;
         t->radius = 5.0f;
         return;
     }
     if (quarry >= 0) {
         // (Close on them: through whoever is in the way.)
-        obj_task(t, _bot_task_hunt, quarry_d < 25.0f ? 2 : 1, g_obj_players[quarry].pos);
-        t->object_index = g_obj_players[quarry].unit;
+        obj_task(t, _bot_task_hunt, quarry_d < 25.0f ? 2 : 1, known[quarry].pos);
+        t->object_index = known[quarry].unit;
         t->player_abs = quarry;
     }
 }
 
 // Juggernaut. Everyone goes for the juggernaut; the juggernaut goes for everyone (and for its zones, if it has any).
-static void obj_choose_juggernaut(int abs, s_bot_task *t)
+static void obj_choose_juggernaut(const s_obj_player *known, const s_bot_view *view, int abs, s_bot_task *t)
 {
     s_game_engine_globals *ge = game_engine_globals;
     s_juggernaut_spawn_state &js = ge->juggernaut();
@@ -4720,16 +4771,16 @@ static void obj_choose_juggernaut(int abs, s_bot_task *t)
         }
         return;
     }
-    if (jug >= 0 && jug < 16 && g_obj_players[jug].present && g_obj_players[jug].alive) {
-        obj_task(t, _bot_task_hunt, 1, g_obj_players[jug].pos);
-        t->object_index = g_obj_players[jug].unit;
+    if (jug >= 0 && jug < 16 && known[jug].present && known[jug].alive) {
+        obj_task(t, _bot_task_hunt, 1, known[jug].pos);
+        t->object_index = known[jug].unit;
         t->player_abs = jug;
     }
 }
 
 // Infection. The dead hunt the living as they would anyone. The living get to the safe haven when there is one,
 // and otherwise keep together and keep their distance.
-static void obj_choose_infection(int abs, const real_point3d &my_pos, s_bot_task *t)
+static void obj_choose_infection(const s_obj_player *known, const s_bot_view *view, int abs, const real_point3d &my_pos, s_bot_task *t)
 {
     s_game_engine_globals *ge = game_engine_globals;
     game_engine_infection_state &inf = ((game_engine_infection_engine_globals *)ge)->infection;
@@ -4739,11 +4790,11 @@ static void obj_choose_infection(int abs, const real_point3d &my_pos, s_bot_task
         real_point3d sum = { 0.0f, 0.0f, 0.0f };
         int n = 0;
         for (int p = 0; p < 16; p++) {
-            if (!g_obj_players[p].present || !g_obj_players[p].alive || (inf.zombies & (1 << p)) != 0)
+            if (!known[p].present || !known[p].alive || (inf.zombies & (1 << p)) != 0)
                 continue;
-            sum.x += g_obj_players[p].pos.x;
-            sum.y += g_obj_players[p].pos.y;
-            sum.z += g_obj_players[p].pos.z;
+            sum.x += known[p].pos.x;
+            sum.y += known[p].pos.y;
+            sum.z += known[p].pos.z;
             n++;
         }
         if (n > 0) {
@@ -4763,27 +4814,27 @@ static void obj_choose_infection(int abs, const real_point3d &my_pos, s_bot_task
         }
     }
     real_point3d middle = my_pos;
-    bool together = obj_friends_middle(abs, &middle);
+    bool together = obj_friends_middle(known, abs, &middle);
     obj_task(t, _bot_task_guard, 1, middle);
     t->radius = together ? 7.0f : 12.0f;
     t->shy = true;
 }
 
-static void bot_choose_task(int abs, long my_handle, const real_point3d &my_pos, s_bot_task *t)
+static void bot_choose_task(const s_obj_player *known, const s_bot_view *view, int abs, long my_handle, const real_point3d &my_pos, s_bot_task *t)
 {
     obj_task(t, _bot_task_none, 0, my_pos);
     s_game_engine_globals *ge = game_engine_globals;
-    if (!ge || !game_engine_in_round() || abs < 0 || abs >= 16 || !g_obj_players[abs].present)
+    if (!ge || !game_engine_in_round() || abs < 0 || abs >= 16 || !known[abs].present)
         return;
     switch (ge->game_engine_index) {
-    case _game_engine_ctf: obj_choose_ctf(abs, my_handle, my_pos, t); break;
-    case _game_engine_assault: obj_choose_assault(abs, my_handle, my_pos, t); break;
-    case _game_engine_oddball: obj_choose_oddball(abs, my_handle, my_pos, t); break;
-    case _game_engine_king: obj_choose_king(abs, my_pos, t); break;
-    case _game_engine_territories: obj_choose_territories(abs, my_pos, t); break;
-    case _game_engine_vip: obj_choose_vip(abs, my_handle, my_pos, t); break;
-    case _game_engine_juggernaut: obj_choose_juggernaut(abs, t); break;
-    case _game_engine_infection: obj_choose_infection(abs, my_pos, t); break;
+    case _game_engine_ctf: obj_choose_ctf(known, view, abs, my_handle, my_pos, t); break;
+    case _game_engine_assault: obj_choose_assault(known, view, abs, my_handle, my_pos, t); break;
+    case _game_engine_oddball: obj_choose_oddball(known, view, abs, my_handle, my_pos, t); break;
+    case _game_engine_king: obj_choose_king(known, view, abs, my_pos, t); break;
+    case _game_engine_territories: obj_choose_territories(known, view, abs, my_pos, t); break;
+    case _game_engine_vip: obj_choose_vip(known, view, abs, my_handle, my_pos, t); break;
+    case _game_engine_juggernaut: obj_choose_juggernaut(known, view, abs, t); break;
+    case _game_engine_infection: obj_choose_infection(known, view, abs, my_pos, t); break;
     default: break;
     }
 }
@@ -6118,9 +6169,9 @@ static void bots_shared_tick(long now_tick, s_data_array *players)
     nav_ensure_built(now_tick, experimental, g_bot_match_profile.instance);
     obj_update_roster(now_tick, players);
     nav_bounds_tick();
+    veh_scan(now_tick);
+    veh_graph_tick(now_tick);
     if (!experimental) {
-        veh_scan(now_tick);
-        veh_graph_tick(now_tick);
         nav_objects_tick(now_tick);
         nav_tmp_cuts_tick(now_tick);
         bot_train_tick(now_tick);
@@ -6128,7 +6179,8 @@ static void bots_shared_tick(long now_tick, s_data_array *players)
     }
     update_hazards(now_tick);
     danger_tick(now_tick);
-    plan_scan_fights(now_tick);
+    if (!experimental)
+        plan_scan_fights(now_tick);
     game_sense_tick(now_tick);
     game_world_tick(now_tick);
     game_world_log(now_tick);
@@ -6709,25 +6761,8 @@ static void bot_aim_assist(long player_index, const player_datum *me, const real
     out->target_player_index = aimed->unit.player_index;
 }
 
-// This first rollout admits offline Custom Games. Online and System Link remain legacy until their
-// privacy and host-migration paths have been exercised. Session membership still owns mode and host state.
-static bool bot_offline_custom_host()
-{
-    c_network_session *session = 0;
-    if (!network_life_cycle_in_squad_session(&session) || !session->established() || !session->is_host() ||
-        session->m_session_type != _network_session_type_squad ||
-        session->m_session_class != _network_session_class_offline || network_life_cycle_in_group_session(0))
-        return false;
-
-    c_network_session_parameters *params = session->get_session_parameters();
-    if (!params || !params->m_parameters.ui_game_mode.get_allowed() ||
-        params->m_parameters.session_mode.get() != _network_session_mode_in_game)
-        return false;
-
-    const e_gui_game_mode *mode = params->m_parameters.ui_game_mode.get();
-    return mode && *mode == _gui_game_mode_multiplayer;
-}
-
+// The authoritative simulation generates the bot's normal player actions. Other peers receive the same
+// action format, regardless of which behavior the host uses. Legacy mode is retained for comparisons.
 extern "C" void port_bot_match_profile_tick(bool authority)
 {
     game_globals_storage *game = tls_game_globals();
@@ -6738,28 +6773,25 @@ extern "C" void port_bot_match_profile_tick(bool authority)
 
     const game_options &options = game->options;
     s_bot_match_profile &profile = g_bot_match_profile;
-    if (!profile.initialized || profile.instance != options.game_instance) {
+    const bool new_match = !profile.initialized || profile.instance != options.game_instance;
+    if (new_match) {
         const char *requested = getenv("HALO3_BOT_BEHAVIOR");
-        g_bot_shot_count = 0;
         profile.instance = options.game_instance;
         profile.initialized = true;
-        profile.requested = requested && strcmp(requested, "experimental") == 0;
-        // The upstream objective and vehicle planners use shared live world state. The experimental profile
-        // is initially limited to Slayer, including custom SWAT variants using the Slayer engine.
-        profile.experimental = profile.requested && authority && bot_offline_custom_host() &&
-            options.game_variant.get_game_engine_index() == _game_engine_slayer;
+        profile.requested = !requested || strcmp(requested, "legacy") != 0;
+    }
+    const bool active = authority && profile.requested;
+    if (new_match || active != profile.experimental) {
+        g_bot_shot_count = 0;
+        profile.experimental = active;
         if (authority && (profile.requested || bot_sim_enabled())) {
             char line[192];
             csnzprintf(line, sizeof(line),
                 "botsim G ev=profile requested=%s effective=%s map=%ld engine=%ld seed=%lu bot_rng=%u\n",
-                profile.requested ? "experimental" : "legacy", profile.experimental ? "experimental" : "legacy",
+                profile.requested ? "experimental" : "legacy", active ? "experimental" : "legacy",
                 (long)options.map_id, options.game_variant.get_game_engine_index(), options.random_seed, g_bot_rng);
             port_write_error(line);
         }
-    } else if (profile.experimental && (!authority || !bot_offline_custom_host())) {
-        // Losing eligibility is final for this match, including a later return to authority.
-        profile.experimental = false;
-        port_write_error("botsim G ev=downgrade effective=legacy\n");
     }
 }
 
@@ -7106,7 +7138,8 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     }
 
     const bool experimental = g_bot_match_profile.experimental;
-    const s_bot_view view = { my_eye, brain.yaw, brain.pitch, me->unit_index };
+    const long own_view_object = experimental && in_vehicle ? object_get_ultimate_parent(me->unit_index) : me->unit_index;
+    const s_bot_view view = { my_eye, brain.yaw, brain.pitch, own_view_object };
     const s_bot_view *observed_view = experimental ? &view : nullptr;
     // Register the loss of vitality. Experimental bots only get a direction when a HUD cue was generated.
     float cur_shield = my_unit->object.shield_vitality;
@@ -7210,7 +7243,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     float radar_best_d2 = 1e30f;
     real_point3d radar_best_pos = my_pos;
 
-    const bool threat_sense = !experimental && !bot_ab_off(player_absolute_index, _bot_ab_threat);
+    const bool threat_sense = !bot_ab_off(player_absolute_index, _bot_ab_threat);
     s_bot_threat best_threat, cur_target_threat, big;
     memset(&best_threat, 0, sizeof(best_threat));
     memset(&cur_target_threat, 0, sizeof(cur_target_threat));
@@ -7334,7 +7367,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             // Sized up (mp_bots_threat.inl): what he can do to the bot, what stopping him is worth, and what the bot
             // can do to him. Riding a vehicle's gun, what the bot can do is the gun's business, not its rifle's.
             bot_assess_threat(now_tick, brain, my_pos, wep_use, primary_empty, other_handle, other->unit_index, eu, epos,
-                dist, weak, &th);
+                dist, weak, observed_view, experimental ? &brain.perception.players[slot].value : nullptr, &th);
             if (in_vehicle) {
                 th.chance = (dist < 45.0f ? 0.9f : 0.4f) * (th.kind == _threat_heavy ? 0.7f : 1.0f);
                 th.attention = (th.danger + th.value) * (0.25f + 0.75f * th.chance) + 0.8f / (1.0f + dist * 0.25f);
@@ -7556,6 +7589,9 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         if (experimental) {
             enemy_pos = best_enemy_unit->position;
             enemy_vel = best_enemy_unit->velocity;
+            const long root = object_get_ultimate_parent(best_enemy_unit_index);
+            if (root != best_enemy_unit_index)
+                enemy_vehicle_index = root;
         } else {
             legacy_enemy = (unit_datum *)object_try_and_get_unsafe_and_verify_type(best_enemy_unit_index, _object_mask_unit);
             if (legacy_enemy)
@@ -7679,14 +7715,18 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     // ---- 1b. The objective: what the game type asks of this bot right now ----
     // Thought about again every second or so, and at once when the bot picks up or loses a flag, bomb or ball.
     const s_multiplayer_weapon_tracker *carried = bot_carried_objective(my_player_index);
+    s_obj_player sensed_players[16];
+    if (experimental)
+        obj_observed_roster((int)player_absolute_index, my_player_index, brain.perception, now_tick, sensed_players);
+    const s_obj_player *known_players = experimental ? sensed_players : g_obj_players;
     {
     s_bot_task &task = brain.task;
-    if (experimental || bot_ab_off(player_absolute_index, _bot_ab_objective)) {
+    if (bot_ab_off(player_absolute_index, _bot_ab_objective)) {
         task.kind = _bot_task_none;
         task.shy = false;
     } else if (now_tick >= brain.task_tick || (carried != 0) != brain.task_carrying) {
         s_bot_task chosen;
-        bot_choose_task((int)player_absolute_index, my_player_index, my_pos, &chosen);
+        bot_choose_task(known_players, observed_view, (int)player_absolute_index, my_player_index, my_pos, &chosen);
         if (chosen.kind != task.kind || chosen.key != task.key || chosen.player_abs != task.player_abs) {
             tele_event(now_tick, player_absolute_index, "task", (long)(chosen.kind * 10 + chosen.weight),
                 chosen.kind == _bot_task_hunt ? chosen.player_abs : (long)chosen.key);
@@ -7700,15 +7740,38 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     }
     // Something that moves is followed from tick to tick.
     if (task.kind == _bot_task_escort || task.kind == _bot_task_hunt) {
-        if (task.object_index != NONE && object_try_and_get_unsafe_and_verify_type(task.object_index, _object_mask_unit)) {
-            object_get_origin(task.object_index, &task.pos);
-            if (task.kind == _bot_task_hunt) {
+        const unsigned int slot = task.player_abs;
+        bool can_follow = experimental ? slot < 16 && known_players[slot].alive &&
+            known_players[slot].unit == task.object_index : task.object_index != NONE &&
+            object_try_and_get_unsafe_and_verify_type(task.object_index, _object_mask_unit);
+        if (experimental && can_follow && game_engine_globals) {
+            const long engine = game_engine_globals->game_engine_index;
+            if (engine == _game_engine_ctf || engine == _game_engine_assault || engine == _game_engine_oddball)
+                can_follow = bot_carried_objective(known_players[slot].handle) != nullptr;
+        }
+        if (can_follow) {
+            const s_bot_visual_contact *sighting = nullptr;
+            if (experimental) {
+                task.pos = known_players[slot].pos;
+                const auto &observation = brain.perception.players[slot];
+                if (observation.tick == now_tick)
+                    sighting = observation.read(now_tick);
+            } else {
+                object_get_origin(task.object_index, &task.pos);
+            }
+            if (task.kind == _bot_task_hunt && (!experimental || (sighting && sighting->recognized))) {
                 // Not where they are but where they will be: a player runs to head someone off, not at their back.
                 // Knowing where they are making for (a carrier's goal), and nearer to it than they are, the bot cuts
                 // across to a point on their way there.
                 real_point3d at = task.pos;
                 real_vector3d vel;
-                world_unit_motion(task.object_index, &at, &vel);
+                if (experimental) {
+                    vel = sighting->velocity;
+                    vel.i *= sighting->motion_confidence;
+                    vel.j *= sighting->motion_confidence;
+                } else {
+                    world_unit_motion(task.object_index, &at, &vel);
+                }
                 float d = vec_dist(my_pos, at);
                 float lead_t = clampf(d / 7.0f, 0.0f, 1.5f);
                 real_point3d aim = { at.x + vel.i * lead_t, at.y + vel.j * lead_t, at.z };
@@ -7735,11 +7798,8 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     } else if (task.kind == _bot_task_take) {
         // (A flag at home is fixed to its stand, so whether somebody has it is asked of the game, not of the object.)
         const s_multiplayer_weapon_tracker *tr = bot_objective_tracker(task.object_index);
-        if (tr && tr->carrier_player_index == NONE &&
-            object_try_and_get_unsafe_and_verify_type(task.object_index, _object_mask_all))
-        {
-            object_get_origin(task.object_index, &task.pos);
-        } else {
+        if (!tr || tr->carrier_player_index != NONE ||
+            !obj_tracker_pos(known_players, (int)player_absolute_index, observed_view, *tr, &task.pos)) {
             task.kind = _bot_task_none; // gone, or someone has it now
             brain.task_tick = now_tick;
         }
@@ -7749,7 +7809,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
 
     // ---- 1c. Vehicles: in one, everything from here on is the vehicle's (mp_bots_vehicles.inl). On foot, a
     // vehicle worth getting into becomes what the bot is doing until it is in it. ----
-    const bool vehicles_on = !experimental && !bot_ab_off(player_absolute_index, _bot_ab_vehicles);
+    const bool vehicles_on = !bot_ab_off(player_absolute_index, _bot_ab_vehicles);
     if (in_vehicle && vehicles_on) {
         s_veh_ctx vc;
         memset(&vc, 0, sizeof(vc));
@@ -7762,7 +7822,9 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         vc.dt = dt;
         vc.my_pos = my_pos;
         vc.my_eye = my_eye;
-        vc.enemy_unit = legacy_enemy;
+        vc.has_enemy = best_enemy_unit != nullptr;
+        vc.experimental = experimental;
+        vc.known_players = known_players;
         vc.enemy_pos = enemy_pos;
         vc.enemy_vel = enemy_vel;
         vc.enemy_dist = best_enemy_dist;
@@ -7782,7 +7844,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             : (has_enemy_area ? enemy_area_dist : 0.0f);
         bool enemy_near = (best_enemy_unit != 0 && best_enemy_dist < 20.0f) || recently_hit;
         bool posted = (task.kind == _bot_task_guard || task.kind == _bot_task_escort);
-        veh_on_foot(now_tick, (int)player_absolute_index, my_pos, carried != 0, enemy_near, trip, posted, &task, &board_look);
+        veh_on_foot(now_tick, (int)player_absolute_index, my_pos, carried != 0, enemy_near, trip, posted, observed_view, &task, &board_look);
     }
     // An objective the map has no way to (nav_closest_reachable): after five seconds of finding no way there, the
     // bot stops trying for a while and holds the ground as near it as the map goes, fighting there, rather than
@@ -7815,7 +7877,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
 
     // ---- 1c. Focus: the objective or the fight, for the next while (mp_bots_game.inl) ----
     int focus = _focus_free;
-    if (!experimental) {
+    {
         s_focus_input fi;
         memset(&fi, 0, sizeof(fi));
         fi.now = now_tick;
@@ -8116,12 +8178,15 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     }
     // Gunfire to go and look at (worked out below as before; a plan weighs it too).
     real_point3d heard_pos = my_pos;
-    bool heard = (!experimental && !best_enemy_unit && now_tick >= brain.no_route_until_tick &&
-        find_nearest_action_spot(my_pos, player_absolute_index, now_tick, 28.0f,
-            now_tick < brain.answered_until_tick ? &brain.answered_pos : 0, &heard_pos) && task_allows(heard_pos));
+    const real_point3d *searched_area = now_tick < brain.answered_until_tick ? &brain.answered_pos : nullptr;
+    bool heard = (!best_enemy_unit && now_tick >= brain.no_route_until_tick &&
+        (experimental ? bot_listen_for_shots(brain, my_pos, my_eye, me->unit_index, player_absolute_index,
+                now_tick, searched_area, &heard_pos)
+            : find_nearest_action_spot(my_pos, player_absolute_index, now_tick, 28.0f, searched_area, &heard_pos)) &&
+        task_allows(heard_pos));
 
     // ---- The plan (mp_bots_plan.inl): what the bot has made up its mind to do between fights ----
-    const bool plans_on = !experimental && !bot_ab_off(player_absolute_index, _bot_ab_plan) && !in_vehicle && g_nav.count > 0;
+    const bool plans_on = !bot_ab_off(player_absolute_index, _bot_ab_plan) && !in_vehicle && g_nav.count > 0;
     real_point3d plan_target = my_pos;
     int plan_mode = _bot_mode_roam;
     bool planned = false;
@@ -8133,6 +8198,8 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         pc.my_pos = my_pos;
         pc.cur_shield = cur_shield;
         pc.task = &task;
+        pc.experimental = experimental;
+        pc.known_players = known_players;
         pc.task_roam = task_roam;
         pc.objective_first = (carried != 0) || (task_goto && task.weight >= 2) || task.kind == _bot_task_board ||
             task_inside || (task_goto && game_objective_first()) || objective_focus;
@@ -8151,13 +8218,9 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             brain.radar_hunting = false;
         }
     }
-    const real_point3d *searched_area = now_tick < brain.answered_until_tick ? &brain.answered_pos : 0;
-    bool has_action_spot = (!planned && !best_enemy_unit && !chasing && !committed_to_spot &&
-        now_tick >= brain.no_route_until_tick &&
-        (experimental
-            ? bot_listen_for_shots(brain, my_pos, my_eye, me->unit_index, player_absolute_index, now_tick,
-                searched_area, &action_pos)
-            : find_nearest_action_spot(my_pos, player_absolute_index, now_tick, 28.0f, searched_area, &action_pos)));
+    bool has_action_spot = !planned && !chasing && !committed_to_spot && heard;
+    if (has_action_spot)
+        action_pos = heard_pos;
     // Going to a fight has an end: close enough to see the spot, and nobody in sight to shoot. Whoever was firing
     // is a teammate, or the fight has moved on. The bot gets on with what it was doing and leaves that corner alone
     // for a while. (Without this it hovered at the edge of the shooter's spot, stepping in and out, and so did
@@ -8395,9 +8458,18 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         // Guarding, with word from the side of where the attack is coming from (a teammate saw someone heading in):
         // the guard sets up facing that way, out toward it, rather than waiting on the spot it happened to be holding.
         real_point3d alert_pos = task.pos;
-        bool alert = (task.kind == _bot_task_guard && !task.shy &&
-            plan_side_threat_near(g_obj_players[player_absolute_index & 15].side, task.pos, task.radius + 30.0f, now_tick,
-                240, &alert_pos));
+        bool alert = false;
+        if (task.kind == _bot_task_guard && !task.shy) {
+            if (experimental) {
+                alert = brain.has_last_known_enemy && now_tick - brain.target_lost_tick <= 90 &&
+                    vec_dist_2d(brain.last_known_enemy_pos, task.pos) < task.radius + 30.0f;
+                if (alert)
+                    alert_pos = brain.last_known_enemy_pos;
+            } else {
+                alert = plan_side_threat_near(g_obj_players[player_absolute_index & 15].side, task.pos,
+                    task.radius + 30.0f, now_tick, 240, &alert_pos);
+            }
+        }
         if (alert && (!brain.guard_alert || vec_dist_2d(alert_pos, brain.guard_alert_pos) > 7.0f)) {
             brain.guard_alert = true;
             brain.guard_alert_pos = alert_pos;

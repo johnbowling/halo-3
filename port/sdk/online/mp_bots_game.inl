@@ -310,7 +310,7 @@ static void game_world_tick(long now_tick)
         it.carrier = -1;
         it.carrier_side = -1;
         it.on_object = NONE;
-        if (!obj_tracker_pos(tr, &it.pos))
+        if (!obj_tracker_pos(g_obj_players, 0, nullptr, tr, &it.pos))
             continue;
         if (tr.carrier_player_index != NONE) {
             it.state = 2;

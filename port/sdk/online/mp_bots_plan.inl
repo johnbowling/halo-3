@@ -253,7 +253,7 @@ static int plan_pick_flank(const real_point3d &my_pos, const real_point3d &enemy
 // Somewhere out of the sight of a vehicle at `threat`: well away from it, further than the bot is now, nearer the
 // bot's teammates than not, and with something solid between it and the vehicle.
 static int plan_pick_relocate(const real_point3d &my_pos, const real_point3d &threat, int side, long self_abs,
-    long now_tick)
+    long now_tick, const s_obj_player *known_players)
 {
     struct s_cand { short node; float score; };
     s_cand top[10];
@@ -269,7 +269,7 @@ static int plan_pick_relocate(const real_point3d &my_pos, const real_point3d &th
             continue;
         float score = d * 0.04f - from_me * 0.05f;
         for (int p = 0; p < 16; p++) {
-            const s_obj_player &o = g_obj_players[p];
+            const s_obj_player &o = known_players[p];
             if (p != self_abs && o.present && o.alive && o.side == side && vec_dist_2d(o.pos, wp.pos) < 15.0f) {
                 score += 0.8f;
                 break;
@@ -310,6 +310,8 @@ struct s_plan_ctx {
     real_point3d my_pos;
     float cur_shield;
     const s_bot_task *task;
+    bool experimental;
+    const s_obj_player *known_players;
     bool task_roam;           // a place or a teammate to stay around (guard, escort)
     bool objective_first;     // a job that will not wait (carrying, or going for the flag): no plans
     bool fighting;            // an enemy in view this tick
@@ -372,7 +374,7 @@ static void plan_start(s_bot_brain &brain, const s_plan_ctx &c, int kind, int pl
 static bool bot_plan_tick(s_bot_brain &brain, const s_plan_ctx &c, real_point3d *out_target, int *out_mode)
 {
     const long now = c.now_tick;
-    const int slot = plan_side_slot(c.side);
+    const int slot = c.experimental ? -1 : plan_side_slot(c.side);
 
     if (c.objective_first || brain.plan_kind != _plan_none && !plan_task_allows(c, brain.plan_pos)) {
         plan_end(brain, c, 3);
@@ -387,7 +389,7 @@ static bool bot_plan_tick(s_bot_brain &brain, const s_plan_ctx &c, real_point3d 
         switch (brain.plan_kind) {
         case _plan_hunt: {
             int e = brain.plan_player;
-            off = (e < 0 || e >= 16 || !g_obj_players[e].alive || age > (now - brain.plan_pos_tick <= 150 ? 900 : 540));
+            off = (e < 0 || e >= 16 || (!c.experimental && !g_obj_players[e].alive) || age > (now - brain.plan_pos_tick <= 150 ? 900 : 540));
             // Seen since by someone on the side: that is where he is now.
             if (!off && slot >= 0) {
                 const s_plan_sighting &s = g_plan_seen[slot][e];
@@ -513,7 +515,7 @@ static bool bot_plan_tick(s_bot_brain &brain, const s_plan_ctx &c, real_point3d 
             brain.plan_player == (int)(brain.recent_target_player_index & 0xFFFF) && now - brain.plan_pos_tick <= 300);
         if (brain.recent_target_player_index != NONE && (now - brain.target_lost_tick <= 300 || hunting_still)) {
             int e = (int)(brain.recent_target_player_index & 0xFFFF);
-            if (e >= 0 && e < 16 && g_obj_players[e].alive) {
+            if (e >= 0 && e < 16 && (c.experimental || g_obj_players[e].alive)) {
                 real_point3d pos = brain.last_known_enemy_pos;
                 long pos_tick = brain.target_lost_tick;
                 bool weak = brain.last_known_enemy_weak;
@@ -604,7 +606,7 @@ static bool bot_plan_tick(s_bot_brain &brain, const s_plan_ctx &c, real_point3d 
                 } else if (best_kind == _plan_push) {
                     best_node = plan_pick_flank(c.my_pos, best_pos, 0, 4.0f, 12.0f, c.abs, now);
                 } else if (best_kind == _plan_relocate) {
-                    best_node = plan_pick_relocate(c.my_pos, brain.big_pos, c.side, c.abs, now);
+                    best_node = plan_pick_relocate(c.my_pos, brain.big_pos, c.side, c.abs, now, c.known_players);
                     if (best_node < 0)
                         best_kind = _plan_none; // (nowhere to go: stay in cover)
                 }
