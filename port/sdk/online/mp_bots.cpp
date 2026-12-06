@@ -125,6 +125,7 @@ extern __declspec(thread) chud_scripting_globals_tls *g_chud_scripting_globals;
 #include "scenario/scenario_tag.h"
 #include "scenario/scenario_player_starting_location.h"
 #include "simulation/player_action.h"
+#include "simulation/game_interface/simulation_game_action.h"
 #include "game/aim_assist.h"
 #include "camera/first_person_camera.h"
 #include "networking/transport/transport_security.h"
@@ -4848,6 +4849,18 @@ static void bot_choose_task(const s_obj_player *known, const s_bot_view *view, i
     }
 }
 
+// Native hold-to-charge primary triggers. Analog autofire, lock-on and melee retain their input paths.
+static short bot_hold_charge_trigger(const weapon_definition &definition)
+{
+    for (short i = 0; i < definition.trigger_count && i < 2; ++i) {
+        const auto &trigger = definition.triggers[i];
+        if (trigger.input == 0 && trigger.charging_time > 0.0f &&
+            (trigger.behavior == 3 || trigger.behavior == 6))
+            return i;
+    }
+    return NONE;
+}
+
 // Find a nearby loose weapon on the ground worth picking up when out of ammo or seeking power weapons.
 // ---- What a weapon is good for ----
 // The campaign's enemies are told this in their character files: for every weapon a range to fight at and a range
@@ -7066,6 +7079,10 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     bool low_mag = (primary_weapon && !holding_melee_only && mag_loaded > 0 && mag_loaded <= 4 && mag_reserve > 0);
     bool can_zoom_wep = unit_can_zoom(me->unit_index);
     long primary_def_index = primary_weapon ? ((const object_datum *)primary_weapon)->definition_index : NONE;
+    const weapon_definition *primary_definition = primary_def_index != NONE
+        ? (const weapon_definition *)tag_get(0, primary_def_index) : nullptr;
+    const short charge_trigger = primary_definition && !holding_melee_only
+        ? bot_hold_charge_trigger(*primary_definition) : (short)NONE;
     // What the weapon in hand is good for, from its own tag. (unit_can_zoom is no guide: a Spartan can zoom with
     // anything, through the binoculars.) A scoped weapon (battle rifle, carbine, sniper) fights from range; anything
     // else has to get in close, how close depending on where its aim assist gives out (assault rifle 7.5 world
@@ -7073,8 +7090,8 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     bool scoped_wep = false;
     float wep_reach = 9.0f;  // within this, a good position is worth holding rather than walking down from
     float wep_ideal = 3.4f;  // the distance to fight at
-    if (primary_def_index != NONE && !holding_melee_only) {
-        const weapon_definition *wd = (const weapon_definition *)tag_get(0, primary_def_index);
+    if (primary_definition && !holding_melee_only) {
+        const weapon_definition *wd = primary_definition;
         if (wd) {
             float falloff = clampf(wd->autoaim_falloff_range, 1.5f, 40.0f);
             scoped_wep = (wd->zoom_level_count >= 1);
@@ -10325,6 +10342,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
 
     // ---- 6. Firing, Shot-Melee Combos, Cover-Flush Grenades, Equipment, Reload & Pickups ----
     float primary_trigger = 0.0f;
+    bool release_charge = false;
 
     // Helper check: make sure no teammate is right next to a grenade target before tossing.
     auto grenade_safe_from_allies = [&](const real_point3d &target_pt) -> bool {
@@ -10502,7 +10520,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             bool finishing = (best_enemy_unit->shield_estimate <= 0.25f);
             if (best_enemy_dist > wep_use.reach) {
                 shot_worth = finishing && best_enemy_dist < wep_use.reach * 1.5f;
-            } else if (best_enemy_dist > wep_use.full && wep_use.automatic && !finishing) {
+            } else if (charge_trigger == NONE && best_enemy_dist > wep_use.full && wep_use.automatic && !finishing) {
                 if (now_tick >= brain.fire_pause_until_tick) {
                     float duty = bot_weapon_effect(wep_use, best_enemy_dist);
                     long burst = 10 + (long)(bot_rand() % 10u);
@@ -10523,9 +10541,26 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         const bool aligned_for_fire = experimental
             ? brain.first_fire_alignment.update(now_tick, in_fire_cone) : in_fire_cone;
         // The firearm trigger would release a carried objective.
-        if (reaction_ready && !holding_melee_only && !carried && !primary_empty && !needs_reload && weapon_heat < 0.88f &&
-            aligned_for_fire && shot_worth && !ally_in_line_of_fire(best_enemy_dist))
-        {
+        const bool can_shoot = reaction_ready && !holding_melee_only && !carried && !primary_empty && !needs_reload &&
+            weapon_heat < 0.88f && shot_worth;
+        if (charge_trigger != NONE) {
+            const auto &trigger = primary_weapon->triggers[charge_trigger];
+            const bool charging = trigger.state == 1;
+            const bool charge_aim_ok = charging ? aim_err < fire_cone + 0.08f : aligned_for_fire;
+            if (can_shoot && charge_aim_ok && !ally_in_line_of_fire(best_enemy_dist)) {
+                release_charge = trigger.state == 2;
+                const bool rearmed = primary_definition->triggers[charge_trigger].behavior != 6 ||
+                    (trigger.flags & 1) != 0;
+                const bool ready = rearmed && primary_weapon->ready_ticks == 0 && primary_weapon->time_184 == 0 &&
+                    (primary_weapon->control_flags & (1u << 5)) == 0 && !primary_weapon->weapon_flags.test(1);
+                if (charging || (trigger.state == 0 && ready)) {
+                    if (experimental)
+                        brain.first_fire_alignment.requested = true;
+                    primary_trigger = 1.0f;
+                    flags |= (1UL << 18);
+                }
+            }
+        } else if (can_shoot && aligned_for_fire && !ally_in_line_of_fire(best_enemy_dist)) {
             // Fast trigger cycling: 5-on/1-off up close (max AR/SMG melt + instant BR/Magnum edge),
             // 3-on/1-off at range (max ROF on BR/Carbine/Sniper/Magnum + controlled bursts on autos).
             brain.burst_tick++;
@@ -10766,6 +10801,22 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         flags &= ~((1UL << 18) | (1UL << 28));
         if ((flags & (1UL << 6)) == 0)
             primary_trigger = 0.0f;
+    }
+
+    if (charge_trigger != NONE) {
+        const auto state = primary_weapon->triggers[charge_trigger].state;
+        const bool interrupted = (flags & ((1UL << 4) | (1UL << 5) | (1UL << 6) | (1UL << 28))) != 0;
+        // A trigger release from full charge fires. Cancel through the native recovery path instead,
+        // including on the last wind-up tick when the weapon would otherwise advance to full charge.
+        if ((state == 1 && (primary_trigger == 0.0f || interrupted)) ||
+            (state == 2 && (!release_charge || interrupted))) {
+            weapon_trigger_recover(primary_weapon_index, charge_trigger, false);
+            if (primary_weapon->weapon_state == charge_trigger + 7)
+                weapon_set_state(primary_weapon_index, 0, true);
+            simulation_action_weapon_state_update(primary_weapon_index);
+            flags &= ~(1UL << 18);
+            primary_trigger = 0.0f;
+        }
     }
 
     // Clamp bit-packed fields to player_action_encode ranges so bitstream encoding & Theater films stay valid.
