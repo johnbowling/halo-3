@@ -631,7 +631,7 @@ void c_gui_text_widget::assemble_render_data(s_gui_widget_render_data *render_da
 
 #if defined(HALO3_64BIT)
     // The PC Guide prompt adds a third shortcut online. Keyboard prompts can be wider than
-    // the footer's background, so fit the resolved glyphs to the menu panel's inner edge.
+    // the footer's background, so fit the resolved glyphs with matching side insets.
     c_gui_widget *parent = get_parent();
     if (parent && parent->m_type == _gui_button_key_widget &&
         (text_source.source_id == _main_menu_string_main_menu_online ||
@@ -648,11 +648,14 @@ void c_gui_text_widget::assemble_render_data(s_gui_widget_render_data *render_da
                     continue;
                 gui_real_rectangle2d panel_bounds;
                 panel->get_unprojected_bounds(&panel_bounds, true, true, false);
-                const auto &edge = panel_bounds.points[3];
-                real_point3d panel_right = { edge.x, edge.y, panel->get_animated_state()->position.z };
+                const float panel_z = panel->get_animated_state()->position.z;
+                const auto &left = panel_bounds.points[0];
+                const auto &right = panel_bounds.points[3];
+                real_point3d panel_left = { left.x, left.y, panel_z };
+                real_point3d panel_right = { right.x, right.y, panel_z };
+                gui_real_rectangle2d::transform_real_point3d(&panel_left, window_bounds);
                 gui_real_rectangle2d::transform_real_point3d(&panel_right, window_bounds);
-                const float right_edge = panel_right.x - 6.0f * text_render_data->scale;
-                user_interface_text_fit_single_line(text_render_data, render_text, right_edge);
+                user_interface_text_fit_single_line(text_render_data, render_text, panel_left.x, panel_right.x);
                 break;
             }
         }

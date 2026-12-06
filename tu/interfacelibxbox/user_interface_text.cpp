@@ -959,10 +959,11 @@ static __forceinline void user_interface_text_set_font(c_draw_string *draw, long
     draw->m_font_header = font_get_header(clamped);
 }
 #if defined(HALO3_64BIT)
-void user_interface_text_fit_single_line(s_user_interface_text_render_data *data, const wchar_t *text, float right_edge)
+void user_interface_text_fit_single_line(s_user_interface_text_render_data *data, const wchar_t *text, float panel_left, float panel_right)
 {
-    const float available = right_edge - data->bounds.x0;
-    if (available <= 0.0f || !text[0])
+    const float left_inset = data->bounds.x0 - panel_left;
+    const float available = panel_right - data->bounds.x0 - left_inset;
+    if (left_inset < 0.0f || available <= 0.0f || !text[0])
         return;
 
     // Measure the resolved text without the clipping that applies when drawing it.
@@ -973,9 +974,13 @@ void user_interface_text_fit_single_line(s_user_interface_text_render_data *data
     draw.set_bounds(&measure_area);
     c_font_cache cache;
     rectangle2d ink;
-    if (draw.compute_wchar_string_bounds(&cache, text, &ink, nullptr) && ink.x1 > 0 &&
-        ink.x1 * data->scale > available)
-        data->scale = available / ink.x1;
+    if (!draw.compute_wchar_string_bounds(&cache, text, &ink, nullptr) || ink.x1 <= 0)
+        return;
+
+    // Mirror the first glyph's bearing on the right and allow for pixel rounding.
+    const float mirrored_span = (float)ink.x0 + (float)ink.x1 + 2.0f;
+    if (mirrored_span * data->scale > available)
+        data->scale = available / mirrored_span;
 }
 #endif
 

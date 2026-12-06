@@ -42,7 +42,7 @@ typedef char gui_text_widget_large_render_data_text_offset[(offsetof(s_gui_text_
 typedef char gui_text_widget_extra_large_render_data_text_offset[(offsetof(s_gui_text_widget_extra_large_render_data, text) == 0x98) ? 1 : -1];
 
 #if defined(HALO3_64BIT)
-void user_interface_text_fit_single_line(s_user_interface_text_render_data *data, const wchar_t *text, float right_edge);
+void user_interface_text_fit_single_line(s_user_interface_text_render_data *data, const wchar_t *text, float panel_left, float panel_right);
 #endif
 
 union rectangle2d;
