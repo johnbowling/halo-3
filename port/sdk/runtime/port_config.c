@@ -102,6 +102,8 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "split-screen graphics quality: 0 (original console reductions) or 1 (full single-player quality)" },
     { k_section_display, "splitscreen_symmetric_hud", "HALO3_SPLITSCREEN_SYMMETRIC_HUD", k_kind_flag, 1, 0, 0, 0, "1",
       "split-screen HUD margins: 0 (retail TV overscan) or 1 (symmetric margins in each player's view)" },
+    { k_section_display, "field_of_view", "HALO3_FOV", k_kind_number, 1, 70, 90, 0, "70",
+      "the player's field of view in degrees: 70 (Halo 3's own) to 90; the weapon in hand widens with it" },
     { k_section_audio, "backend", "HALO3_AUDIO_BACKEND", k_kind_text, 0, 0, 0, 0, "auto",
       "auto (the system's sound), null (no sound), pulse, alsa or pipe (Linux), wasapi or winmm (Windows)" },
     { k_section_audio, "microphone", "HALO3_MIC_DEVICE", k_kind_text, 1, 0, 0, 0, "off",
@@ -174,7 +176,8 @@ static int exported(int setting)
     return k_settings[setting].section < k_section_input && setting != PORT_SETTING_HD_TEXT &&
            setting != PORT_SETTING_DRAW_DISTANCE && setting != PORT_SETTING_ANISOTROPY &&
            setting != PORT_SETTING_SHADOW_RES && setting != PORT_SETTING_SPLITSCREEN_QUALITY &&
-           setting != PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD && setting != PORT_SETTING_MIC_DEVICE &&
+           setting != PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD && setting != PORT_SETTING_FIELD_OF_VIEW &&
+           setting != PORT_SETTING_MIC_DEVICE &&
            setting != PORT_SETTING_COOP_4P && setting != PORT_SETTING_BOT_BACKFILL &&
            setting != PORT_SETTING_CUSTOM_BOTS && setting != PORT_SETTING_UPNP;
 }
@@ -1466,6 +1469,21 @@ PORT_MS_ABI unsigned int port_config_shadow_resolution(void)
 
 PORT_MS_ABI int port_config_splitscreen_full_quality(void) { return flag_now(PORT_SETTING_SPLITSCREEN_QUALITY, 1); }
 PORT_MS_ABI int port_config_splitscreen_symmetric_hud(void) { return flag_now(PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD, 1); }
+
+PORT_MS_ABI float port_config_field_of_view(void)
+{
+    char value[PORT_CONFIG_VALUE];
+    config_lock();
+    current(PORT_SETTING_FIELD_OF_VIEW, value);
+    config_unlock();
+    unsigned long degrees = 0;
+    unsigned long i = 0;
+    for (; value[i] >= '0' && value[i] <= '9' && degrees <= 90; i++)
+        degrees = degrees * 10 + (unsigned long)(value[i] - '0');
+    if (i == 0 || value[i] != 0 || degrees < 70 || degrees > 90)
+        return 70.0f;
+    return (float)degrees;
+}
 
 PORT_MS_ABI int port_config_coop_4p(void) { return flag_now(PORT_SETTING_COOP_4P, 1); }
 

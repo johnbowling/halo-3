@@ -39,6 +39,7 @@
 #include "game/game_time_types.h"
 #include "camera/camera_mode_types.h"
 #include "camera/director_globals_types.h"
+#include "camera/camera_field_of_view_setting.h"
 
 extern "C" {
 // @address 0x7939c4 k_following_camera_fov_min
@@ -387,6 +388,8 @@ void c_following_camera::update(long user_index, float seconds, s_observer_comma
     result->timer = 0.0f;
     result->flags = 0;
     result->field_of_view = chud_get_cinematic_fov_scale() * result->field_of_view;
+    // PC: the Field of View setting (camera/camera_field_of_view_setting.h), in the third-person vehicle view too.
+    result->field_of_view *= camera_field_of_view_setting_scale();
     result->field_of_view = PIN(result->field_of_view, k_following_camera_fov_min, k_following_camera_fov_max);
     result->flags |= 0x800;
     if (camera_info.unit_index != m_last_unit_index || camera_info.seat_index != m_last_seat_index)

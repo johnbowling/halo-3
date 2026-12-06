@@ -37,7 +37,11 @@ static const port_setting_descriptor k_graphics_rows[] = {
       { "0", "1" }, { "Original", "Full" } },
 };
 
+// Field of View has no list: it steps a degree at a time (field_of_view_step).
 static const port_setting_descriptor k_gameplay_rows[] = {
+    { PORT_SETTING_FIELD_OF_VIEW, "Field of View",
+      "How wide the view is, in degrees: 70 (Halo 3's own) to 90. The weapon in hand widens with it.",
+      { 0 }, { 0 } },
     { PORT_SETTING_CONTROLLER_AIMING, "Controller Aiming",
       "Original: Halo 3's own stick feel. Modern: a smaller dead zone, smooth diagonals and steadier turning. Aim assist is the same in both.",
       { "original", "modern" }, { "Original", "Modern" } },
@@ -58,7 +62,7 @@ static const port_setting_descriptor k_audio_network_rows[] = {
       "Normal: fill empty Matchmaking slots with bots after a short search. Delay 45s: wait 45s for humans first. Humans Only: no bots.",
       { "normal", "delay", "off" }, { "Normal", "Delay 45s", "Humans Only" } },
     { PORT_SETTING_CUSTOM_BOTS, "Custom Game Bots",
-      "Adds built-in [BOT] players to your Custom Games lobby when hosting.",
+      "Adds built-in bot players to your Custom Games lobby when hosting.",
       { "0", "1", "3", "5", "7", "11", "15" },
       { "Off", "1 Bot", "3 Bots", "5 Bots", "7 Bots", "11 Bots", "15 Bots" } },
     { PORT_SETTING_UPNP, "Automatic Port Forwarding",
@@ -98,7 +102,7 @@ static const port_setting_descriptor k_kbm_rows[] = {
 static const port_settings_category k_categories[] = {
     { "Display", "Window mode, output resolution and frame pacing.", k_display_rows, ROW_COUNT(k_display_rows), 0 },
     { "Graphics", "Image quality, draw distance and split-screen detail.", k_graphics_rows, ROW_COUNT(k_graphics_rows), 0 },
-    { "Gameplay / HUD", "Controller aiming and vibration, co-op and split-screen HUD margins.", k_gameplay_rows, ROW_COUNT(k_gameplay_rows), 0 },
+    { "Gameplay / HUD", "Field of view, controller aiming and vibration, co-op and split-screen HUD margins.", k_gameplay_rows, ROW_COUNT(k_gameplay_rows), 0 },
     { "Audio & Network", "Voice chat and multiplayer connectivity.", k_audio_network_rows, ROW_COUNT(k_audio_network_rows), 0 },
     { "Keyboard & Mouse", "Mouse look, crouch behavior and key bindings.", k_kbm_rows, ROW_COUNT(k_kbm_rows), 1 },
 };
@@ -257,6 +261,20 @@ static int decimal_setting_step(int setting, int step)
     return port_config_set(setting, text) > 0;
 }
 
+// Field of View, a degree wider (`step` 1) or narrower (-1), within 70 .. 90 (no wrap: a scale, not a list).
+static int field_of_view_step(int step)
+{
+    int degrees = (int)(port_config_field_of_view() + 0.5f) + (step > 0 ? 1 : -1);
+    if (degrees < 70)
+        degrees = 70;
+    if (degrees > 90)
+        degrees = 90;
+    char text[8];
+    text[0] = 0;
+    append_number(text, sizeof(text), (unsigned long)degrees);
+    return port_config_set(PORT_SETTING_FIELD_OF_VIEW, text) > 0;
+}
+
 // Steps setting `setting` to the next (`step` 1) or previous (-1) of its row's values (one it has not: to the first,
 // or the last). The keyboard preset applies its bindings with it. Returns whether it changed.
 static int setting_step(const port_setting_descriptor *row, int step)
@@ -271,6 +289,8 @@ static int setting_step(const port_setting_descriptor *row, int step)
     }
     if (is_decimal_setting(setting))
         return decimal_setting_step(setting, step);
+    if (setting == PORT_SETTING_FIELD_OF_VIEW)
+        return field_of_view_step(step);
     char value[PORT_CONFIG_VALUE];
     port_config_value(setting, value, sizeof(value));
     const int count = setting_value_count(row), index = setting_index(row, value);
@@ -295,6 +315,13 @@ static void setting_item(const port_setting_descriptor *row, port_settings_row *
         decimal_setting_detail(row->setting, item->detail, sizeof(item->detail));
     else if (row->setting == PORT_SETTING_MIC_DEVICE)
         mic_setting_detail(value, item->detail, sizeof(item->detail));
+    else if (row->setting == PORT_SETTING_FIELD_OF_VIEW) {
+        const unsigned long degrees = (unsigned long)(port_config_field_of_view() + 0.5f);
+        item->detail[0] = 0;
+        append_number(item->detail, sizeof(item->detail), degrees);
+        if (degrees == 70ul)
+            append(item->detail, sizeof(item->detail), " (Original)");
+    }
     else
         copy(item->detail, sizeof(item->detail), index >= 0 ? row->names[index] : value);
     const int restart = port_config_restart_pending(row->setting);

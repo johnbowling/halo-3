@@ -39,6 +39,7 @@
 #include "game/player_control_constants.h"
 #include "game/player_interaction.h"
 #include "items/weapon_definitions.h"
+#include "camera/camera_field_of_view_setting.h"
 // @address 0x9a590 ?first_person_camera_deterministic@@YAXJPATreal_point3d@@PATreal_vector3d@@@Z
 // @address 0x8c42a0 ?g_camera_globals@@3Us_camera_globals@@A
 // @address 0x761454 ?g_observer_default_field_of_view@@3MA
@@ -243,6 +244,8 @@ void c_first_person_camera::update(long user_index, float elapsed_time, s_observ
         command->field_of_view = first_person_camera_zoom_scaled_distance(
             object_index, definition->camera_field_of_view, zoom_level) * g_camera_globals.field_of_view_scale;
         command->field_of_view *= chud_get_cinematic_fov_scale();
+        // PC: the Field of View setting (camera/camera_field_of_view_setting.h); a change eases in like a zoom does.
+        command->field_of_view *= camera_field_of_view_setting_scale();
         command->field_of_view = PIN(command->field_of_view, g_first_person_camera_fov_min, g_first_person_camera_fov_max);
         if (m_field_of_view != command->field_of_view) {
             unit = first_person_camera_unit_get_absolute(object_index);
