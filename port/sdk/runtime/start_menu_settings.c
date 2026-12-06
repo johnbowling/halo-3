@@ -53,9 +53,22 @@ static const port_setting_descriptor k_gameplay_rows[] = {
       { "0", "1" }, { "Off", "On" } },
 };
 
-static const port_setting_descriptor k_audio_network_rows[] = {
+// The volumes have no list: they step ten percent at a time (volume_step).
+static const port_setting_descriptor k_audio_rows[] = {
+    { PORT_SETTING_VOLUME_MASTER, "Master Volume", "All of the game's sound. The volumes below are parts of it.",
+      { 0 }, { 0 } },
+    { PORT_SETTING_VOLUME_MUSIC, "Music", "The soundtrack.", { 0 }, { 0 } },
+    { PORT_SETTING_VOLUME_DIALOGUE, "Dialogue", "Characters' voices, Cortana, cutscenes and the multiplayer announcer.",
+      { 0 }, { 0 } },
+    { PORT_SETTING_VOLUME_EFFECTS, "Sound Effects", "Weapons, explosions, vehicles, footsteps and ambience.",
+      { 0 }, { 0 } },
+    { PORT_SETTING_VOLUME_INTERFACE, "Menu Sounds", "The sounds of the menus.", { 0 }, { 0 } },
+    { PORT_SETTING_VOLUME_VOICE_CHAT, "Voice Chat", "Other players' voices in voice chat.", { 0 }, { 0 } },
     { PORT_SETTING_MIC_DEVICE, "Microphone", "Voice chat input device for multiplayer and co-op.",
       { "off", "default" }, { "Off", "System Default" } },
+};
+
+static const port_setting_descriptor k_network_rows[] = {
     { PORT_SETTING_LAN, "System Link (LAN)", "System Link games with other PCs on this network.",
       { "1", "0" }, { "On", "Off" } },
     { PORT_SETTING_BOT_BACKFILL, "Bot Backfill",
@@ -103,7 +116,8 @@ static const port_settings_category k_categories[] = {
     { "Display", "Window mode, output resolution and frame pacing.", k_display_rows, ROW_COUNT(k_display_rows), 0 },
     { "Graphics", "Image quality, draw distance and split-screen detail.", k_graphics_rows, ROW_COUNT(k_graphics_rows), 0 },
     { "Gameplay / HUD", "Field of view, controller aiming and vibration, co-op and split-screen HUD margins.", k_gameplay_rows, ROW_COUNT(k_gameplay_rows), 0 },
-    { "Audio & Network", "Voice chat and multiplayer connectivity.", k_audio_network_rows, ROW_COUNT(k_audio_network_rows), 0 },
+    { "Audio", "Volume of music, dialogue, sound effects, menus and voice chat, and the microphone.", k_audio_rows, ROW_COUNT(k_audio_rows), 0 },
+    { "Network", "System Link, bots and multiplayer connectivity.", k_network_rows, ROW_COUNT(k_network_rows), 0 },
     { "Keyboard & Mouse", "Mouse look, crouch behavior and key bindings.", k_kbm_rows, ROW_COUNT(k_kbm_rows), 1 },
 };
 
@@ -275,6 +289,27 @@ static int field_of_view_step(int step)
     return port_config_set(PORT_SETTING_FIELD_OF_VIEW, text) > 0;
 }
 
+static int is_volume_setting(int setting)
+{
+    return setting >= PORT_SETTING_VOLUME_MASTER && setting <= PORT_SETTING_VOLUME_VOICE_CHAT;
+}
+
+// A volume, ten percent louder (`step` 1) or quieter (-1), within 0 .. 100 (no wrap: a scale, not a list). A value
+// between steps (halo3.ini's 75) goes to the next step that way.
+static int volume_step(int setting, int step)
+{
+    const int percent = port_config_volume_percent(setting);
+    int next = step > 0 ? (percent / 10 + 1) * 10 : ((percent + 9) / 10 - 1) * 10;
+    if (next < 0)
+        next = 0;
+    if (next > 100)
+        next = 100;
+    char text[8];
+    text[0] = 0;
+    append_number(text, sizeof(text), (unsigned long)next);
+    return port_config_set(setting, text) > 0;
+}
+
 // Steps setting `setting` to the next (`step` 1) or previous (-1) of its row's values (one it has not: to the first,
 // or the last). The keyboard preset applies its bindings with it. Returns whether it changed.
 static int setting_step(const port_setting_descriptor *row, int step)
@@ -291,6 +326,8 @@ static int setting_step(const port_setting_descriptor *row, int step)
         return decimal_setting_step(setting, step);
     if (setting == PORT_SETTING_FIELD_OF_VIEW)
         return field_of_view_step(step);
+    if (is_volume_setting(setting))
+        return volume_step(setting, step);
     char value[PORT_CONFIG_VALUE];
     port_config_value(setting, value, sizeof(value));
     const int count = setting_value_count(row), index = setting_index(row, value);
@@ -321,6 +358,16 @@ static void setting_item(const port_setting_descriptor *row, port_settings_row *
         append_number(item->detail, sizeof(item->detail), degrees);
         if (degrees == 70ul)
             append(item->detail, sizeof(item->detail), " (Original)");
+    }
+    else if (is_volume_setting(row->setting)) {
+        const int percent = port_config_volume_percent(row->setting);
+        item->detail[0] = 0;
+        if (percent == 0)
+            append(item->detail, sizeof(item->detail), "Off");
+        else {
+            append_number(item->detail, sizeof(item->detail), (unsigned long)percent);
+            append(item->detail, sizeof(item->detail), "%");
+        }
     }
     else
         copy(item->detail, sizeof(item->detail), index >= 0 ? row->names[index] : value);

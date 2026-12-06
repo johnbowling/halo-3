@@ -10,10 +10,10 @@
 //      (B0:75:48:33:00:00:slot:gen), and Live-format XUID (0x0009B07000000000 + id). Because every bot is its own
 //      solo party of size 1, Halo 3's team picker balances teams cleanly in every playlist.
 //   2. Matchmaking & Custom Games Lifecycle:
-//      - Matchmaking: respects Start Menu > Settings > Audio & Network > Bot Backfill (Normal / Delay 45s /
+//      - Matchmaking: respects Start Menu > Settings > Network > Bot Backfill (Normal / Delay 45s /
 //        Humans Only). Searches for real humans first, backfills empty slots with bots, automatically
 //        drops a bot whenever a real human joins, never lets a bot become host, and never lets bots block vetoes.
-//      - Custom Games: respects Start Menu > Settings > Audio & Network > Custom Game Bots (0..15) when hosting a
+//      - Custom Games: respects Start Menu > Settings > Network > Custom Game Bots (0..15) when hosting a
 //        multiplayer Custom Games lobby, automatically balancing teams.
 //   3. In-Game 3D Bot AI (30 Hz on authority):
 //      - Auto-builds a live 3D waypoint graph on any map from scenario starting locations, placed weapons/items,
@@ -5616,7 +5616,7 @@ extern "C" void port_bots_session_idle(void *network_session)
         return;
     }
 
-    // 3. Squad session: manage Custom Games bots (Start Menu > Settings > Audio & Network > Custom Game Bots).
+    // 3. Squad session: manage Custom Games bots (Start Menu > Settings > Network > Custom Game Bots).
     if (session->m_session_type == _network_session_type_squad) {
         c_network_session_parameters *params = session->get_session_parameters();
         if (!params)

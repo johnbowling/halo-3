@@ -108,6 +108,18 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "auto (the system's sound), null (no sound), pulse, alsa or pipe (Linux), wasapi or winmm (Windows)" },
     { k_section_audio, "microphone", "HALO3_MIC_DEVICE", k_kind_text, 1, 0, 0, 0, "off",
       "voice chat microphone: off (disabled), default (system default microphone), or a capture device name/ID" },
+    { k_section_audio, "master_volume", "HALO3_VOLUME", k_kind_number, 1, 0, 100, 0, "100",
+      "the game's whole sound in percent: 0 (off) to 100; the volumes below are parts of it" },
+    { k_section_audio, "music_volume", "HALO3_MUSIC_VOLUME", k_kind_number, 1, 0, 100, 0, "100",
+      "music in percent: 0 (off) to 100" },
+    { k_section_audio, "dialogue_volume", "HALO3_DIALOGUE_VOLUME", k_kind_number, 1, 0, 100, 0, "100",
+      "voices (characters, Cortana, cutscenes) and the multiplayer announcer in percent: 0 (off) to 100" },
+    { k_section_audio, "effects_volume", "HALO3_EFFECTS_VOLUME", k_kind_number, 1, 0, 100, 0, "100",
+      "sound effects (weapons, vehicles, footsteps, ambience) in percent: 0 (off) to 100" },
+    { k_section_audio, "interface_volume", "HALO3_INTERFACE_VOLUME", k_kind_number, 1, 0, 100, 0, "100",
+      "menu sounds in percent: 0 (off) to 100" },
+    { k_section_audio, "voice_chat_volume", "HALO3_VOICE_CHAT_VOLUME", k_kind_number, 1, 0, 100, 0, "100",
+      "other players' voices in voice chat in percent: 0 (off) to 100" },
     { k_section_network, "lan", "HALO3_LAN", k_kind_flag, 0, 0, 0, 0, "1",
       "System Link (LAN) play: 1 on, 0 off" },
     { k_section_network, "lan_port", "HALO3_LAN_PORT", k_kind_number, 0, 1, 65535, 0, "3074",
@@ -178,6 +190,7 @@ static int exported(int setting)
            setting != PORT_SETTING_SHADOW_RES && setting != PORT_SETTING_SPLITSCREEN_QUALITY &&
            setting != PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD && setting != PORT_SETTING_FIELD_OF_VIEW &&
            setting != PORT_SETTING_MIC_DEVICE &&
+           (setting < PORT_SETTING_VOLUME_MASTER || setting > PORT_SETTING_VOLUME_VOICE_CHAT) &&
            setting != PORT_SETTING_COOP_4P && setting != PORT_SETTING_BOT_BACKFILL &&
            setting != PORT_SETTING_CUSTOM_BOTS && setting != PORT_SETTING_UPNP;
 }
@@ -1502,6 +1515,77 @@ PORT_MS_ABI int port_config_vibration(void)
     if (i == 0 || value[i] != 0)
         return 100;
     return percent > 100 ? 100 : percent;
+}
+
+PORT_MS_ABI int port_config_volume_percent(int setting)
+{
+    if (setting < PORT_SETTING_VOLUME_MASTER || setting > PORT_SETTING_VOLUME_VOICE_CHAT)
+        return 100;
+    char value[PORT_CONFIG_VALUE];
+    config_lock();
+    current(setting, value);
+    config_unlock();
+    int percent = 0;
+    unsigned long i = 0;
+    for (; value[i] >= '0' && value[i] <= '9' && percent <= 100; i++)
+        percent = percent * 10 + (value[i] - '0');
+    if (i == 0 || value[i] != 0)
+        return 100;
+    return percent > 100 ? 100 : percent;
+}
+
+// The volumes as amplitude factors, read again when the settings change (port_config_revision). A percent is squared:
+// a slider's middle (50) is about 12 dB down, so its steps sound even, as volume controls do.
+enum { k_volume_count = PORT_SETTING_VOLUME_VOICE_CHAT - PORT_SETTING_VOLUME_MASTER + 1 };
+static float g_volume_gain[k_volume_count];
+static unsigned long g_volume_revision; // the revision g_volume_gain was read at, plus 1 (0: never read)
+
+static const float *volume_gains(void)
+{
+    const unsigned long revision = port_config_revision() + 1;
+    if (__atomic_load_n(&g_volume_revision, __ATOMIC_ACQUIRE) != revision) {
+        for (int i = 0; i < k_volume_count; i++) {
+            const float part = (float)port_config_volume_percent(PORT_SETTING_VOLUME_MASTER + i) / 100.0f;
+            g_volume_gain[i] = part * part; // (two threads reading at once write the same values)
+        }
+        __atomic_store_n(&g_volume_revision, revision, __ATOMIC_RELEASE);
+    }
+    return g_volume_gain;
+}
+
+PORT_MS_ABI float port_config_sound_class_gain(int sound_class)
+{
+    const float *gain = volume_gains();
+    if (sound_class < 0)
+        return gain[0]; // a movie (bink_playback.cpp): the master volume alone
+    int group;
+    switch (sound_class) {
+    case 32: // music
+    case 38: // cinematic_music
+        group = PORT_SETTING_VOLUME_MUSIC;
+        break;
+    case 19: // unit_dialog
+    case 45: // cortana_mission
+    case 46: // cortana_gravemind_channel
+    case 47: // mission_dialog
+    case 48: // cinematic_dialog
+    case 50: // game_event: the multiplayer announcer
+        group = PORT_SETTING_VOLUME_DIALOGUE;
+        break;
+    case 51: // ui
+        group = PORT_SETTING_VOLUME_INTERFACE;
+        break;
+    default:
+        group = PORT_SETTING_VOLUME_EFFECTS;
+        break;
+    }
+    return gain[0] * gain[group - PORT_SETTING_VOLUME_MASTER];
+}
+
+PORT_MS_ABI float port_config_voice_chat_gain(void)
+{
+    const float *gain = volume_gains();
+    return gain[0] * gain[PORT_SETTING_VOLUME_VOICE_CHAT - PORT_SETTING_VOLUME_MASTER];
 }
 
 PORT_MS_ABI int port_config_bot_backfill(void)

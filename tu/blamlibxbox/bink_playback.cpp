@@ -138,6 +138,7 @@ unsigned long g_bink_last_activity_time;
 #include "rasterizer/rasterizer_global_definitions.h"
 #include "scenario/scenario.h"
 #include "rasterizer/dx9/rasterizer_dx9_dynamic_geometry_globals.h"
+#include "sound/sound_volume_settings.h"
 
 struct s_bink_xmp_message_parameters
 {
@@ -1557,13 +1558,21 @@ extern "C" void bink_playback_update_frame(long unused)
             float volume = floored < 1.0f ? MAX(floored, 0.0f) : 1.0f;
             if (runtime->bink)
             {
-                long level = (long)(PIN(volume, 0.0f, 1.0f) * 32768.0f);
+                // PC: times the master volume (sound/sound_volume_settings.h)
+                long level = (long)(PIN(volume, 0.0f, 1.0f) * sound_volume_setting_movie_level() * 32768.0f);
                 for (long i = 0; i < 3; ++i)
                     bink_set_volume(runtime->bink, i, level);
             }
             bink_playback_set_fade_volume(runtime, volume);
             if (volume <= 0.0f)
                 runtime->frame_index = 1;
+        }
+        else if (runtime->bink)
+        {
+            // PC: a movie playing on (not fading out after a skip) at the master volume too; Halo 3 left it at full
+            long level = (long)(sound_volume_setting_movie_level() * 32768.0f);
+            for (long i = 0; i < 3; ++i)
+                bink_set_volume(runtime->bink, i, level);
         }
         bool skip = false;
         if (TEST_BIT(bink_globals.control_flags, 1) && (!TEST_BIT(bink_globals.control_flags, 7) || (bink_globals.ready && bink_playback_get_time() > 5.0f)))

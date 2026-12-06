@@ -1902,7 +1902,7 @@ e_network_join_refuse_reason c_network_session::can_accept_join_request(const s_
             result = _network_join_refuse_reason_squad_full;
 #endif
 #if !defined(_XBOX) || defined(__clang__)
-        // Bot backfill control (Start Menu > Settings > Audio & Network > Bot Backfill):
+        // Bot backfill control (Start Menu > Settings > Network > Bot Backfill):
         //   0 (normal): allow bot clusters right away
         //   1 (delay):  during the first 45s of gathering, keep 2 open slots (1 in <=4p playlists) for humans
         //   2 (off):    reject joins from detected >=3-peer same-IP bot clusters

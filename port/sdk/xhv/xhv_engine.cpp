@@ -30,6 +30,9 @@
 
 #include "xhv_voice.h"
 
+// port/sdk/runtime/port_config.h: the Voice Chat volume setting (times the master volume), 0 .. 1
+extern "C" float __cdecl port_config_voice_chat_gain(void);
+
 namespace {
 
 // XHV_VOICECHAT_MODE and XHV_LOOPBACK_MODE are opaque values the title passes back to the engine; each points at a
@@ -81,6 +84,7 @@ public:
             m_talkers[i].voice = NULL;
         }
         m_headsets = xhv_voice_open();
+        m_chat_gain = port_config_voice_chat_gain();
         create_output();
     }
 
@@ -402,10 +406,10 @@ private:
         xhv_voice_local_enable(user_index, (m_local_talkers & m_local_chat & bit) != 0);
     }
 
-    // Tracks live microphone changes made from Guide Settings (xhv_voice_refresh).
+    // Tracks live microphone changes made from Guide Settings (xhv_voice_refresh), and the Voice Chat volume.
     void sync_headsets()
     {
-        if (xhv_voice_headset_mask() == m_headsets)
+        if (xhv_voice_headset_mask() == m_headsets && port_config_voice_chat_gain() == m_chat_gain)
             return;
         EnterCriticalSection(&m_lock);
         sync_headsets_locked();
@@ -416,10 +420,15 @@ private:
     void sync_headsets_locked()
     {
         DWORD now = xhv_voice_headset_mask();
-        if (now == m_headsets)
+        const float gain = port_config_voice_chat_gain();
+        if (now == m_headsets && gain == m_chat_gain)
             return;
+        const bool headsets_changed = now != m_headsets;
         m_headsets = now;
+        m_chat_gain = gain;
         update_output_volumes();
+        if (!headsets_changed)
+            return;
         for (DWORD i = 0; i < k_maximum_remote_talkers; i++)
             if (m_talkers[i].in_use)
                 set_talker_volumes(&m_talkers[i]);
@@ -432,7 +441,7 @@ private:
             return;
         XAUDIOCHANNELVOLUMEENTRY volumes[2 * k_maximum_local_talkers];
         for (DWORD u = 0; u < k_maximum_local_talkers; u++) {
-            XAUDIOVOLUME volume = (m_headsets & (1u << u)) ? 1.0f : 0.0f;
+            XAUDIOVOLUME volume = (m_headsets & (1u << u)) ? m_chat_gain : 0.0f;
             volumes[2 * u].EntryIndex = (XAUDIOCHANNEL)(2 * u);
             volumes[2 * u].Volume = volume;
             volumes[2 * u + 1].EntryIndex = (XAUDIOCHANNEL)(2 * u + 1);
@@ -458,7 +467,7 @@ private:
     {
         XAUDIOCHANNELMAPENTRY entries[2 * k_maximum_local_talkers];
         for (DWORD u = 0; u < k_maximum_local_talkers; u++) {
-            XAUDIOVOLUME volume = (m_headsets & (1u << u)) ? 1.0f : 0.0f;
+            XAUDIOVOLUME volume = (m_headsets & (1u << u)) ? m_chat_gain : 0.0f;
             entries[2 * u].InputChannel = (XAUDIOCHANNEL)u;
             entries[2 * u].OutputChannel = 0;
             entries[2 * u].Volume = volume;
@@ -598,6 +607,7 @@ private:
     DWORD m_local_talkers; // a bit per registered user index
     DWORD m_local_chat;    // a bit per user index in chat mode
     DWORD m_headsets;      // a bit per user index with a headset (xhv_voice_open)
+    float m_chat_gain;     // the headset output's volume: the Voice Chat setting times the master volume
     LPCXAUDIOVOICEFXCHAIN m_default_remote_effects;
     IXAudioSubmixVoice *m_output;
     DWORD m_maximum_decode_packets;

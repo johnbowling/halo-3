@@ -51,6 +51,12 @@ enum port_setting {
     PORT_SETTING_FIELD_OF_VIEW, // [display] field_of_view  HALO3_FOV            70 (Halo 3's own) .. 90 degrees  (live)
     PORT_SETTING_AUDIO_BACKEND, // [audio]   backend        HALO3_AUDIO_BACKEND  auto | null | pulse | alsa | pipe | wasapi | winmm
     PORT_SETTING_MIC_DEVICE,    // [audio]   microphone     HALO3_MIC_DEVICE     off | default | <device id>      (live)
+    PORT_SETTING_VOLUME_MASTER, // [audio]   master_volume  HALO3_VOLUME         0 (off) .. 100 (percent)         (live)
+    PORT_SETTING_VOLUME_MUSIC,  // [audio]   music_volume   HALO3_MUSIC_VOLUME   0 .. 100                         (live)
+    PORT_SETTING_VOLUME_DIALOGUE, // [audio] dialogue_volume HALO3_DIALOGUE_VOLUME 0 .. 100                       (live)
+    PORT_SETTING_VOLUME_EFFECTS, // [audio]  effects_volume HALO3_EFFECTS_VOLUME 0 .. 100                         (live)
+    PORT_SETTING_VOLUME_INTERFACE, // [audio] interface_volume HALO3_INTERFACE_VOLUME 0 .. 100                    (live)
+    PORT_SETTING_VOLUME_VOICE_CHAT, // [audio] voice_chat_volume HALO3_VOICE_CHAT_VOLUME 0 .. 100                 (live)
     PORT_SETTING_LAN,           // [network] lan            HALO3_LAN            1 | 0
     PORT_SETTING_LAN_PORT,      // [network] lan_port       HALO3_LAN_PORT       1..65535
     PORT_SETTING_LAN_PEER,      // [network] lan_peer       HALO3_LAN_PEER       ip[:port],...
@@ -142,6 +148,15 @@ PORT_MS_ABI int port_config_splitscreen_symmetric_hud(void); // 0 retail TV over
 PORT_MS_ABI float port_config_field_of_view(void); // the player's view in degrees: 70 (Halo 3's own) .. 90
 PORT_MS_ABI int port_config_coop_4p(void);     // 1 on, 0 off
 PORT_MS_ABI int port_config_vibration(void);   // controller rumble strength: 0 (off) .. 100 percent
+// The volume settings: 0 (off) .. 100 percent of `setting` (one of PORT_SETTING_VOLUME_*).
+PORT_MS_ABI int port_config_volume_percent(int setting);
+// What a sound of Halo 3's sound class `sound_class` (the 'sncl' tag's index, sound_classes.cpp's sound_class_names)
+// is played at: the master volume times its group's (music, dialogue, interface or effects), as an amplitude factor
+// 0 .. 1; a negative class (a movie's sound) gets the master volume alone. Cheap: the audio update asks for every
+// playing sound.
+PORT_MS_ABI float port_config_sound_class_gain(int sound_class);
+// Voice chat's volume, the master volume times voice chat's, as an amplitude factor 0 .. 1.
+PORT_MS_ABI float port_config_voice_chat_gain(void);
 
 // The release this copy of the game is ("v0.11.0", the VERSION file next to the launcher, which passes it in
 // HALO3_RELEASE_VERSION); "" when the game was not started by a release's launcher (a build run straight from the build

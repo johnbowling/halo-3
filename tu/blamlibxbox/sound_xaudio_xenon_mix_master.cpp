@@ -22,6 +22,11 @@
 #include "sound/sound_xaudio_xenon_voice_manager.h"
 #include "sound/sound_manager.h"
 #include "sound/sound_xaudio_xenon_mix_master.h"
+#include "sound/sound_volume_settings.h"
+
+// PC: each source's sound class, for the volume settings (sound/sound_volume_settings.h), as source_update_properties
+// last gave it (before a source plays).
+static short g_source_sound_class[196];
 
 
 class c_sound_speaker_mixer
@@ -116,6 +121,8 @@ void c_sound_xaudio_xenon_mix_master::source_update_properties(long source, cons
     const s_platform_sound_playback_submit_parameters *submit_parameters, bool force)
 {
     s_xaudio_source_state *state = get_mutable_source_state(source);
+    if ((unsigned long)source < sizeof(g_source_sound_class) / sizeof(g_source_sound_class[0]))
+        g_source_sound_class[source] = properties->sound_class;
     state->flags = (unsigned short)properties->flags.get_unsafe();
     state->status = 0;
     sound_xaudio_set_flag(&state->status, 1, (unsigned short)properties->hardware_voice_index != 0xffff);
@@ -476,7 +483,11 @@ void c_sound_xaudio_xenon_mix_master::update_source_hardware_output(
                         volume->paEntries[channel].Volume = 0.0f;
                 }
             }
-            source_datum->voice->SetVolume(sound_xaudio_xenon_mix_master_hardware_gain(state->volume));
+            // PC: times the volume setting of the sound's class (sound/sound_volume_settings.h)
+            float setting_gain = 1.0f;
+            if ((unsigned long)source < sizeof(g_source_sound_class) / sizeof(g_source_sound_class[0]))
+                setting_gain = sound_volume_setting_gain(g_source_sound_class[source]);
+            source_datum->voice->SetVolume(sound_xaudio_xenon_mix_master_hardware_gain(state->volume) * setting_gain);
             source_datum->voice->SetVoiceOutputVolume(&output_volume);
             source_datum->voice->SetPitch(PIN(final_output.pitch_octaves, -12.0f, 5.0f));
         }
