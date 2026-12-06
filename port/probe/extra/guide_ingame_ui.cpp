@@ -1879,7 +1879,7 @@ static float single_content_height(const s_frame *frame, const guide_view_pane *
     height += rows * k_row_height + 12.0f;
     const bool reserve_hint = tabs || pane->item_count > 0 || pane->hint[0] != 0;
     if (reserve_hint)
-        height += (tabs || root_menu ? k_hint_lines : 2) * k_line_small + 18.0f;
+        height += (tabs || root_menu ? k_hint_lines : 2) * k_line_small + (root_menu ? 26.0f : 14.0f);
     return height;
 }
 
