@@ -17,6 +17,12 @@ extern double strtod(const char *, char **);
 
 #ifndef PORT_LIVE_PROTOCOL_VERSION
 #define PORT_LIVE_PROTOCOL_VERSION 1
+// Cross-play: which game this is, on every request (X-Halo3-Client: halo3online/<release>; net=<n>), so the server
+// can tell it from other ports of the game sharing it. net is what games send each other during a match: a change
+// to that (the session messages, the simulation, what a joining machine is sent) takes the next number, and the
+// server then only matches games with the same one (server.js canMeet; CROSSPLAY_NETS for other ports).
+#define PORT_LIVE_CLIENT_PORT "halo3online"
+#define PORT_LIVE_NET_VERSION 1
 #endif
 
 #define LIVE_TITLE_ID "4D5307E6"
@@ -1285,6 +1291,36 @@ static int http_connect(live_connection *conn)
 // Performs an HTTP/1.1 request against g_live.server_host:server_port, with the account's bearer token `token`.
 // Returns the HTTP status code (e.g. 200, 201, 204, 404), or -1 when no whole response came (no connection, no answer
 // in LIVE_HTTP_TIMEOUT_MS). Never under the lock.
+// The release this game is (the launcher's HALO3_RELEASE_VERSION: "v0.14.0" -> "0.14.0"), for X-Halo3-Client; "dev"
+// for a build started without the launcher. Letters, digits and . + - _ only, at most 31.
+static const char *live_release_version(void)
+{
+    static char version[32];
+    if (__atomic_load_n(&version[0], __ATOMIC_ACQUIRE) == 0) {
+        const char *v = lan_host_getenv("HALO3_RELEASE_VERSION");
+        char out[32];
+        unsigned int n = 0;
+        if (v != 0 && (*v == 'v' || *v == 'V'))
+            v++;
+        for (; v != 0 && *v != 0 && n + 1 < sizeof(out); v++) {
+            const char c = *v;
+            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '+' ||
+                c == '-' || c == '_')
+                out[n++] = c;
+        }
+        if (n == 0) {
+            out[0] = 'd'; out[1] = 'e'; out[2] = 'v';
+            n = 3;
+        }
+        out[n] = 0;
+        // the same text whichever thread gets here first; the first character last, so a reader that sees it set
+        // sees the rest too
+        __builtin_memcpy(version + 1, out + 1, n);
+        __atomic_store_n(&version[0], out[0], __ATOMIC_RELEASE);
+    }
+    return version;
+}
+
 static int live_http_request_auth(const char *method, const char *path, const char *body, const char *token,
     char *resp_body, unsigned int resp_cap)
 {
@@ -1312,6 +1348,10 @@ static int live_http_request_auth(const char *method, const char *path, const ch
     }
     sb_str(&h, "\r\nX-Halo3-Protocol-Version: ");
     sb_u64(&h, PORT_LIVE_PROTOCOL_VERSION);
+    sb_str(&h, "\r\nX-Halo3-Client: " PORT_LIVE_CLIENT_PORT "/");
+    sb_str(&h, live_release_version());
+    sb_str(&h, "; net=");
+    sb_u64(&h, PORT_LIVE_NET_VERSION);
     sb_str(&h, "\r\nAccept: application/json\r\n");
     if (token != 0 && token[0] != 0) {
         sb_str(&h, "Authorization: Bearer ");
@@ -2133,10 +2173,225 @@ static int authenticate_user(unsigned int user_index, u32 generation, const char
     return ok ? 0 : -1;
 }
 
+// ---- achievements on the server ----
+//
+//   POST /xlive/v1/achievements {"achievements":[{"id":<n>,"earned":<unix seconds>},...]} -> {"count":<kept>}
+
+typedef struct {
+    u32 generation; // user 0's sign-in when posted
+    u32 count;
+    u32 ids[PORT_LIVE_ACHIEVEMENTS_MAX];
+    u64 earned[PORT_LIVE_ACHIEVEMENTS_MAX];
+} live_achievements_job;
+typedef char live_achievements_job_size[sizeof(live_achievements_job) <= PORT_LIVE_POST_MAX ? 1 : -1];
+
+static PORT_MS_ABI void achievements_upload_job(const void *data)
+{
+    const live_achievements_job *job = (const live_achievements_job *)data;
+    live_account account;
+    live_host_lock();
+    const int current = g_live.users[0].generation == job->generation && snapshot_account_locked(0, &account);
+    live_host_unlock();
+    if (!current || !account.token[0])
+        return;
+    char body[48 + 40 * PORT_LIVE_ACHIEVEMENTS_MAX];
+    sbuf b;
+    sb_init(&b, body, sizeof(body));
+    sb_str(&b, "{\"achievements\":[");
+    for (u32 i = 0; i < job->count; i++) {
+        if (i)
+            sb_char(&b, ',');
+        sb_str(&b, "{\"id\":");
+        sb_u64(&b, job->ids[i]);
+        sb_str(&b, ",\"earned\":");
+        sb_u64(&b, job->earned[i]);
+        sb_char(&b, '}');
+    }
+    sb_str(&b, "]}");
+    char response[256];
+    // an older server has no such route (404): nothing is lost, the next sign-in sends them all again
+    live_http_request_auth("POST", "/xlive/v1/achievements", body, account.token, response, sizeof(response));
+}
+
+PORT_MS_ABI void port_live_achievements_upload(unsigned int user_index, unsigned int count, const unsigned int *ids,
+    const unsigned long long *earned)
+{
+    if (user_index != 0 || count == 0 || ids == 0 || earned == 0 || !port_live_enabled())
+        return;
+    live_achievements_job job;
+    live_host_lock();
+    const int signed_in = g_live.users[0].signed_in;
+    job.generation = g_live.users[0].generation;
+    live_host_unlock();
+    if (!signed_in)
+        return;
+    job.count = count < PORT_LIVE_ACHIEVEMENTS_MAX ? count : PORT_LIVE_ACHIEVEMENTS_MAX;
+    for (u32 i = 0; i < job.count; i++) {
+        job.ids[i] = ids[i];
+        job.earned[i] = earned[i];
+    }
+    port_live_post(achievements_upload_job, &job, sizeof(job));
+}
+
+// ---- cross-play (other ports of the game on the same server) ----
+//
+//   POST /xlive/v1/players/ports {"xuids":["<16 hex>",...]} -> {"ports":{"<16 hex>":"halo3online"|"other"|"unknown"}}
+//   POST /xlive/v1/titles/<title>/sessions/<id>/bots {"count":<n>}
+//
+// What each player's game is, remembered here for a while: the bots (mp_bots.cpp) add none to a lobby that has a
+// player from another port, whose game does not know how to play with them.
+
+#define LIVE_PORTS_CACHE 64
+#define LIVE_PORTS_KEEP_US (10ull * 60 * 1000000) // a player who switches games is seen again after this
+
+typedef struct {
+    u64 xuid;
+    u64 asked_us; // when the server was asked (0: free slot)
+    int state;    // -1 asked, no answer yet; 0 Halo 3 Online's game or no account (a bot); 1 another port's game
+} live_port_entry;
+static live_port_entry g_ports[LIVE_PORTS_CACHE]; // under live_host_lock
+
+typedef struct {
+    u32 count;
+    u64 xuids[32];
+} live_ports_job;
+
+static PORT_MS_ABI void ports_lookup_job(const void *data)
+{
+    const live_ports_job *job = (const live_ports_job *)data;
+    live_account account;
+    live_host_lock();
+    int user = 0;
+    while (user < 4 && !snapshot_account_locked((unsigned int)user, &account))
+        user++;
+    live_host_unlock();
+    char body[32 + 19 * 32];
+    sbuf b;
+    sb_init(&b, body, sizeof(body));
+    sb_str(&b, "{\"xuids\":[");
+    for (u32 i = 0; i < job->count; i++) {
+        if (i)
+            sb_char(&b, ',');
+        sb_char(&b, '"');
+        sb_hex64(&b, job->xuids[i]);
+        sb_char(&b, '"');
+    }
+    sb_str(&b, "]}");
+    char response[2048];
+    const int ok = user < 4 && account.token[0] &&
+        live_http_request_auth("POST", "/xlive/v1/players/ports", body, account.token, response, sizeof(response)) == 200;
+    const char *ports = ok ? json_find_key(response, "ports") : 0;
+    live_host_lock();
+    for (u32 i = 0; i < job->count; i++) {
+        live_port_entry *e = 0;
+        for (int k = 0; k < LIVE_PORTS_CACHE && e == 0; k++)
+            if (g_ports[k].asked_us != 0 && g_ports[k].xuid == job->xuids[i])
+                e = &g_ports[k];
+        if (e == 0)
+            continue;
+        char key[17], port[24] = { 0 };
+        sbuf kb;
+        sb_init(&kb, key, sizeof(key));
+        sb_hex64(&kb, job->xuids[i]);
+        const char *v = ports != 0 ? json_find_key(ports, key) : 0;
+        if (v != 0 && json_read_string(v, port, sizeof(port)))
+            e->state = same_text_ci(port, "other") ? 1 : 0;
+        else
+            e->asked_us = 0; // no answer (an older server, or none): ask again next time
+    }
+    live_host_unlock();
+}
+
+PORT_MS_ABI int port_live_players_other_port(const unsigned long long *xuids, unsigned int count)
+{
+    if (xuids == 0 || count == 0 || !port_live_enabled())
+        return 0;
+    const u64 now = lan_host_microseconds() | 1;
+    live_ports_job job;
+    job.count = 0;
+    int answer = 0;
+    live_host_lock();
+    for (unsigned int i = 0; i < count; i++) {
+        live_port_entry *e = 0, *oldest = &g_ports[0];
+        for (int k = 0; k < LIVE_PORTS_CACHE && e == 0; k++) {
+            if (g_ports[k].asked_us != 0 && g_ports[k].xuid == xuids[i])
+                e = &g_ports[k];
+            if (g_ports[k].asked_us < oldest->asked_us)
+                oldest = &g_ports[k];
+        }
+        if (e != 0 && e->state != -1 && now - e->asked_us > LIVE_PORTS_KEEP_US) {
+            oldest = e; // stale: asked again below, in its own slot
+            e = 0;
+        }
+        if (e == 0) {
+            if (job.count == sizeof(job.xuids) / sizeof(job.xuids[0])) {
+                answer = answer == 1 ? 1 : -1;
+                continue;
+            }
+            e = oldest;
+            e->xuid = xuids[i];
+            e->asked_us = now;
+            e->state = -1;
+            job.xuids[job.count++] = xuids[i];
+        }
+        if (e->state == 1)
+            answer = 1;
+        else if (e->state == -1 && answer == 0)
+            answer = -1;
+    }
+    live_host_unlock();
+    if (job.count != 0)
+        port_live_post(ports_lookup_job, &job, sizeof(job));
+    return answer;
+}
+
+typedef struct {
+    u8 xnkid[8];
+    u32 count;
+} live_bots_job;
+
+static PORT_MS_ABI void session_bots_job(const void *data)
+{
+    const live_bots_job *job = (const live_bots_job *)data;
+    live_account account;
+    live_host_lock();
+    int user = 0;
+    while (user < 4 && !snapshot_account_locked((unsigned int)user, &account))
+        user++;
+    live_host_unlock();
+    if (user == 4 || !account.token[0])
+        return;
+    char path[128];
+    sbuf p;
+    sb_init(&p, path, sizeof(path));
+    sb_str(&p, "/xlive/v1/titles/" LIVE_TITLE_ID "/sessions/");
+    sb_hex_bytes(&p, job->xnkid, 8);
+    sb_str(&p, "/bots");
+    char body[32];
+    sbuf b;
+    sb_init(&b, body, sizeof(body));
+    sb_str(&b, "{\"count\":");
+    sb_u64(&b, job->count);
+    sb_char(&b, '}');
+    char response[256];
+    live_http_request_auth("POST", path, body, account.token, response, sizeof(response));
+}
+
+PORT_MS_ABI void port_live_session_bots(const unsigned char xnkid[8], unsigned int count)
+{
+    if (xnkid == 0 || !port_live_enabled() || !port_live_signed_in())
+        return;
+    live_bots_job job;
+    __builtin_memcpy(job.xnkid, xnkid, 8);
+    job.count = count;
+    port_live_post(session_bots_job, &job, sizeof(job));
+}
+
 void port_live_finish_signin(unsigned int user_index)
 {
     register_soon();
     if (user_index == 0) {
+        port_achievements_sync(0); // those earned offline, or before the server kept them
         refresh_relay_if_due();
         live_host_lock();
         const int prefetch = g_live.users[0].signed_in && !g_live.title_servers_refreshing && g_live.title_server_count == 0;

@@ -83,8 +83,12 @@ int port_config_bot_backfill(void);
 int port_bot_is_known(const unsigned short *gamertag);
 int port_bot_learn(const unsigned short *gamertag);
 bool port_is_virtual_bot_address(const void *secure_address);
+bool port_is_virtual_bot_xuid(unsigned __int64 xuid);
 void port_bots_session_idle(void *network_session);
 void port_bots_make_room_for_join(void *network_session, long incoming_players);
+bool port_session_has_virtual_bots(const void *network_session);
+bool port_bots_follow_host_change(const void *network_session);
+long port_local_peer_network_version(void);
 }
 char *csnzprintf(char *buffer, unsigned int size, const char *format, ...);
 
@@ -178,11 +182,14 @@ static unsigned short extract_peer_port(const s_transport_secure_address *addr)
     return (unsigned short)(((unsigned)raw[9] << 8) | raw[8]);
 }
 
-// Whether any player on the peer has a gamertag in the known-bots list (port/sdk/online/bot_registry.c).
+// Whether any player on the peer is a bot: one of this game's own (its xuid; they carry no mark in their gamertag) or
+// one with a gamertag in the known-bots list (port/sdk/online/bot_registry.c).
 static bool peer_has_known_bot(const c_network_session_membership *membership, long peer_index)
 {
     for (long user = 0; user < 4; user++) {
         const s_network_session_player *player = membership->get_player_from_peer(peer_index, user);
+        if (player && port_is_virtual_bot_xuid(player->configuration.client.xuid))
+            return true;
         if (player && player->configuration.client.name[0] != 0 &&
             port_bot_is_known(reinterpret_cast<const unsigned short *>(player->configuration.client.name)))
             return true;
@@ -515,7 +522,11 @@ bool c_network_session::create_host_session(c_flags<e_session_creation_flags, un
             }
             m_session_membership.network_session_set_slot_counts(0, 0, false);
         }
+#if !defined(_XBOX) || defined(__clang__)
+        else if (m_session_membership.add_peer(0, _network_session_peer_state_connected, port_local_peer_network_version(), &secure_address, party_nonce, m_host_join_nonce))
+#else
         else if (m_session_membership.add_peer(0, _network_session_peer_state_connected, 11855, &secure_address, party_nonce, m_host_join_nonce))
+#endif
         {
             m_session_membership.set_host_peer_index(0);
             m_session_membership.set_local_peer_index(0);
@@ -799,6 +810,10 @@ bool c_network_session::host_delegate_host(long peer_index, bool option1, bool o
     bool result = false;
     if (host_established()) {
 #if !defined(_XBOX) || defined(__clang__)
+        // Bots are played by the host's game. A session with bots only gives its host up by choice where the bots
+        // can go with it: a matchmaking group choosing its host (mp_bots.cpp, "A change of host with bots").
+        if (port_session_has_virtual_bots(this) && (peer_index != -1 || !port_bots_follow_host_change(this)))
+            return false;
         if (peer_index == -1) {
             bool has_remote_human = false;
             const c_network_session_membership *m = &m_session_membership;
@@ -1482,7 +1497,11 @@ bool c_network_session::join_remote_session(c_flags<e_session_creation_flags, un
     {
         join_request.joining_peer_count = 1;
         join_request.join_party_nonce = transport_secure_nonce_generate();
+#if !defined(_XBOX) || defined(__clang__)
+        join_request.joining_peers[0].network_version = port_local_peer_network_version();
+#else
         join_request.joining_peers[0].network_version = 11855;
+#endif
         success = transport_secure_address_get(&join_request.joining_peers[0].address);
         if (success)
         {
@@ -2572,6 +2591,9 @@ __forceinline void c_network_session::idle()
                         long host_badness = m_session_membership.get_host_peer()->properties.connectivity_badness +
                             g_network_configuration.bandwidth.latency_tier_delta;
                         if (g_network_configuration.host_migration_on_channel_death != 0
+#if !defined(_XBOX) || defined(__clang__)
+                            && !port_session_has_virtual_bots(this) // (hosting stays with the bots; the peer goes)
+#endif
                             && !network_owner_entry_is_pending(&m_session_membership, peer_index)
                             && m_session_membership.get_peer(peer_index)->connection_state == 8
                             && host_badness >= m_session_membership.get_peer(peer_index)->properties.host_badness)
@@ -2891,6 +2913,10 @@ __forceinline void c_network_session::idle()
                 && network_time_since_inline(m_last_host_migration_time) > g_network_configuration.bandwidth.host_migration_minimum_interval
                 && network_time_since_inline(m_host_migration_deferred_time) > migration_interval)
                 find_host = true;
+#if !defined(_XBOX) || defined(__clang__)
+            if (find_host && port_session_has_virtual_bots(this))
+                find_host = false; // (hosting stays with the bots)
+#endif
 
             if (find_host)
             {

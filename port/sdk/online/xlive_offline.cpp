@@ -1774,6 +1774,8 @@ DWORD XUserWriteAchievements(DWORD dwNumAchievements, const XUSER_ACHIEVEMENT *p
         guide_toast_post_icon(GUIDE_TOAST_ACHIEVEMENT, toast.image_id, "Achievement Unlocked", toast.label,
                               toast.gamerscore, "");
     }
+    if ((earned_by & 1u) != 0)
+        port_achievements_sync(0); // the Xbox Live player's service record on the website
     return complete(pOverlapped, result);
 }
 
@@ -1853,6 +1855,30 @@ extern "C" long port_achievements_earned_gamerscore(long user_index)
     }
     lock_leave(&g_lock);
     return total;
+}
+
+// live.h: user 0's earned achievements to the server (port_live_achievements_upload), for the website.
+PORT_MS_ABI void port_achievements_sync(unsigned int user_index)
+{
+    if (user_index != 0 || !port_live_user_signed_in(0) || !port_profile_signed_in(0)
+        || port_profile_user_is_guest(0))
+        return;
+    unsigned int ids[PORT_LIVE_ACHIEVEMENTS_MAX];
+    unsigned long long earned[PORT_LIVE_ACHIEVEMENTS_MAX];
+    unsigned int count = 0;
+    lock_enter(&g_lock);
+    const s_achievements *table = achievements_load(0);
+    for (DWORD i = 0; table->store == _store_ready && i < table->count && count < PORT_LIVE_ACHIEVEMENTS_MAX; i++) {
+        unsigned long long ticks; // 100 ns since 1601, UTC
+        memcpy(&ticks, &table->records[i].achieved, sizeof(ticks));
+        const unsigned long long k_unix_epoch_seconds = 11644473600ull;
+        const unsigned long long seconds = ticks / 10000000ull;
+        ids[count] = table->records[i].id;
+        earned[count++] = seconds > k_unix_epoch_seconds ? seconds - k_unix_epoch_seconds : 0;
+    }
+    lock_leave(&g_lock);
+    if (count != 0)
+        port_live_achievements_upload(0, count, ids, earned);
 }
 
 DWORD XFriendsCreateEnumerator(DWORD dwUserIndex, DWORD dwStartingIndex, DWORD dwFriendsToReturn, DWORD *pcbBuffer,

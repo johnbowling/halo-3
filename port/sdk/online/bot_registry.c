@@ -1,8 +1,10 @@
-// port/sdk/online (host code, both hosts): bot gamertag identification and "[BOT] " prefixing.
+// port/sdk/online (host code, both hosts): external bots, known by gamertag.
 //
-// Native Halo 3 Online bots already carry the "[BOT] " prefix in their gamertag directly. This registry also tracks
-// any external bots (from known_bots.txt or multi-console bot servers) and ensures every bot displays with the
-// "[BOT] " prefix everywhere: lobby roster, scoreboard, kill feed, overhead tags, and post-game report.
+// Halo 3 Online's own bots are known by their xuid (mp_bots.cpp) and carry no mark in their gamertag: they look like
+// players, and only the missing Bungie.net mark tells them apart. This list is for other bots: matchmaking bots run by
+// other servers (known_bots.txt, and multi-console bot servers learned in network_session.cpp), and bots from games
+// before this one, named "[BOT] Name". The game never picks them to host over a person, and Bot Backfill treats them
+// as bots. Nothing is added to their names.
 //
 // Called from the game's thread and the UI; a spin lock keeps the table consistent.
 #include "../runtime/port_abi.h"
@@ -28,7 +30,6 @@ static const u16 k_legacy_suffix[] = { '[', 'b', 'o', 't', ']' };
 
 static struct {
     int lock, loaded;
-    int generation; // bumped each time a name is learned, so the game can re-mark players already in a match
     int count;
     char names[BOT_LIMIT][BOT_NAME_CHARS];
 } g_bots;
@@ -134,9 +135,8 @@ static void save(void)
     static char text[BOT_FILE_LIMIT];
     unsigned int n = 0;
     static const char header[] =
-        "# Matchmaking bots: one gamertag a line. The game shows these players with the \"[BOT] \" prefix, never picks\n"
-        "# them to host over a human, and Bot Backfill treats them as bots. Native Halo 3 Online bots already carry\n"
-        "# \"[BOT] \" automatically; this list also catches external bots.\n";
+        "# Matchmaking bots run by other servers: one gamertag a line. The game never picks them to host over a\n"
+        "# person, and Bot Backfill treats them as bots. Halo 3 Online's own bots are known without this list.\n";
     for (unsigned int i = 0; header[i] != 0 && n < sizeof(text) - 1; i++)
         text[n++] = header[i];
     for (int i = 0; i < g_bots.count; i++) {
@@ -215,51 +215,8 @@ PORT_MS_ABI int port_bot_learn(const u16 *gamertag)
     lock();
     load();
     int added = add(name);
-    if (added) {
+    if (added)
         save();
-        __atomic_add_fetch(&g_bots.generation, 1, __ATOMIC_RELEASE);
-    }
     unlock();
     return added;
-}
-
-PORT_MS_ABI int port_bot_generation(void) { return __atomic_load_n(&g_bots.generation, __ATOMIC_ACQUIRE); }
-
-// Prepends "[BOT] " to a 16-character name buffer (trimming the tail to fit) unless it already starts with it.
-PORT_MS_ABI void port_bot_mark_name(u16 *name)
-{
-    if (name == 0 || name[0] == 0)
-        return;
-    if (has_bot_prefix_u16(name))
-        return;
-    u16 orig[BOT_NAME_CHARS];
-    int n = 0;
-    while (n < BOT_NAME_CHARS - 1 && name[n] != 0) {
-        orig[n] = name[n];
-        n++;
-    }
-    orig[n] = 0;
-    // Strip legacy "[bot]" suffix if present.
-    if (n > LEGACY_SUFFIX_LENGTH) {
-        int marked = 1;
-        for (int i = 0; i < LEGACY_SUFFIX_LENGTH; i++) {
-            u16 c = orig[n - LEGACY_SUFFIX_LENGTH + i];
-            if (c >= 'A' && c <= 'Z')
-                c = (u16)(c - 'A' + 'a');
-            if (c != k_legacy_suffix[i])
-                marked = 0;
-        }
-        if (marked) {
-            n -= LEGACY_SUFFIX_LENGTH;
-            orig[n] = 0;
-        }
-    }
-    int max_tail = BOT_NAME_CHARS - 1 - PREFIX_LENGTH;
-    if (n > max_tail)
-        n = max_tail;
-    for (int i = 0; i < PREFIX_LENGTH; i++)
-        name[i] = k_prefix[i];
-    for (int i = 0; i < n; i++)
-        name[PREFIX_LENGTH + i] = orig[i];
-    name[PREFIX_LENGTH + n] = 0;
 }

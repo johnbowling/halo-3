@@ -153,6 +153,8 @@ void port_write_error(const char *text);
 bool network_session_peer_is_known_bot(const c_network_session_membership *membership, long peer_index);
 bool port_is_virtual_bot_address(const void *secure_address);
 bool port_session_has_virtual_bots(const void *network_session);
+bool port_peer_keeps_bots_as_host(const void *network_session, long peer_index);
+bool port_bots_follow_host_change(const void *network_session);
 }
 #endif
 
@@ -200,6 +202,11 @@ s_network_session_find_host c_network_session::find_good_peer_to_be_host(e_bandw
     long minimum_quality = 100;
     long minimum_latency = 100;
 
+#if !defined(_XBOX) || defined(__clang__)
+    // A matchmaking group with bots, choosing its host: hosting is only offered to a game that keeps the bots when
+    // it takes over (an older version drops them). When the host is leaving there is no such choice.
+    bool bots_need_keeper = !exclude_current_host && port_bots_follow_host_change(this);
+#endif
     for (long peer_index = membership->get_first_peer(); peer_index != NONE; peer_index = membership->get_next_peer(peer_index))
     {
         const s_network_session_peer_properties *peer_properties = &membership->get_peer(peer_index)->properties;
@@ -208,6 +215,8 @@ s_network_session_find_host c_network_session::find_good_peer_to_be_host(e_bandw
             continue;
 #if !defined(_XBOX) || defined(__clang__)
         if (port_is_virtual_bot_address(&membership->get_peer(peer_index)->secure_address))
+            continue;
+        if (bots_need_keeper && peer_index != membership->host_peer_index() && !port_peer_keeps_bots_as_host(this, peer_index))
             continue;
 #endif
         long observer_channel_index = membership->m_peer_channels[peer_index].observer_channel_index;

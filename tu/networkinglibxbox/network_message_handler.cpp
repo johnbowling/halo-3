@@ -153,6 +153,11 @@ struct s_network_squad_status_data;
 extern "C" {
 
 }
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" bool port_bots_follow_host_change(const void *network_session);
+extern "C" unsigned long port_virtual_bot_peer_mask(const void *network_session);
+extern "C" void port_bots_note_host_change(const void *network_session, unsigned long bot_peer_mask);
+#endif
 typedef char network_message_handler_reply_status_offset[(offsetof(s_network_message_broadcast_reply, status) == 16) ? 1 : -1];
 static __forceinline bool network_broadcast_search_active(unsigned __int64 *search_nonce)
 {
@@ -576,7 +581,23 @@ void c_network_message_handler::handle_channel_message(
             return;
         if (session->m_local_state == 5)
             return;
+#if !defined(_XBOX) || defined(__clang__)
+        {
+            // This machine takes the session over. Every peer is asked to check in with it and the ones that do not
+            // are dropped, the old host being asked last. A bot cannot answer, so the bots are marked as having
+            // answered: they stay, and the old host is asked at once instead of after the bots' timeout.
+            bool keep_bots = port_bots_follow_host_change(session);
+            session->change_local_state_host_reestablish(false, 0);
+            if (keep_bots && session->m_local_state == _network_session_state_host_reestablish) {
+                unsigned long bot_peer_mask = port_virtual_bot_peer_mask(session);
+                session->m_local_state_data.host_reestablish.requested_peer_mask |= bot_peer_mask;
+                session->m_local_state_data.host_reestablish.acknowledged_peer_mask |= bot_peer_mask;
+                port_bots_note_host_change(session, bot_peer_mask);
+            }
+        }
+#else
         session->change_local_state_host_reestablish(false, 0);
+#endif
         return;
     }
     case _network_message_type_host_reestablish:

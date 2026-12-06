@@ -85,6 +85,11 @@ extern "C" {
 // @address 0x8c447c g_network_time_globals
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" bool port_bots_follow_host_change(const void *network_session);
+extern "C" unsigned long port_virtual_bot_peer_mask(const void *network_session);
+#endif
+
 
 
 static __forceinline unsigned long network_session_state_time_get()
@@ -802,6 +807,11 @@ void c_network_session::idle_host_handoff()
                 if (channel != -1 && m_observer->m_channel_observers[channel].state == 1)
                     state->acknowledged_peer_mask |= 1 << peer;
             }
+#if !defined(_XBOX) || defined(__clang__)
+            // (a bot has no machine to acknowledge with; waiting for it only ran the timeout out)
+            if (port_bots_follow_host_change(this))
+                state->acknowledged_peer_mask |= port_virtual_bot_peer_mask(this);
+#endif
         }
         if (state->handoff_initiated && !state->handoff_transition_sent) {
             unsigned long reply_start = state->handoff_initiated_time;

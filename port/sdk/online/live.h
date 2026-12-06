@@ -216,6 +216,30 @@ PORT_MS_ABI int port_live_post(void (PORT_MS_ABI *run)(const void *data), const 
 // Whether the caller is the Live worker thread.
 PORT_MS_ABI int port_live_on_worker(void);
 
+// ---- cross-play (other ports of the game sharing the server; live.c) ----
+//
+// Whether any of these players (16-hex xuids of a lobby's people, not its bots) plays another port's game: 1 when one
+// does, 0 when none does (Halo 3 Online's game, or no account here), -1 while the server is still being asked (the
+// answer arrives on the Live worker; ask again on a later frame). Never waits, never under a lock of the caller's
+// that the Live worker takes.
+PORT_MS_ABI int port_live_players_other_port(const unsigned long long *xuids, unsigned int count);
+// The host's matchmaking session `xnkid` now has `count` bots: the server keeps other ports' searches away from it.
+// Queued on the Live worker; never waits.
+PORT_MS_ABI void port_live_session_bots(const unsigned char xnkid[8], unsigned int count);
+
+// ---- achievements on the server ----
+//
+// The Xbox Live player's earned achievements (ids, and when: Unix seconds) to the server, which keeps them for the
+// website's service record: every one earned, so the server catches up on those earned offline or before it kept
+// them. Only user 0, whose profile is the Xbox Live account. Queued on the Live worker and dropped if that sign-in has
+// ended by then; at most PORT_LIVE_ACHIEVEMENTS_MAX. Never waits.
+#define PORT_LIVE_ACHIEVEMENTS_MAX 128u
+PORT_MS_ABI void port_live_achievements_upload(unsigned int user_index, unsigned int count, const unsigned int *ids,
+    const unsigned long long *earned);
+// xlive_offline.cpp: sends user `user_index`'s earned achievements with port_live_achievements_upload (user 0 signed
+// in to Xbox Live with a profile; otherwise nothing). Takes the achievements lock briefly, so never under it.
+PORT_MS_ABI void port_achievements_sync(unsigned int user_index);
+
 // ---- friends & game invites (invite.h's Live channel; the routes are listed in live.c) ----
 //
 // Each returns 0, -1 when not signed in or the server could not be reached, or PORT_LIVE_UNSUPPORTED when the server

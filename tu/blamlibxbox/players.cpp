@@ -2323,11 +2323,6 @@ void players_remap_local_players_from_flags(long flags)
         players_remap_cooperative_users(true);
 }
 
-#if !defined(_XBOX) || defined(__clang__)
-extern "C" int port_bot_is_known(const unsigned short *gamertag);
-extern "C" void port_bot_mark_name(unsigned short *name);
-extern "C" int port_bot_generation(void);
-#endif
 
 void player_set_configuration(long player_index, const s_player_configuration *player_configuration)
 {
@@ -2346,13 +2341,6 @@ void player_set_configuration(long player_index, const s_player_configuration *p
     if (model >= 0 && model < 9)
         configuration.client.bungienet_user_role = 4;
     game_engine_player_prepare_to_change_team(player_index, configuration.host.team_index);
-#if !defined(_XBOX) || defined(__clang__)
-    // PC: show known matchmaking bots as "name[bot]" (port/sdk/online/bot_registry.c). Only this machine's copy:
-    // desired_configuration, which the simulation replicates, keeps the real name.
-    if (configuration.host.name[0] != 0 &&
-        port_bot_is_known(reinterpret_cast<const unsigned short *>(configuration.client.name)))
-        port_bot_mark_name(reinterpret_cast<unsigned short *>(configuration.host.name));
-#endif
     player->configuration = configuration;
     wcsncmp(previous.host.name, player->configuration.host.name, 16);
     long previous_team = previous.host.team_index;
@@ -5079,24 +5067,6 @@ void players_update_after_game(const struct simulation_update *)
 
     player_training_load_profiles();
 
-#if !defined(_XBOX) || defined(__clang__)
-    // PC: a bot learned mid-match (network_session.cpp) gets its "[bot]" mark now, not at its next configuration change.
-    {
-        static int s_bot_generation = 0;
-        int generation = port_bot_generation();
-        if (generation != s_bot_generation) {
-            s_bot_generation = generation;
-            c_player_data_iterator<player_datum> mark_iterator;
-            mark_iterator.begin(player_data);
-            while (mark_iterator.next()) {
-                player_datum *player = mark_iterator.get_datum();
-                if (player->configuration.host.name[0] != 0 &&
-                    port_bot_is_known(reinterpret_cast<const unsigned short *>(player->configuration.client.name)))
-                    port_bot_mark_name(reinterpret_cast<unsigned short *>(player->configuration.host.name));
-            }
-        }
-    }
-#endif
 
     c_player_data_iterator<player_datum> player_iterator;
     player_iterator.begin(player_data);

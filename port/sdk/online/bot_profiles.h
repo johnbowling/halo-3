@@ -1,0 +1,38 @@
+// port/sdk/online/bot_profiles.h: the bots' own statistics (EXP, highest skill, games played, playlist skill), kept
+// by the Live server under each bot profile's own xuid just as a player's are (server/server.js, "Halo 3 Online's
+// bots"). The host asks for the numbers of the bots in its lobby in the background (bot_profiles.c) and puts them on
+// each bot (mp_bots_profiles.inl), so a bot shows its own rank instead of the host's.
+#ifndef PORT_ONLINE_BOT_PROFILES_H
+#define PORT_ONLINE_BOT_PROFILES_H
+
+#include "../runtime/port_abi.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct port_bot_stats {
+    int global_valid; // the server has this bot's numbers (0: a bot that has not played yet, or not heard back yet)
+    long experience_base, experience_penalty, highest_skill;
+    long ranked_played, ranked_completed, ranked_won;
+    long unranked_played, unranked_completed, unranked_won;
+    long custom_completed, custom_won;
+    long first_played, last_played; // Unix seconds, 0 if not known
+    int playlist_valid; // the server has this bot's numbers in the playlist asked about
+    long playlist_skill, playlist_played, playlist_completed, playlist_won;
+} port_bot_stats;
+
+// Asks the server (on the Live worker, never waiting) for these bots' numbers, and those in the playlist whose skill is
+// kept in the Live view playlist_view (0: none, a Custom Games lobby). Bots asked about lately are not asked again.
+// Nothing happens when this machine is not signed in to Live.
+PORT_MS_ABI void port_bot_profiles_request(const unsigned long long *xuids, unsigned int count, unsigned int playlist_view);
+
+// What is known of one bot: 1 and *out filled in (each part's *_valid says whether it is the server's), or 0 when the
+// bot has never been asked about.
+PORT_MS_ABI int port_bot_profiles_get(unsigned long long xuid, unsigned int playlist_view, port_bot_stats *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // PORT_ONLINE_BOT_PROFILES_H

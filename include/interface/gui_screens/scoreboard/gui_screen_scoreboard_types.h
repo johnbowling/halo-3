@@ -125,6 +125,9 @@ public:
  __forceinline bool get_is_interactive() { return m_interactive && !screen_transitioning_out(); }
 protected:
  virtual e_render_data_size get_render_data_size() { return k_render_data_size_large; }
+public:
+ // PC port: draws the Bungie.net mark on a person's row (update_player_list)
+ virtual bool get_emblem_info_for_widget(c_gui_widget *widget, s_emblem_info *emblem_info);
 };
 #pragma pack(pop)
 class c_gui_scoreboard_data : public c_gui_ordered_data {

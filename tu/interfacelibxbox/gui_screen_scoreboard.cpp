@@ -755,6 +755,69 @@ static __forceinline const long &scoreboard_minimum(const long &a, const long &b
 {
     return a > b ? b : a;
 }
+
+// PC port: the Bungie.net mark. In the lobby every person's nameplate carries the Bungie.net mark (the first of the
+// roster's nameplate frames, gui_roster_list_widget.cpp) and Halo 3 Online's bots do not, which is how a player tells
+// them apart. Here it is on the scoreboard too. The nameplate art is only in the main menu's map, but the same logo is
+// emblem 0 ("Seventh Column"), which every map can draw: each row's observer bitmap, which the game never shows, is made
+// an emblem widget showing that logo in white, at the end of the gamertag's column.
+static const unsigned char k_scoreboard_mark_emblem = 0;
+static const long k_scoreboard_mark_flag = 1;               // s_player_configuration_from_client::bungienet_user
+static const long k_scoreboard_emblem_widget_flag = 1 << 5; // a bitmap widget drawing a player emblem
+
+static bool scoreboard_row_has_mark(c_gui_data *data, long element)
+{
+    long session_player_index = -1;
+    long player_index = -1;
+    const s_player_configuration *configuration = 0;
+    if (data->get_integer_value(element, _scoreboard_column_session_player_index, &session_player_index) &&
+        session_player_index != -1 && user_interface_session_is_player_valid(session_player_index)) {
+        configuration = user_interface_session_get_player_data(session_player_index);
+    } else if (data->get_integer_value(element, _scoreboard_column_player_index, &player_index) && player_index != -1) {
+        const player_datum *player = datum_get<player_datum>((s_data_array *)tls_player_data(), player_index);
+        if (player)
+            configuration = &player->configuration;
+    }
+    return configuration && (configuration->client.bungienet_user & k_scoreboard_mark_flag) != 0;
+}
+
+// Once per row: the observer bitmap takes the row's emblem widget's definition, keeping its own name, and moves to the
+// right end of the gamertag's column.
+static void scoreboard_make_mark_widget(c_gui_bitmap_widget *mark, c_gui_bitmap_widget *emblem, c_gui_widget *name)
+{
+    if ((mark->m_definition.flags & k_scoreboard_emblem_widget_flag) != 0 ||
+        (emblem->m_definition.flags & k_scoreboard_emblem_widget_flag) == 0)
+        return;
+    const long mark_name = mark->m_definition.name;
+    mark->m_definition = emblem->m_definition;
+    mark->m_definition.name = mark_name;
+    const s_runtime_core_widget_definition *column = name->get_core_definition();
+    real_rectangle2d &current = mark->m_definition.current_bounds;
+    real_rectangle2d &authored = mark->m_definition.authored_bounds;
+    const float width = current.x1 - current.x0;
+    const float dx = column->current_bounds.x1 - width * 1.25f - current.x0;
+    const float authored_dx = dx * (column->authored_bounds.x1 - column->authored_bounds.x0) /
+        (column->current_bounds.x1 - column->current_bounds.x0);
+    current.x0 += dx;
+    current.x1 += dx;
+    authored.x0 += authored_dx;
+    authored.x1 += authored_dx;
+}
+
+bool c_gui_screen_scoreboard::get_emblem_info_for_widget(c_gui_widget *widget, s_emblem_info *emblem_info)
+{
+    if (widget->get_name() != _scoreboard_string_observer)
+        return false;
+    memset(emblem_info, 0, sizeof(*emblem_info));
+    emblem_info->foreground = k_scoreboard_mark_emblem;
+    emblem_info->background = 0;
+    emblem_info->flags = 0; // as a player's emblem: with these colours only the logo shows (set bits draw a square)
+    emblem_info->primary_color = -1; // not a player colour: white (player_profile_get_rgb_color)
+    emblem_info->secondary_color = -1;
+    emblem_info->background_color = -1;
+    return true;
+}
+
 // @address 0x48fab8 ?update_player_list@c_gui_screen_scoreboard@@AAAXXZ
 void c_gui_screen_scoreboard::update_player_list()
 {
@@ -808,7 +871,9 @@ void c_gui_screen_scoreboard::update_player_list()
                     rounds->set_visible(show_rounds);
                 party->set_visible(player_row && !is_party);
                 player_color->set_visible(player_row && is_party);
-                unknown->set_visible(false);
+                // PC port: the observer bitmap shows the Bungie.net mark (scoreboard_make_mark_widget)
+                scoreboard_make_mark_widget((c_gui_bitmap_widget *)unknown, (c_gui_bitmap_widget *)party, name);
+                unknown->set_visible(player_row && scoreboard_row_has_mark(data, element));
                 team_color->set_visible(team_row);
                 gui_widget_set_alternate_state(item, player_row && alternate_state != 0);
                 rank->set_visible(rank_frame != -1);

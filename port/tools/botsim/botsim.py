@@ -28,6 +28,11 @@ sys.path.insert(0, HERE)
 import paths  # noqa: E402  (where simulation data and runs are kept: off the system drive when it can be)
 
 
+# Game types by the game's own numbering (e_game_engine_type).
+ENGINES = {"ctf": 1, "slayer": 2, "oddball": 3, "koth": 4, "vip": 6, "juggernaut": 7, "territories": 8,
+           "assault": 9, "infection": 10}
+
+
 def run_one(args, tag):
     local = os.environ.get("LOCALAPPDATA", "")
     exe = args.exe or os.path.join(REPO, "build-pc", "win64", "probe", "halo3_probe.exe")
@@ -56,8 +61,10 @@ def run_one(args, tag):
         "HALO3_BOT_SIM": "1",
     })
     env.pop("HALO3_INPUT_SCRIPT", None)
-    for name in ("HALO3_BOT_SIM_AB", "HALO3_BOT_SIM_TEAMS", "HALO3_BOT_SIM_MAPS"):
+    for name in ("HALO3_BOT_SIM_AB", "HALO3_BOT_SIM_TEAMS", "HALO3_BOT_SIM_MAPS", "HALO3_BOT_SIM_ENGINE"):
         env.pop(name, None)
+    if args.engine:
+        env["HALO3_BOT_SIM_ENGINE"] = str(ENGINES.get(args.engine, args.engine))
     if args.teams is not None:
         env["HALO3_BOT_SIM_TEAMS"] = str(args.teams)
     if args.maps:
@@ -150,6 +157,9 @@ def main():
                     help="map ids to play, one per match in turn, e.g. 30,320,390 (30 Last Resort, 300 Construct, "
                          "310 High Ground, 320 Guardian, 330 Isolation, 340 Valhalla, 350 Epitaph, 360 Snowbound, "
                          "380 Narrows, 390 The Pit, 400 Sandtrap, 410 Standoff)")
+    ap.add_argument("--engine", default="",
+                    help="game type, the game's default variant of it: " + ", ".join(sorted(ENGINES)) +
+                         " (or its number). Default: whatever the lobby opens on (Slayer)")
     ap.add_argument("--no-analyze", action="store_true")
     args = ap.parse_args()
 

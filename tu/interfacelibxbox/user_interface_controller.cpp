@@ -748,7 +748,10 @@ void user_interface_controller_get_player_configuration(
     memcpy(&result->client.is_griefer, &ui_controller->griefer, sizeof(result->client.is_griefer));
     result->client.bungienet_user_role = (unsigned char)user_interface_controller_get_campaign_progress(profile);
     result->client.hopper_access_flags = ui_controller->hopper_access_flags;
-    result->client.bungienet_user = ui_controller->flags;
+    // PC port: every person has the Bungie.net member mark on their nameplate (bit 0, the lobby roster's and the
+    // scoreboard's first mark). Bungie's servers gave it to linked accounts; ours have none to link, so all people get
+    // it, and Halo 3 Online's bots (mp_bots_profiles.inl) do not: that is how a player tells a bot apart.
+    result->client.bungienet_user = ui_controller->flags | 1;
     result->client.is_content_creator = ((c_controller_interface *)controller)->flags & 1;
     result->client.desired_team_index = -1;
     memcpy(&result->client.ready, &ui_controller->desires_veto, sizeof(result->client.ready));

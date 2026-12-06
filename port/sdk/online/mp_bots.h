@@ -1,4 +1,4 @@
-// port/sdk/online/mp_bots.h: Native host-simulated multiplayer bots with "[BOT] " prefix.
+// port/sdk/online/mp_bots.h: Native host-simulated multiplayer bots, named like players.
 // C-linkage interface called from tu/networkinglibxbox/ and port/sdk/online/mp_bots.cpp.
 #ifndef PORT_ONLINE_MP_BOTS_H
 #define PORT_ONLINE_MP_BOTS_H
