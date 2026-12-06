@@ -2,6 +2,8 @@
 
 Play the original **Halo 3 (2007)** natively on your PC, with online matchmaking on **Halo 3 Online**.
 
+News, the leaderboard and service records are on **[halo3online.net](https://halo3online.net)**.
+
 <p align="center">
   <a href="https://github.com/madebyjordan/halo-3/releases/latest/download/Halo3-Windows-Portable.zip"><b>⬇ Download for Windows</b></a>
   &nbsp;·&nbsp;
@@ -71,7 +73,9 @@ You can invite friends into your party too. You don't need to set up your router
 | Where are my saves? | Zip download: in the `data` folder next to `Halo3.exe`. Installer: `%LOCALAPPDATA%\halo3`. Linux: `~/.local/share/halo3`. |
 | How do I uninstall? | Zip download: delete the folder (this deletes your saves too). Installer: Windows Settings → Apps → "Halo 3 (Native PC Port)". |
 
-**Can I play with people on Xbox 360?** No. Halo 3 Online is only for players using this PC version.
+**Can I play with people on Xbox 360?** No. Halo 3 Online is only for PC players.
+
+**Can I play with people on other PC ports of Halo 3?** Yes. They can join Halo 3 Online by changing one setting in their game: see [halo3online.net/connect](https://halo3online.net/connect).
 
 ---
 
