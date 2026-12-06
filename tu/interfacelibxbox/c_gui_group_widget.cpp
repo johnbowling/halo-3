@@ -23,6 +23,11 @@
 #include "interface/model_widget_definition.h"
 #include "interface/c_gui_button_key_widget.h"
 #include "text/string_list_strings.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "interface/gui_screens/main_menu/gui_screen_main_menu.h"
+#include "interface/user_interface_text_character_types.h"
+#include "text/unicode.h"
+#endif
 // @address 0x4e1460 ?create_and_add_children_from_definition@c_gui_group_widget@@IAAXXZ
 // @address 0x4e1668 ?contains_submenu_control_definition@c_gui_group_widget@@QAA_NJPAUs_list_widget_block@@@Z
 // @address 0x4e1750 ?initialize@c_gui_button_key_widget@@UAAXPBUs_button_key_block@@_N@Z
@@ -183,6 +188,15 @@ bool c_gui_button_key_widget::get_string_by_string_id(long string_identifier, c_
     if (string_identifier != 0 && string_identifier != -1 && m_definition.string_list_index != -1)
     {
         text_group_get_string(m_definition.string_list_index, string_identifier, buffer);
+#if !defined(_XBOX) || defined(__clang__)
+        if (string_identifier == _main_menu_string_main_menu_offline ||
+            string_identifier == _main_menu_string_main_menu_online) {
+            const auto *screen = get_parent_screen();
+            if (screen && screen->m_name == _main_menu_string_main_menu &&
+                wcschr(buffer->get_string(), _ui_character_start_button))
+                buffer->append(L"    \uE101 Guide");
+        }
+#endif
         result = true;
     }
     return result;

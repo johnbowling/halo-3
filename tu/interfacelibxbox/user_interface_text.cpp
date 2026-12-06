@@ -958,6 +958,32 @@ static __forceinline void user_interface_text_set_font(c_draw_string *draw, long
     draw->m_font_id = (e_font_id)clamped;
     draw->m_font_header = font_get_header(clamped);
 }
+#if defined(HALO3_64BIT)
+void user_interface_text_fit_single_line(s_user_interface_text_render_data *data, const wchar_t *text, float panel_left, float panel_right)
+{
+    const float left_inset = data->bounds.x0 - panel_left;
+    const float available = panel_right - data->bounds.x0 - left_inset;
+    if (left_inset < 0.0f || available <= 0.0f || !text[0])
+        return;
+
+    // Measure the resolved text without the clipping that applies when drawing it.
+    const rectangle2d measure_area = { 0, 0, 1024, 8192 };
+    c_user_interface_draw_string draw;
+    user_interface_text_set_font(&draw, data->font);
+    draw.set_style((e_text_style)data->style);
+    draw.set_bounds(&measure_area);
+    c_font_cache cache;
+    rectangle2d ink;
+    if (!draw.compute_wchar_string_bounds(&cache, text, &ink, nullptr) || ink.x1 <= 0)
+        return;
+
+    // Mirror the first glyph's bearing on the right and allow for pixel rounding.
+    const float mirrored_span = (float)ink.x0 + (float)ink.x1 + 2.0f;
+    if (mirrored_span * data->scale > available)
+        data->scale = available / mirrored_span;
+}
+#endif
+
 static __forceinline short user_interface_text_tab_count(const c_draw_string *draw)
 {
     return draw->m_tab_count;

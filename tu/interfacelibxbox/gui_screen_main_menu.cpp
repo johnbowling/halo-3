@@ -60,6 +60,8 @@
 #if !defined(_XBOX) || defined(__clang__)
 #include "interface/c_gui_text_widget.h"
 #include "../../port/sdk/runtime/port_config.h"
+
+extern "C" unsigned long XShowGuideUI(unsigned long user_index);
 #endif
 
 class c_message;
@@ -419,7 +421,11 @@ bool c_main_menu_screen_widget::handle_controller_input_message(const c_controll
     bool handled = false;
     if (!suppressed && message->m_event_type == _event_type_button_press) {
         switch (message->m_component) {
-        case 1:
+        case _controller_component_button_b:
+#if !defined(_XBOX) || defined(__clang__)
+            if (XShowGuideUI(message->m_controller) == 0)
+                return true;
+#endif
             if (gui_screen_main_menu_unsigned_in_user(message->m_controller)) {
                 void *memory = ::user_interface_malloc_tracked(sizeof(c_load_dialog_screen_message), (char const *)(0), 0);
                 if (memory) {

@@ -1872,11 +1872,14 @@ static float single_content_height(const s_frame *frame, const guide_view_pane *
     const float osk_h = osk_grid_height(0);
     if (osk_h > 0.0f)
         height += osk_h + 10.0f;
-    const long rows = pane->item_count < k_single_rows ? pane->item_count : k_single_rows;
+    // The root menu has a short, fixed set of actions. Keep all of them visible even when
+    // a lobby-code selection adds a hint beneath the list.
+    const bool root_menu = pane->page == GUIDE_PAGE_MENU;
+    const long rows = root_menu || pane->item_count < k_single_rows ? pane->item_count : k_single_rows;
     height += rows * k_row_height + 12.0f;
     const bool reserve_hint = tabs || pane->item_count > 0 || pane->hint[0] != 0;
     if (reserve_hint)
-        height += (tabs ? k_hint_lines : 2) * k_line_small + 14.0f;
+        height += (tabs || root_menu ? k_hint_lines : 2) * k_line_small + (root_menu ? 26.0f : 14.0f);
     return height;
 }
 
@@ -1918,7 +1921,8 @@ static void draw_guide(s_frame *frame, const guide_view *view, bool interactive,
         x1 = x0 + k_card_width;
         const float content = single_content_height(frame, &view->panes[0], k_card_width - 2.0f * k_padding, tabs);
         float height = k_header_height + (tabs ? k_tabs_height : 0.0f) + content + k_footer_height;
-        height = height < 240.0f ? 240.0f : height > 560.0f ? 560.0f : height;
+        const float max_height = view->panes[0].page == GUIDE_PAGE_MENU ? 584.0f : 560.0f;
+        height = height < 240.0f ? 240.0f : height > max_height ? max_height : height;
         y0 = (float)(long)((k_authored_height - height) * 0.5f);
         y1 = y0 + height;
     }
