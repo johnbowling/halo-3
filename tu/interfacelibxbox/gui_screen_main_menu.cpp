@@ -59,13 +59,7 @@
 #include "main/game_preferences_game_setup_copy.h"
 #if !defined(_XBOX) || defined(__clang__)
 #include "interface/c_gui_text_widget.h"
-#include "interface/c_gui_list_widget.h"
-#include "interface/list_widget_definition.h"
-#include "interface/user_interface_data.h"
-#include "interface/gui_screens/start_menu/start_menu_string_ids.h"
-#include "interface/user_interface_text_character_types.h"
 #include "../../port/sdk/runtime/port_config.h"
-#include "text/unicode.h"
 
 extern "C" unsigned long XShowGuideUI(unsigned long user_index);
 #endif
@@ -280,97 +274,6 @@ void c_main_menu_screen_widget::update_main_menu()
 
 
 #if !defined(_XBOX) || defined(__clang__)
-namespace {
-// An in-memory string ID for the extra PC menu row.
-constexpr long k_main_menu_profile_and_exit = 0x7f010001;
-
-class c_pc_main_menu_data : public c_gui_tag_datasource
-{
-public:
-    explicit c_pc_main_menu_data(long definition_index) : c_gui_tag_datasource(definition_index) {}
-
-    bool get_string_id_value(long element, long column, long *value) override
-    {
-        if (element != c_gui_tag_datasource::get_current_item_count_internal())
-            return c_gui_tag_datasource::get_string_id_value(element, column, value);
-        if (column != _main_menu_string_name && column != _start_menu_string_display_name)
-            return false;
-        *value = k_main_menu_profile_and_exit;
-        return true;
-    }
-
-protected:
-    long get_current_item_count_internal() override
-    {
-        return c_gui_tag_datasource::get_current_item_count_internal() + 1;
-    }
-};
-
-bool append_profile_and_exit_slot(c_gui_screen_widget *screen, c_gui_list_widget *list)
-{
-    if (!list || list->m_definition.skin_index == -1)
-        return false;
-    const s_tag_block &slots = list->m_definition.list_items;
-    if (slots.count < 2)
-        return false;
-    const auto *blocks = (const s_list_item_widget_block *)slots.address;
-    s_list_item_widget_block slot = blocks[slots.count - 1];
-    for (int layout = 0; layout < 2; ++layout) {
-        auto &bounds = slot.core.bounds[layout];
-        const short pitch = bounds.y0 - blocks[slots.count - 2].core.bounds[layout].y0;
-        bounds.y0 += pitch;
-        bounds.y1 += pitch;
-    }
-    slot.core.name = k_main_menu_profile_and_exit;
-    auto *item = screen->create_list_item_widget(&slot);
-    if (!item)
-        return false;
-    gui_widget_append_child(list, item);
-    item->m_list_item_index = slots.count;
-    item->initialize(&slot);
-    const auto *skin = (const s_gui_skin_definition *)tag_get('skn3', list->m_definition.skin_index);
-    item->create_and_add_children_from_skin_definition(
-        skin, item->m_definition.animation_definition_index, (short)item->get_core_definition()->font);
-    return true;
-}
-}
-
-void c_main_menu_screen_widget::initialize_datasource()
-{
-    c_gui_screen_widget::initialize_datasource();
-    for (long i = 0; i < m_datasource_count; ++i) {
-        auto *stock = static_cast<c_gui_tag_datasource *>(m_datasource[i]);
-        if (stock->get_name() != _main_menu_string_main_menu)
-            continue;
-        void *storage = user_interface_malloc_tracked(sizeof(c_pc_main_menu_data), nullptr, 0);
-        if (!storage)
-            return;
-        auto *rows = new (storage) c_pc_main_menu_data(stock->m_definition_index);
-        if (!rows->initialize(stock->get_name()) ||
-            !append_profile_and_exit_slot(this, get_child_list_widget(_main_menu_string_main_menu))) {
-            rows->~c_pc_main_menu_data();
-            user_interface_free(rows);
-            return;
-        }
-        stock->dispose();
-        stock->~c_gui_tag_datasource();
-        user_interface_free(stock);
-        m_datasource[i] = rows;
-        return;
-    }
-}
-
-bool c_main_menu_screen_widget::get_string_by_string_id(long string_id, c_static_wchar_string<1024> *text)
-{
-    if (string_id == k_main_menu_profile_and_exit) {
-        text->set(L"PROFILE & EXIT  ");
-        const wchar_t shortcut[] = { _ui_character_b_button, L'\0' };
-        text->append(shortcut);
-        return true;
-    }
-    return c_gui_screen_widget::get_string_by_string_id(string_id, text);
-}
-
 // The main menu's text widget at the bottom right of the menu panel, above Settings: empty on the retail disc, the
 // version ("1.2") on the Mythic disc. The port puts its release version there ("v0.11.0", port_config_release_version),
 // so a player or a fork can see in game which release they are running. Left as the disc has it when the game was not
@@ -519,6 +422,10 @@ bool c_main_menu_screen_widget::handle_controller_input_message(const c_controll
     if (!suppressed && message->m_event_type == _event_type_button_press) {
         switch (message->m_component) {
         case _controller_component_button_b:
+#if !defined(_XBOX) || defined(__clang__)
+            if (XShowGuideUI(message->m_controller) == 0)
+                return true;
+#endif
             if (gui_screen_main_menu_unsigned_in_user(message->m_controller)) {
                 void *memory = ::user_interface_malloc_tracked(sizeof(c_load_dialog_screen_message), (char const *)(0), 0);
                 if (memory) {
@@ -530,11 +437,6 @@ bool c_main_menu_screen_widget::handle_controller_input_message(const c_controll
                         ::user_interface_messaging_post(dialog);
                 }
                 handled = true;
-#if !defined(_XBOX) || defined(__clang__)
-            } else {
-                // B is Back on other screens. The main menu is the root.
-                handled = XShowGuideUI(message->m_controller) == 0;
-#endif
             }
             break;
         case 3:
@@ -601,12 +503,6 @@ bool c_main_menu_screen_widget::handle_list_item_chosen(
                 }
                 break;
             }
-#if !defined(_XBOX) || defined(__clang__)
-            case k_main_menu_profile_and_exit:
-                XShowGuideUI(message->m_controller);
-                handled = true;
-                break;
-#endif
             case _main_menu_string_leave_game:
                 if (!message->m_handled && gui_screen_main_menu_ui_clock_get()->exit_start_time == -1) {
                     g_window_manager.m_fade_in = 1;
