@@ -576,8 +576,8 @@ static bool bot_pick_lane_waypoint(int self_abs, int side, long now_tick, s_bot_
         return false;
     }
     float dist = vec_dist_2d(my_pos, goal);
-    // Converge onto the real goal once inside 9.5 wu!
-    if (dist < 9.5f) {
+    // Converge onto the real goal once inside 13.0 wu (prevents late wing snaps / reversals near objectives!).
+    if (dist < 13.0f) {
         brain.lane_node = -1;
         return false;
     }
