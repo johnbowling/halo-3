@@ -595,10 +595,15 @@ EOF
       mkdir -p "$rcdir" "$WIN_STAGE/bin"
 
       cp "$ICON_DIR/halo3.ico" /src/port/packaging/halo3.rc /src/port/packaging/halo3.manifest "$rcdir/"
-      llvm-rc -I /opt/mingw64/include -I "$rcdir" -DHALO3_RC_VER_STR="\"$version\"" \
+      # the release as the four numbers of a Windows file version (v0.14.0 is 0,14,0,0; anything else 0,0,0,0)
+      local vernum="0,0,0,0"
+      if [[ $version =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+        vernum="${BASH_REMATCH[1]},${BASH_REMATCH[2]},${BASH_REMATCH[3]},0"
+      fi
+      llvm-rc -I /opt/mingw64/include -I "$rcdir" -DHALO3_RC_VER_STR="\"$version\"" -DHALO3_RC_VER_NUM="$vernum" \
         /FO "$rcdir/halo3_launcher.res" "$rcdir/halo3.rc"
-      llvm-rc -I /opt/mingw64/include -I "$rcdir" -DHALO3_RC_ICON_ONLY \
-        /FO "$rcdir/halo3_game.res" "$rcdir/halo3.rc"
+      llvm-rc -I /opt/mingw64/include -I "$rcdir" -DHALO3_RC_VER_STR="\"$version\"" -DHALO3_RC_VER_NUM="$vernum" \
+        -DHALO3_RC_GAME /FO "$rcdir/halo3_game.res" "$rcdir/halo3.rc"
 
       configure_and_build_windows "$bdir" "$odir" 1 0 "$rcdir/halo3_game.res" "$@"
       build_windows_tools_and_launcher "$wdir" "$rcdir/halo3_launcher.res"
