@@ -24,10 +24,10 @@ const start = () => spawn(process.execPath, [path.join(__dirname, '..', 'server.
 });
 let server = start();
 
-function call(method, p, body, token) {
+function call(method, p, body, token, extraHeaders = {}) {
     return new Promise((resolve, reject) => {
         const text = body === undefined ? '' : JSON.stringify(body);
-        const headers = { 'X-Halo3-Protocol-Version': '1', Accept: 'application/json' };
+        const headers = { 'X-Halo3-Protocol-Version': '1', Accept: 'application/json', ...extraHeaders };
         if (token)
             headers.Authorization = 'Bearer ' + token;
         if (text) {
@@ -239,6 +239,85 @@ async function main() {
     [st] = await write(c.token, b.xuid, 9, 0, 1, 1);
     assert.strictEqual(st, 403, 'not in the session');
 
+    // bots: each bot profile keeps numbers of its own, taken only from the machine that hosted the match
+    const bot = '0009B07000008003', oldBot = '0009B07000000203';
+    const bsid = '8A1F33C07E2B9D05';
+    [st] = await call('POST', `${T}/sessions`, { sessionId: bsid, flags: 0x3b, hostXuid: c.xuid, hostAddress: '127.0.0.1',
+        macAddress: a.macHex, port: 3074, xnaddr: b64(36, 7), xnkey: b64(16, 9), publicSlots: 4, privateSlots: 0,
+        properties: props, contexts: ctxs }, c.token);
+    assert.strictEqual(st, 200);
+    [st] = await call('POST', `${T}/sessions/${bsid}/join`, { players: [{ xuid: c.xuid }, { xuid: b.xuid }] }, c.token);
+    assert.strictEqual(st, 200);
+    const botWrite = (token, xuid, exp, completed, won) => call('POST', `${T}/sessions/${bsid}/stats`, { xuid,
+        flush: false, views: [{ viewId: 1, properties: [int('10000006', exp), int('10000008', 30), int('1000000A', completed),
+            int('1000000B', won), int('10000009', 1)], contexts: [] }] }, token);
+    [st] = await botWrite(b.token, bot, 0, 0, 0);
+    assert.strictEqual(st, 200);
+    assert.deepStrictEqual((await read(bot))[0], null, 'a bot\'s numbers only from its host');
+    await botWrite(c.token, bot, 0, 0, 0);
+    await botWrite(b.token, bot, 9, 1, 1);
+    await botWrite(c.token, bot, 1, 1, 1);
+    assert.deepStrictEqual((await read(bot))[0], { 4: 1, 7: 30, 9: 1, 10: 1, 11: 1 }, 'the host\'s end of match');
+    [st, body] = await call('POST', `${T}/stats/read`, { xuids: [bot], specs: [{ viewId: 1, columnIds: [4] }] }, b.token);
+    assert.strictEqual(body.views[0].rows[0].gamertag, 'bot');
+    await botWrite(c.token, oldBot, 1, 1, 1);
+    assert.deepStrictEqual((await read(oldBot))[0], null, 'a bot xuid from before bot profiles');
+
+    // the website's service record, leaderboard and gamertag search: public numbers only, readable from any site
+    const web = (p) => new Promise((resolve, reject) => http.get({ host: '127.0.0.1', port: API, path: p }, (res) => {
+        let data = '';
+        res.on('data', (x) => (data += x));
+        res.on('end', () => resolve([res.statusCode, JSON.parse(data), res.headers]));
+    }).on('error', reject));
+    let [ws, rec, hdr] = await web('/web/v1/players/' + encodeURIComponent(b.name.toLowerCase()));
+    assert.strictEqual(ws, 200);
+    assert.strictEqual(hdr['access-control-allow-origin'], '*');
+    assert.strictEqual(rec.gamertag, b.name);
+    assert.deepStrictEqual([rec.exp, rec.expPenalty, rec.highestSkill, rec.social, rec.lastPlayed],
+        [1, 1, 1, { played: 2, completed: 1, won: 1 }, new Date(1700000000 * 1000).toISOString()]);
+    assert.deepStrictEqual(rec.playlists, [{ view: 2, played: 2, completed: 1, won: 1, skill: 1 }]);
+    assert.ok(!JSON.stringify(rec).includes(b.xuid) && !('xuid' in rec), 'no xuid on the website');
+    [ws, rec] = await web('/web/v1/leaderboard');
+    assert.deepStrictEqual([ws, rec.total, rec.players.map((x) => x.gamertag)], [200, 1, [b.name]]);
+    assert.ok(!JSON.stringify(rec).includes(b.xuid));
+    [ws, rec] = await web('/web/v1/players?q=' + encodeURIComponent('o tw'));
+    assert.deepStrictEqual(rec.players, [{ gamertag: b.name, hasStats: true }]);
+    [ws, , hdr] = await web('/status');
+    assert.strictEqual(hdr['access-control-allow-origin'], '*');
+    // achievements the game sends (all of them each time) go on the service record, the earliest time of each kept
+    [st] = await call('POST', '/xlive/v1/achievements', { achievements: [{ id: 6, earned: 1700000500 }] });
+    assert.strictEqual(st, 401, 'only a signed-in player');
+    [st, body] = await call('POST', '/xlive/v1/achievements',
+        { achievements: [{ id: 6, earned: 1700000500 }, { id: 9, earned: 1700000100 }] }, b.token);
+    assert.deepStrictEqual([st, body], [200, { count: 2 }]);
+    [st, body] = await call('POST', '/xlive/v1/achievements',
+        { achievements: [{ id: 6, earned: 1700000900 }, { id: 9, earned: 1700000000 }, { id: 12, earned: 99 }] }, b.token);
+    assert.deepStrictEqual([st, body], [200, { count: 3 }]);
+    [st] = await call('POST', '/xlive/v1/achievements', { achievements: [{ id: 0, earned: 1700000000 }] }, b.token);
+    assert.strictEqual(st, 400, 'not an achievement id');
+    [st] = await call('POST', '/xlive/v1/achievements', { achievements: 'all of them' }, b.token);
+    assert.strictEqual(st, 400);
+    [ws, rec] = await web('/web/v1/players/' + encodeURIComponent(b.name));
+    assert.deepStrictEqual(rec.achievements.slice(0, 2), [{ id: 9, earned: new Date(1700000000 * 1000).toISOString() },
+        { id: 6, earned: new Date(1700000500 * 1000).toISOString() }], 'oldest first, each at its earliest');
+    assert.ok(Date.parse(rec.achievements[2].earned) > Date.now() - 60000, 'a time that cannot be right becomes now');
+    [ws] = await web('/web/v1/players/nobody%20here');
+    assert.strictEqual(ws, 404);
+    [ws] = await web('/web/v1/players/%E0%A4%A');
+    assert.strictEqual(ws, 404);
+
+    // gamertags with a slur in them are refused, made-up letters and all, as a new account or a rename;
+    // ordinary names that only look close are not
+    [st, body] = await call('POST', '/xlive/v1/accounts', { gamertag: 'Big N4z1' });
+    assert.deepStrictEqual([st, body.error], [400, 'invalid']);
+    assert.match(body.detail, /isn't allowed/);
+    [st, body] = await call('POST', '/xlive/v1/accounts', { gamertag: 'Nazir Spicy' });
+    assert.strictEqual(st, 201, 'a real name that only looks close');
+    [st, body] = await call('POST', '/xlive/v1/accounts', { gamertag: 'big nazi' }, c.token);
+    assert.deepStrictEqual([st, body.error], [400, 'invalid'], 'a rename to a blocked name');
+    [st, body] = await call('POST', '/xlive/v1/accounts', { gamertag: c.name }, c.token);
+    assert.deepStrictEqual([st, body.gamertag], [200, c.name], 'the account keeps its name');
+
     // delete + unsupported routes
     [st, body] = await call('POST', `${T}/stats/read`, { xuids: [a.xuid], specs: [] }, a.token);
     assert.deepStrictEqual([st, body], [200, { views: [] }]);
@@ -328,9 +407,23 @@ async function main() {
     const stopped = new Promise((r) => server.once('exit', r));
     server.kill();
     await stopped;
+    // while it is stopped, the owner renames an account and locks the name (deploy/rename-account.js)
+    require('child_process').execFileSync(process.execPath, [path.join(__dirname, '..', 'deploy', 'rename-account.js'),
+        path.join(dir, 'data'), c.name, 'Lost To A Bot'], { stdio: 'ignore' });
+    { // b's account as one made before the server kept which game each player uses (no "port")
+        const f = path.join(dir, 'data', 'accounts.json'), list = JSON.parse(fs.readFileSync(f, 'utf8'));
+        delete list.find((x) => x.xuid === b.xuid).port;
+        fs.writeFileSync(f, JSON.stringify(list));
+    }
     server = start();
     await new Promise((r) => setTimeout(r, 600));
+    [st, body] = await call('POST', '/xlive/v1/accounts', { gamertag: c.name }, c.token);
+    assert.deepStrictEqual([st, body.xuid, body.gamertag], [200, c.xuid, 'Lost To A Bot'], 'the game sends the old name back');
+    [st, body] = await call('POST', '/xlive/v1/accounts', { gamertag: 'Something Nicer' }, c.token);
+    assert.deepStrictEqual([st, body.gamertag], [200, 'Lost To A Bot'], 'a locked name stays');
     assert.deepStrictEqual(await read(b.xuid), stayed, 'kept across a restart');
+    [ws, rec] = await web('/web/v1/players/' + encodeURIComponent(b.name));
+    assert.deepStrictEqual(rec.achievements.map((x) => x.id), [9, 6, 12], 'achievements kept across a restart');
     assert.deepStrictEqual((await friends(b)).friends, [{ xuid: a.xuid, gamertag: a.name, online: false, state: 'offline' }],
         'friends are kept across a restart (nobody has signed in again yet)');
     assert.deepStrictEqual((await read(a.xuid))[0], { 4: 0, 5: 1, 7: 1, 13: 1, 12: 0, 14: 0, 6: 1700000000, 8: 1700000000 });
@@ -341,6 +434,73 @@ async function main() {
     [st] = await write(a.token, a.xuid, 1, 0, 1, 1);
     [st] = await call('POST', `${T}/sessions/0000000000000001/stats`, { xuid: a.xuid, views: [] }, a.token);
     assert.strictEqual(st, 404, 'a session nobody was in');
+
+    // cross-play: Halo 3 Online's game names itself (X-Halo3-Client); another port's sends nothing. Games meet when
+    // they can play together; another port's game never meets Halo 3 Online's bots, and can't take a match from a
+    // host that is still there
+    {
+        const ours1 = { 'X-Halo3-Client': 'halo3online/0.14.0; net=1' }, ours2 = { 'X-Halo3-Client': 'halo3online/0.15.0; net=2' };
+        const mk = async (name, n, hdr) => {
+            const who = console_(name, n);
+            const [cs, made] = await call('POST', '/xlive/v1/accounts', { gamertag: name }, undefined, hdr);
+            assert.strictEqual(cs, 201);
+            Object.assign(who, { xuid: made.xuid, token: made.token, hdr });
+            const [ps] = await call('POST', '/xlive/v1/players', { xuid: who.xuid, gamertag: name, machineId: who.machineId,
+                macAddress: who.macHex, hostAddress: '127.0.0.1', port: 3074, newInstance: true }, who.token, hdr);
+            assert.strictEqual(ps, 200);
+            return who;
+        };
+        const host = await mk('Online Host', 21, ours1), mate = await mk('Online Mate', 22, ours1);
+        const newer = await mk('Online Newer', 23, ours2), other = await mk('Other Port', 24, {});
+        const xsid = '5C0FFEE0DEADBEEF';
+        [st] = await call('POST', `${T}/sessions`, { sessionId: xsid, flags: 0x3b, hostXuid: host.xuid,
+            hostAddress: '127.0.0.1', macAddress: host.macHex, port: 3074, xnaddr: b64(36, 3), xnkey: b64(16, 4),
+            publicSlots: 8, privateSlots: 0, properties: [{ id: '10000015', type: 'int32', value: 150 }], contexts: ctxs },
+            host.token, ours1);
+        assert.strictEqual(st, 200);
+        [st] = await call('POST', `${T}/sessions/${xsid}/modify`, { qosEnabled: true }, host.token, ours1);
+        const finds = async (who) => (await call('POST', `${T}/sessions/search`, { procedureIndex: 0, maxResults: 50,
+            numUsers: 1, excludeXuid: who.xuid, properties: [{ id: '10000015', type: 'int32', value: 150 }], contexts: ctxs },
+            who.token, who.hdr))[1].sessions.length;
+        assert.deepStrictEqual([await finds(mate), await finds(other), await finds(newer)], [1, 1, 0],
+            'ours and another port meet; a different net of ours does not');
+        [st] = await call('POST', `${T}/sessions/${xsid}/bots`, { count: 3 }, host.token, ours1);
+        assert.strictEqual(st, 200);
+        assert.deepStrictEqual([await finds(mate), await finds(other)], [1, 0], 'bots: another port passes it by');
+        [st] = await call('POST', `${T}/sessions/${xsid}/bots`, { count: 3 }, other.token);
+        assert.strictEqual(st, 403, 'only the host reports bots');
+        [st] = await call('POST', `${T}/sessions/${xsid}/bots`, { count: 0 }, host.token, ours1);
+        assert.strictEqual(await finds(other), 1);
+        [st, body] = await call('POST', '/xlive/v1/players/ports', { xuids: [other.xuid, mate.xuid, '0009B07000000501', a.xuid] },
+            host.token, ours1);
+        assert.deepStrictEqual(body.ports, { [other.xuid]: 'other', [mate.xuid]: 'halo3online', '0009B07000000501': 'unknown',
+            [a.xuid]: 'other' }, 'an account made without saying which game is another port');
+        [st] = await call('POST', `${T}/sessions/${xsid}/join`, { players: [{ xuid: other.xuid, private: false }] }, other.token);
+        assert.strictEqual(st, 200);
+        [st] = await call('POST', `${T}/sessions/${xsid}/migrate`, { hostXuid: other.xuid, hostAddress: '127.0.0.1',
+            macAddress: other.macHex, port: 3074, xnaddr: b64(36, 5), xnkey: b64(16, 6) }, other.token);
+        assert.strictEqual(st, 409, "another port's game can't take the match from a host who is there");
+        [st] = await call('POST', `${T}/sessions/${xsid}/migrate`, { hostXuid: mate.xuid, hostAddress: '127.0.0.1',
+            macAddress: mate.macHex, port: 3074, xnaddr: b64(36, 5), xnkey: b64(16, 6) }, host.token, ours1);
+        assert.strictEqual(st, 200, 'the host hands its match on');
+
+        // a game from before cross-play names nothing: its matches move host as they always did, also from a player
+        // whose account is older than cross-play (b) to one made since (oldMate)
+        const oldMate = await mk('Old Mate', 26, {});
+        [st] = await call('POST', '/xlive/v1/players', { xuid: b.xuid, gamertag: b.name, machineId: b.machineId,
+            macAddress: b.macHex, hostAddress: '127.0.0.1', port: 3074, newInstance: true }, b.token);
+        assert.strictEqual(st, 200);
+        const osid = '5C0FFEE0DEADBEF0';
+        [st] = await call('POST', `${T}/sessions`, { sessionId: osid, flags: 0x3b, hostXuid: b.xuid,
+            hostAddress: '127.0.0.1', macAddress: b.macHex, port: 3074, xnaddr: b64(36, 7), xnkey: b64(16, 8),
+            publicSlots: 8, privateSlots: 0, properties: [], contexts: ctxs }, b.token);
+        assert.strictEqual(st, 200);
+        [st] = await call('POST', `${T}/sessions/${osid}/join`, { players: [{ xuid: oldMate.xuid, private: false }] }, oldMate.token);
+        assert.strictEqual(st, 200);
+        [st] = await call('POST', `${T}/sessions/${osid}/migrate`, { hostXuid: oldMate.xuid, hostAddress: '127.0.0.1',
+            macAddress: oldMate.macHex, port: 3074, xnaddr: b64(36, 9), xnkey: b64(16, 10) }, oldMate.token);
+        assert.strictEqual(st, 200, 'a match of the old game moves host as before');
+    }
 
     console.log('smoke test passed');
 }

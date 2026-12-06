@@ -66,11 +66,15 @@ try {
     fs.writeFileSync(KEY_FILE, ticketKey, { mode: 0o600 });
 }
 
-// xuid (16 uppercase hex) -> { xuid, gamertag, tokenHash, created }
+// xuid (16 uppercase hex) -> { xuid, gamertag, tokenHash, created, port }. port: the game it was made with (see
+// clientOf). Every account made before the server knew of other ports was made by Halo 3 Online's own game.
 const accounts = new Map();
 try {
-    for (const a of JSON.parse(fs.readFileSync(ACCOUNTS_FILE, 'utf8')))
+    for (const a of JSON.parse(fs.readFileSync(ACCOUNTS_FILE, 'utf8'))) {
+        if (!a.port)
+            a.port = 'halo3online';
         accounts.set(a.xuid, a);
+    }
 } catch (e) {
     if (e.code !== 'ENOENT')
         throw e;
@@ -109,24 +113,33 @@ try {
 // What each player of a session had before the match being played there, so that every machine's copy of a result
 // counts once. Kept on disk and apart from the sessions themselves: a result still counts when it arrives after its
 // session is gone (the host left first, or this server was restarted in the middle of the match).
-// session id -> { players: Set of xuids that were in it, stats: Map xuid -> { before, closed }, touched: time }
+// session id -> { players: Set of xuids that were in it, hosts: Set of xuids that hosted it (their machine runs its
+// bots), stats: Map xuid -> { before, closed }, touched: time }
 const MATCHES_FILE = path.join(DATA_DIR, 'matches.json');
 const MATCH_KEEP_MS = 6 * 3600000;
 const matches = new Map();
 try {
     for (const [sid, m] of Object.entries(JSON.parse(fs.readFileSync(MATCHES_FILE, 'utf8'))))
         if (Date.now() - m.touched < MATCH_KEEP_MS)
-            matches.set(sid, { players: new Set(m.players), stats: new Map(Object.entries(m.stats)), touched: m.touched });
+            matches.set(sid, { players: new Set(m.players), hosts: new Set(m.hosts || []),
+                stats: new Map(Object.entries(m.stats)), touched: m.touched });
 } catch (e) {
     if (e.code !== 'ENOENT')
         throw e;
 }
 
+// Halo 3 Online's bots (port/sdk/online/mp_bots.cpp): each of the game's bot profiles has one xuid of its own,
+// 0009B070000080xx (xx = profile number, from 01), and its own statistics here like a player's, so it has a rank of its
+// own. Bots have no account: their numbers are taken only from the machine that hosted the match, which runs them.
+// (Games before bot profiles gave bots other 0009B070 xuids, one per lobby slot: not kept.)
+const BOT_XUID = /^0009B070000080(?!00)[0-9A-F]{2}$/;
+const isBotXuid = (xuid) => BOT_XUID.test(xuid);
+
 let statsTimer = null;
 function writeStatsFiles() {
     statsTimer = null;
     const kept = Object.fromEntries([...matches].map(([sid, m]) =>
-        [sid, { players: [...m.players], stats: Object.fromEntries(m.stats), touched: m.touched }]));
+        [sid, { players: [...m.players], hosts: [...m.hosts], stats: Object.fromEntries(m.stats), touched: m.touched }]));
     for (const [file, value] of [[STATS_FILE, Object.fromEntries(stats)], [MATCHES_FILE, kept]]) {
         const tmp = file + '.tmp';
         fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
@@ -171,6 +184,31 @@ function saveFriends() {
         friendsTimer = setTimeout(writeFriendsFile, 1000);
 }
 
+// Achievements each player has earned, for the website's service record: xuid -> { achievement id -> when earned
+// (Unix seconds) }. A console's achievements were Xbox Live's to keep; here the game keeps them on the PC
+// (achievements.bin) and sends them all whenever it signs in or earns one, and this keeps the earliest time of each.
+const ACHIEVEMENTS_FILE = path.join(DATA_DIR, 'achievements.json');
+const MAX_ACHIEVEMENTS = 128; // what the game's achievements.bin holds
+const achievementsOf = new Map();
+try {
+    for (const [xuid, earned] of Object.entries(JSON.parse(fs.readFileSync(ACHIEVEMENTS_FILE, 'utf8'))))
+        achievementsOf.set(xuid, earned);
+} catch (e) {
+    if (e.code !== 'ENOENT')
+        throw e;
+}
+let achievementsTimer = null;
+function writeAchievementsFile() {
+    achievementsTimer = null;
+    const tmp = ACHIEVEMENTS_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(achievementsOf)), { mode: 0o600 });
+    fs.renameSync(tmp, ACHIEVEMENTS_FILE);
+}
+function saveAchievements() {
+    if (!achievementsTimer)
+        achievementsTimer = setTimeout(writeAchievementsFile, 1000);
+}
+
 // a restart (systemd sends SIGTERM) must not lose the results or the friends of the last second
 for (const signal of ['SIGTERM', 'SIGINT'])
     process.on(signal, () => {
@@ -182,17 +220,24 @@ for (const signal of ['SIGTERM', 'SIGINT'])
             clearTimeout(friendsTimer);
             writeFriendsFile();
         }
+        if (achievementsTimer) {
+            clearTimeout(achievementsTimer);
+            writeAchievementsFile();
+        }
         process.exit(0);
     });
 
-function matchPlayers(sid, xuids) {
+function matchPlayers(sid, xuids, hosts = []) {
     let match = matches.get(sid);
     if (!match)
-        matches.set(sid, match = { players: new Set(), stats: new Map(), touched: 0 });
+        matches.set(sid, match = { players: new Set(), hosts: new Set(), stats: new Map(), touched: 0 });
     match.touched = Date.now();
     for (const xuid of xuids)
         if (match.players.size < 64)
             match.players.add(xuid);
+    for (const xuid of hosts)
+        if (match.hosts.size < 16)
+            match.hosts.add(xuid);
     saveStats();
 }
 
@@ -203,7 +248,7 @@ function newXuid() {
     for (;;) {
         const low = crypto.randomBytes(6).toString('hex').toUpperCase();
         const xuid = '0009' + low;
-        if (!accounts.has(xuid))
+        if (!accounts.has(xuid) && !low.startsWith('B070')) // 0009B070...: the game's bots
             return xuid;
     }
 }
@@ -289,10 +334,63 @@ function authAccount(req, required = true) {
     const account = byToken.get(sha256(m[1]));
     if (!account && required)
         throw new HttpError(401, 'unauthorized', 'Your sign-in was not recognised.');
+    if (account)
+        noteClient(account, req);
     return account || null;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Cross-play: other ports of the game on this server. Halo 3 Online's own game names itself on every request
+// (X-Halo3-Client: halo3online/<version>; net=<n>, from v0.14.0); another port's game sends nothing, and is "other".
+// An older Halo 3 Online game sends nothing either: its account (made by it) still says halo3online.
+//   net: what the games send each other during a match. A Halo 3 Online release that changes it takes a new number,
+//        and only games with the same one meet. Older releases (no header) are net 1.
+//   CROSSPLAY_NETS (default "1"): the Halo 3 Online nets that other ports' games may meet in matchmaking; "none"
+//        keeps every other port's players to themselves, should one of them stop working with ours.
+const OURS = 'halo3online';
+const CROSSPLAY_NETS = new Set(String(process.env.CROSSPLAY_NETS ?? '1').split(',').map(Number).filter((n) => n > 0));
+const clientByXuid = new Map(); // xuid -> { port, version, net } of the game it last signed in with (not kept)
+
+function clientOf(req) {
+    const m = /^([a-z0-9][a-z0-9_.-]{0,31})\/([0-9A-Za-z_.+-]{1,32})(?:;\s*net=(\d{1,5}))?$/i
+        .exec(String(req.headers['x-halo3-client'] || '').trim());
+    return m ? { port: m[1].toLowerCase(), version: m[2], net: m[3] ? +m[3] : 1 } : null;
+}
+
+function noteClient(account, req) {
+    const told = clientOf(req);
+    const client = told ? { ...told, named: true } : { port: account.port || 'other', version: '', net: 1, named: false };
+    clientByXuid.set(account.xuid, client);
+    if (told && account.port !== told.port) {
+        account.port = told.port;
+        saveAccounts();
+    }
+}
+
+const clientFor = (xuid) => clientByXuid.get(xuid) ||
+    { port: (accounts.get(xuid) && accounts.get(xuid).port) || 'other', version: '', net: 1 };
+
+// Whether two players' games may meet in matchmaking.
+function canMeet(a, b) {
+    if (a.port === OURS && b.port === OURS)
+        return a.net === b.net;
+    if (a.port !== OURS && b.port !== OURS)
+        return true; // other ports among themselves: as before cross-play
+    return CROSSPLAY_NETS.has(a.port === OURS ? a.net : b.net);
+}
+
 const GAMERTAG = /^[A-Za-z0-9][A-Za-z0-9 ]{0,14}$/;
+
+// Gamertags with a slur in them: refused when an account is made or renamed, and kept off the website (search,
+// leaderboard, record pages) for any made before this check. Letters standing in for others (1 for i, 4 for a...),
+// spaces and dots are undone first.
+const OFFENSIVE = /n+i+gg|f+a+gg|f+a+g+o+t|fags?$|k+i+k+e|ch+i+n+k|tr+a+nn+(y|ie)|r+e+t+a+r+d|w+e+t+b+a+c+k|h+i+t+i+e+r|n+a+z+i+s?$/;
+function offensiveGamertag(gamertag) {
+    const plain = gamertag.toLowerCase().replace(/[\s_.-]/g, '').replace(/[1l!|]/g, 'i').replace(/[0]/g, 'o')
+        .replace(/[3]/g, 'e').replace(/[4@]/g, 'a').replace(/[5$]/g, 's').replace(/[7]/g, 't');
+    return OFFENSIVE.test(plain);
+}
+const NOT_ALLOWED = "That gamertag isn't allowed on Halo 3 Online. Choose another name.";
 
 // account creation limit per address: 10 an hour
 const creations = new Map();
@@ -311,7 +409,13 @@ function routeAccounts(req, body) {
         throw new HttpError(401, 'unauthorized', 'Your sign-in was not recognised.');
     const wanted = typeof body.gamertag === 'string' ? body.gamertag.trim() : '';
     if (presented) {
+        // A name given by the server's owner (deploy/rename-account.js) stays: the game keeps sending the old one,
+        // and gets the new one back, which it then saves and uses.
+        if (presented.nameLocked)
+            return [200, { xuid: presented.xuid, gamertag: presented.gamertag }];
         // resume; a different name is a rename when it is free
+        if (wanted && wanted.toLowerCase() !== presented.gamertag.toLowerCase() && offensiveGamertag(wanted))
+            throw new HttpError(400, 'invalid', NOT_ALLOWED);
         if (wanted && wanted.toLowerCase() !== presented.gamertag.toLowerCase() && GAMERTAG.test(wanted) &&
             !byName.has(wanted.toLowerCase())) {
             byName.delete(presented.gamertag.toLowerCase());
@@ -323,17 +427,22 @@ function routeAccounts(req, body) {
     }
     if (!GAMERTAG.test(wanted))
         throw new HttpError(400, 'invalid', 'Gamertags are 1-15 letters, digits or spaces.');
+    if (offensiveGamertag(wanted))
+        throw new HttpError(400, 'invalid', NOT_ALLOWED);
     if (byName.has(wanted.toLowerCase()))
         throw new HttpError(409, 'taken', 'That gamertag is taken.');
     if (!creationAllowed(req.clientIp))
         throw new HttpError(429, 'rate_limited', 'Too many new accounts from this address. Try again later.');
     const token = crypto.randomBytes(36).toString('base64url');
-    const account = { xuid: newXuid(), gamertag: wanted, tokenHash: sha256(token), created: new Date().toISOString() };
+    const told = clientOf(req);
+    const account = { xuid: newXuid(), gamertag: wanted, tokenHash: sha256(token), created: new Date().toISOString(),
+        port: told ? told.port : 'other' };
     accounts.set(account.xuid, account);
     byToken.set(account.tokenHash, account);
     byName.set(wanted.toLowerCase(), account);
     saveAccounts();
-    log('account created', account.xuid, JSON.stringify(account.gamertag));
+    log('account created', account.xuid, JSON.stringify(account.gamertag), account.port);
+    noteClient(account, req);
     return [201, { xuid: account.xuid, gamertag: account.gamertag, token }];
 }
 
@@ -454,7 +563,7 @@ function routeCreate(req, body) {
     };
     hostFields(s, body);
     sessions.set(sid, s); // a session with this id from an earlier run is replaced
-    matchPlayers(sid, [hostXuid, account.xuid]);
+    matchPlayers(sid, [hostXuid, account.xuid], [hostXuid, account.xuid]);
     if (VERBOSE)
         log('session', sid, 'created by', account.gamertag, 'flags', s.flags, 'slots', s.publicSlots);
     return [200, {}];
@@ -559,7 +668,8 @@ function writeStats(session, xuid, body) {
     }
     saveStats();
     if (JSON.stringify(mine) !== was) // every machine sends the same numbers: say it once
-        log('stats', JSON.stringify(accounts.get(xuid).gamertag), opening ? 'started a match:' : 'finished a match:',
+        log('stats', accounts.has(xuid) ? JSON.stringify(accounts.get(xuid).gamertag) : 'bot ' + xuid,
+            opening ? 'started a match:' : 'finished a match:',
             'exp', (mine[1] || {})[4] || 0, 'penalty', (mine[1] || {})[5] || 0);
 }
 
@@ -586,11 +696,11 @@ function routeStatsRead(body) {
         const rows = [];
         for (const xuid of xuids) {
             const account = accounts.get(xuid);
-            const columns = account && stats.has(xuid) ? stats.get(xuid)[viewId] : null;
+            const columns = (account || isBotXuid(xuid)) && stats.has(xuid) ? stats.get(xuid)[viewId] : null;
             if (!columns)
-                continue; // nothing kept: the game starts the player from zero
+                continue; // nothing kept: the game starts the player from zero (a bot from its profile's level)
             rows.push({
-                xuid, rank: 1, rating: 0, gamertag: account.gamertag,
+                xuid, rank: 1, rating: 0, gamertag: account ? account.gamertag : 'bot',
                 columns: wanted.filter((id) => typeof columns[id] === 'number')
                     .map((id) => ({ id, type: 2, value: columns[id] })), // 2 = a 64-bit integer
             });
@@ -660,11 +770,17 @@ function routeSession(req, sid, action, body) {
     case 'migrate': {
         const s = sessionFor(sid);
         requireHost(account, s);
+        // cross-play: another port's game may not take a match from a host that is still there (one that lost sight
+        // of the host takes it otherwise, and the host's own calls then fail); a host that has gone is replaced. Only
+        // a host whose game names itself (X-Halo3-Client) is kept: a game from before cross-play is left as it was.
+        if (account.xuid !== s.hostXuid && account.xuid !== s.ownerXuid && online(s.hostXuid) &&
+            clientFor(s.hostXuid).named && clientFor(account.xuid).port !== clientFor(s.hostXuid).port)
+            throw new HttpError(409, 'host_present', 'The host is still in this session.');
         const hostXuid = upper(body.hostXuid || account.xuid);
         hostFields(s, body);
         s.hostXuid = hostXuid;
         s.ownerXuid = account.xuid;
-        matchPlayers(sid, [hostXuid, account.xuid]);
+        matchPlayers(sid, [hostXuid, account.xuid], [hostXuid, account.xuid]);
         return [200, {}];
     }
     case 'arbitration': {
@@ -691,10 +807,17 @@ function routeSession(req, sid, action, body) {
             throw match ? new HttpError(403, 'forbidden', 'Not your session.')
                 : new HttpError(404, 'not_found', 'No such session.');
         }
-        // only people with an account here who were in this session: not guests, not the host's bots
+        // people with an account here who were in this session (not guests), and the bots, from their host only
         const xuid = upper(body.xuid || '');
-        if (accounts.has(xuid) && match.players.has(xuid))
+        if (accounts.has(xuid) ? match.players.has(xuid) : isBotXuid(xuid) && match.hosts.has(account.xuid))
             writeStats(match, xuid, body);
+        return [200, {}];
+    }
+    case 'bots': {
+        // Halo 3 Online's host: how many of its bots the session has now, so other ports' searches pass it by
+        const s = sessionFor(sid);
+        requireHost(account, s);
+        s.bots = Math.min(32, Math.max(0, Math.floor(+body.count) || 0));
         return [200, {}];
     }
     default:
@@ -714,11 +837,16 @@ function routeSearch(req, body) {
         maxResults = 50;
     const exclude = upper(body.excludeXuid || account.xuid);
     const EXACT = ['10000015', '10000030', '10000037', '10000038', '10000039'];
+    const me = clientFor(account.xuid);
     const results = [];
     for (const s of sessions.values()) {
         if (!(s.flags & 0x08) || !s.qosEnabled || !online(s.hostXuid))
             continue;
         if (s.hostXuid === exclude || s.members.has(exclude))
+            continue;
+        // cross-play: only games that can play together, and never another port's game into Halo 3 Online's bots
+        // (they are players only Halo 3 Online's game knows how to play with)
+        if (!canMeet(me, clientFor(s.hostXuid)) || (me.port !== OURS && s.bots > 0))
             continue;
         if (s.state === 'in_game' && (s.flags & 0x400))
             continue;
@@ -943,6 +1071,121 @@ function routeInvites(req, action, body) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// website (halo3online.net): read-only and public. Gamertags and their numbers only: never a token, a xuid, a
+// session or an address. Rank and grade are worked out by the website from EXP and highest skill, as the game does.
+
+const statNumber = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+const statDate = (v) => (statNumber(v) > 0 ? new Date(v * 1000).toISOString() : null); // the game writes Unix seconds
+
+function serviceRecord(account) {
+    const views = stats.get(account.xuid) || {};
+    const g = views[1] || {}, custom = views[3] || {};
+    const playlists = Object.entries(views)
+        .filter(([id]) => statRules(+id) === PLAYLIST_STATS)
+        .map(([id, v]) => ({ view: +id, played: statNumber(v[2]), completed: statNumber(v[1]), won: statNumber(v[3]),
+            skill: statNumber(v[4]) }))
+        .filter((v) => v.played > 0)
+        .sort((a, b) => b.played - a.played);
+    return {
+        gamertag: account.gamertag,
+        joined: account.created || null,
+        online: !!online(account.xuid),
+        exp: statNumber(g[4]),
+        expPenalty: statNumber(g[5]),
+        highestSkill: statNumber(g[7]),
+        firstPlayed: statDate(g[6]),
+        lastPlayed: statDate(g[8]),
+        ranked: { played: statNumber(g[10]), completed: statNumber(g[9]), won: statNumber(g[11]) },
+        social: { played: statNumber(g[13]), completed: statNumber(g[12]), won: statNumber(g[14]) },
+        custom: { completed: statNumber(custom[1]), won: statNumber(custom[3]) },
+        playlists,
+        // [{ id, earned: ISO date }], oldest first; the website has the names, pictures and gamerscore
+        achievements: Object.entries(achievementsOf.get(account.xuid) || {})
+            .map(([id, t]) => ({ id: +id, earned: new Date(t * 1000).toISOString() }))
+            .sort((a, b) => a.earned.localeCompare(b.earned) || a.id - b.id),
+    };
+}
+
+// POST /xlive/v1/achievements {"achievements":[{"id":<n>,"earned":<unix seconds>},...]}: the signed-in player's
+// earned achievements, all of them each time. Ids are the game's (1..255); a time that can't be right (before 2007 or
+// in the future) becomes now. One earned already keeps its earliest time.
+function routeAchievements(req, body) {
+    const account = authAccount(req);
+    const list = Array.isArray(body.achievements) ? body.achievements : null;
+    if (!list || list.length > MAX_ACHIEVEMENTS)
+        throw new HttpError(400, 'invalid', 'Expected up to 128 achievements.');
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const earned = { ...(achievementsOf.get(account.xuid) || {}) };
+    let changed = false;
+    for (const item of list) {
+        const id = item && item.id;
+        if (!Number.isInteger(id) || id < 1 || id > 255)
+            throw new HttpError(400, 'invalid', 'Achievement ids are 1 to 255.');
+        let t = Number(item.earned);
+        if (!Number.isFinite(t) || t < 1167609600 || t > nowSeconds + 86400) // 2007-01-01
+            t = nowSeconds;
+        t = Math.floor(t);
+        if (earned[id] === undefined || t < earned[id]) {
+            earned[id] = t;
+            changed = true;
+        }
+    }
+    if (Object.keys(earned).length > MAX_ACHIEVEMENTS)
+        throw new HttpError(400, 'invalid', 'Expected up to 128 achievements.');
+    if (changed) {
+        achievementsOf.set(account.xuid, earned);
+        saveAchievements();
+    }
+    return [200, { count: Object.keys(earned).length }];
+}
+
+function routeWeb(p, url) {
+    if (p === '/web/v1/players') {
+        // gamertag search: names that start with the text first, then names that contain it
+        const q = String(url.searchParams.get('q') || '').trim().toLowerCase().slice(0, 16);
+        if (!q)
+            return [200, { players: [] }];
+        const found = [...accounts.values()]
+            .map((a) => ({ a, at: a.gamertag.toLowerCase().indexOf(q) }))
+            .filter((x) => x.at >= 0 && !offensiveGamertag(x.a.gamertag))
+            .sort((x, y) => (x.at > 0) - (y.at > 0) || x.a.gamertag.localeCompare(y.a.gamertag))
+            .slice(0, 8)
+            .map((x) => ({ gamertag: x.a.gamertag, hasStats: stats.has(x.a.xuid) }));
+        return [200, { players: found }];
+    }
+    const pm = /^\/web\/v1\/players\/([^/]{1,48})$/.exec(p);
+    if (pm) {
+        let name = '';
+        try {
+            name = decodeURIComponent(pm[1]).trim().toLowerCase();
+        } catch { /* a broken escape finds nobody */ }
+        const account = byName.get(name);
+        if (!account || offensiveGamertag(account.gamertag))
+            throw new HttpError(404, 'not_found', 'No player with that gamertag.');
+        return [200, serviceRecord(account)];
+    }
+    if (p === '/web/v1/leaderboard') {
+        const rows = [];
+        for (const [xuid, views] of stats) {
+            const account = accounts.get(xuid);
+            const g = views[1] || {}, custom = views[3] || {};
+            const games = { ranked: statNumber(g[10]), social: statNumber(g[13]), custom: statNumber(custom[1]) };
+            const played = games.ranked + games.social + games.custom;
+            if (!account || !played || offensiveGamertag(account.gamertag))
+                continue; // only players who have played a game
+            rows.push({
+                gamertag: account.gamertag, online: !!online(xuid), exp: statNumber(g[4]), expPenalty: statNumber(g[5]),
+                highestSkill: statNumber(g[7]), played, games, lastPlayed: statDate(g[8]),
+            });
+        }
+        rows.sort((a, b) => (b.exp - b.expPenalty) - (a.exp - a.expPenalty) || b.highestSkill - a.highestSkill ||
+            b.played - a.played || a.gamertag.localeCompare(b.gamertag));
+        return [200, { players: rows.slice(0, 100), total: rows.length }];
+    }
+    throw new HttpError(404, 'not_found', 'No such route.');
+}
+
 function storageAddress(req) {
     if (PUBLIC_IP)
         return Promise.resolve(PUBLIC_IP);
@@ -970,6 +1213,8 @@ async function handleApi(req, res, raw) {
     const T = `/xlive/v1/titles/${TITLE}`;
     const m = req.method;
 
+    if (m === 'GET' && p.startsWith('/web/'))
+        return routeWeb(p, url);
     if (m === 'GET' && p === '/status')
         return [200, {
             playersOnline: [...players.values()].filter((x) => online(x.xuid)).length,
@@ -985,6 +1230,20 @@ async function handleApi(req, res, raw) {
         return routePlayers(req, body);
     if (m === 'POST' && p === '/xlive/v1/relay/ticket')
         return routeRelayTicket(req);
+    if (m === 'POST' && p === '/xlive/v1/achievements')
+        return routeAchievements(req, body);
+    if (m === 'POST' && p === '/xlive/v1/players/ports') {
+        // cross-play: which game each player of a lobby plays with ("halo3online", "other"; "unknown" for an
+        // xuid with no account here, such as a bot), so a Halo 3 Online host adds no bots for another port's player
+        authAccount(req);
+        const xuids = (Array.isArray(body.xuids) ? body.xuids : []).filter((x) => HEX16.test(String(x))).slice(0, 32);
+        const ports = {};
+        for (const x of xuids) {
+            const xuid = upper(x);
+            ports[xuid] = accounts.has(xuid) ? clientFor(xuid).port : 'unknown';
+        }
+        return [200, { ports }];
+    }
     if (m === 'GET' && P === `${T}/SERVERS`.toUpperCase()) {
         authAccount(req);
         const address = await storageAddress(req);
@@ -1058,7 +1317,14 @@ const apiHandler = (req, res) => {
             }
         }
         const text = JSON.stringify(body);
-        res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) });
+        const headers = { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) };
+        const path0 = String(req.url || '').split('?')[0];
+        if (path0 === '/status' || path0.startsWith('/web/')) {
+            // public, read-only numbers the website (halo3online.net) reads from the visitor's browser
+            headers['Access-Control-Allow-Origin'] = '*';
+            headers['Cache-Control'] = 'public, max-age=30';
+        }
+        res.writeHead(status, headers);
         res.end(text);
         countOut(text.length + 120);
         if (VERBOSE)
