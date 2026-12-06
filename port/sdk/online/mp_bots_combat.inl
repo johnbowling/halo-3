@@ -390,9 +390,11 @@ static s_bot_equip_info bot_classify_equipment(long def_index)
     return info;
 }
 
-// Find a worthwhile powerup (Overshield/Camo) or deployable equipment on the map nearby.
-static bool find_equipment_worth_taking(const real_point3d &my_pos, float max_dist, bool has_held_equipment,
-    const real_point3d *ignore_pos, real_point3d *out_pos, float *out_value, bool *out_is_powerup)
+// Find a worthwhile powerup (Overshield/Camo) or deployable equipment on the map, including multi-floor
+// routes for powerups and high-value equipment (Bubble Shield, Regenerator, Power Drain).
+static bool find_equipment_worth_taking(int self_abs, int side, const real_point3d &my_pos, float max_dist,
+    bool has_held_equipment, const real_point3d *ignore_pos, real_point3d *out_pos, float *out_value,
+    bool *out_is_powerup)
 {
     s_data_array *objs = tls_object_header_data();
     if (!objs || !objs->data)
@@ -425,18 +427,42 @@ static bool find_equipment_worth_taking(const real_point3d &my_pos, float max_di
             continue;
 
         const real_point3d &p = eq->item.object.position;
-        float d = vec_dist(my_pos, p);
-        float max_dz = ei.is_powerup ? 2.2f : 1.4f;
-        if (d > max_dist || fabsf(p.z - my_pos.z) > max_dz)
+        float d2d = vec_dist_2d(my_pos, p);
+        float dz = fabsf(p.z - my_pos.z);
+        float eff_d = d2d + dz * 1.35f;
+        bool strong_eq = (ei.kind == _bot_equip_bubble_shield || ei.kind == _bot_equip_regenerator ||
+            ei.kind == _bot_equip_power_drain);
+        float max_dz = ei.is_powerup ? 8.5f : (strong_eq ? 4.8f : 1.8f);
+        if (eff_d > max_dist || dz > max_dz)
             continue;
         if (ignore_pos && vec_dist_sq(*ignore_pos, p) < 1.0f)
             continue;
-
-        // Powerups are worth crossing the room for; deployables worth a shorter detour.
-        float reach_cap = ei.is_powerup ? 18.0f : (5.0f + 7.5f * clampf(ei.pickup_value, 0.0f, 1.0f));
-        if (d > reach_cap)
+        // Multi-floor items must sit near a valid nav node so bots don't route toward an unreachable drop.
+        if (dz > 1.5f && g_nav.count > 0) {
+            int nn = nav_find_nearest(p);
+            if (nn < 0 || vec_dist(p, g_nav.nodes[nn].pos) > 4.5f)
+                continue;
+        }
+        // Don't send a second teammate racing across floors for the exact same pickup!
+        bool mate_claimed = false;
+        for (int b = 0; b < 16; b++) {
+            if (b == self_abs || !g_brains[b].alive || g_brains[b].side != side)
+                continue;
+            if (g_brains[b].pickup_wanted && vec_dist_sq(g_brains[b].pickup_spot, p) < 4.0f) {
+                mate_claimed = true;
+                break;
+            }
+        }
+        if (mate_claimed && !ei.is_powerup)
             continue;
-        float score = ei.pickup_value / (d + 2.0f);
+
+        // Powerups are worth crossing floors/rooms for; strong deployables worth a mid detour.
+        float reach_cap = ei.is_powerup ? 34.0f : (strong_eq ? 18.0f : (5.0f + 7.5f * clampf(ei.pickup_value, 0.0f, 1.0f)));
+        if (eff_d > reach_cap)
+            continue;
+        float score = ei.pickup_value / (eff_d + 2.0f);
+        if (mate_claimed)
+            score *= 0.45f;
         if (score > best_score) {
             best_score = score;
             *out_pos = p;

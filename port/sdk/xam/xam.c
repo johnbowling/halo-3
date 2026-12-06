@@ -12,6 +12,12 @@
 #include "xam_profile.h"
 #include "xam_ui.h"
 
+#ifdef _WIN32
+__declspec(dllimport) char *__cdecl getenv(const char *name);
+#else
+char *getenv(const char *name);
+#endif
+
 typedef unsigned int port_dword;
 typedef unsigned long long port_qword;
 
@@ -749,6 +755,19 @@ static unsigned long vibration_percent(void)
     return (unsigned long)__atomic_load_n(&g_vibration_percent, __ATOMIC_RELAXED);
 }
 
+static int vibration_suppressed_by_env(void)
+{
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (v < 0) {
+        const char *sim = getenv("HALO3_BOT_SIM");
+        const char *headless = getenv("HALO3_HEADLESS");
+        v = ((sim && sim[0] && sim[0] != '0') || (headless && headless[0] && headless[0] != '0')) ? 1 : 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+    }
+    return v;
+}
+
 // XINPUT_VIBRATION (wLeftMotorSpeed, wRightMotorSpeed) to the gamepad's motors (port_input_hardware_vibration); the
 // keyboard has none. The game sets every controller's each frame (input_update_gamepads_rumble); the host side
 // passes on changes only. The motors run at the Controller Vibration setting's share of what the game asks.
@@ -759,10 +778,12 @@ PORT_MS_ABI port_dword XamInputSetState(port_dword user_index, port_dword flags,
     if (user_index >= PORT_INPUT_USER_COUNT || vibration == 0)
         return PORT_ERROR_BAD_ARGUMENTS;
     const unsigned short *motors = (const unsigned short *)vibration;
-    const unsigned long percent = port_window_is_focused() ? vibration_percent() : 0;
+    const int suppressed = vibration_suppressed_by_env();
+    const unsigned long percent = (!suppressed && port_window_is_focused()) ? vibration_percent() : 0;
     const unsigned short left = (unsigned short)((motors[0] * percent + 50ul) / 100ul);
     const unsigned short right = (unsigned short)((motors[1] * percent + 50ul) / 100ul);
-    const int has_source = port_input_hardware_vibration(user_index, left, right) || keyboard_present(user_index) ||
+    const int has_source = (!suppressed && port_input_hardware_vibration(user_index, left, right)) ||
+        keyboard_present(user_index) ||
         __atomic_load_n(&g_sim_gamepad[user_index].active, __ATOMIC_ACQUIRE);
     return controller_attached(user_index, has_source) ? PORT_ERROR_SUCCESS : PORT_ERROR_DEVICE_NOT_CONNECTED;
 }
