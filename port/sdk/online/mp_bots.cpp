@@ -7295,15 +7295,14 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         // Seeing them: near enough, in front of the bot, and nothing in between.
         bool in_view = false;
         float visual_yaw_error = 0.0f;
+        // Someone in a vehicle is visible from farther away. In legacy mode a recent attacker also gets a longer range.
+        float sight = (threat_sense && !in_vehicle && eu->object.parent_object_index != NONE) ? 75.0f : 38.0f;
+        if (threat_sense && (other_handle & 0xFFFF) == brain.last_attacker_abs && now_tick - brain.last_damage_tick <= 90 &&
+            sight < 65.0f)
+        {
+            sight = 65.0f;
+        }
         do {
-            // ~115m max visual acquisition. (Someone in a vehicle is made out from about twice as far, and so is
-            // whoever has just shot the bot: it knows where to look.)
-            float sight = (threat_sense && !in_vehicle && eu->object.parent_object_index != NONE) ? 75.0f : 38.0f;
-            if (threat_sense && (other_handle & 0xFFFF) == brain.last_attacker_abs && now_tick - brain.last_damage_tick <= 90 &&
-                sight < 65.0f)
-            {
-                sight = 65.0f;
-            }
             if (dist > sight)
                 break;
             // Respect active camouflage beyond close range unless they're firing.
@@ -7376,7 +7375,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             // Sized up (mp_bots_threat.inl): what he can do to the bot, what stopping him is worth, and what the bot
             // can do to him. Riding a vehicle's gun, what the bot can do is the gun's business, not its rifle's.
             bot_assess_threat(now_tick, brain, my_pos, wep_use, primary_empty, other_handle, other->unit_index, eu, epos,
-                dist, weak, observed_view, experimental ? &brain.perception.players[slot].value : nullptr, &th);
+                dist, weak, observed_view, sight, experimental ? &brain.perception.players[slot].value : nullptr, &th);
             if (in_vehicle) {
                 th.chance = (dist < 45.0f ? 0.9f : 0.4f) * (th.kind == _threat_heavy ? 0.7f : 1.0f);
                 th.attention = (th.danger + th.value) * (0.25f + 0.75f * th.chance) + 0.8f / (1.0f + dist * 0.25f);

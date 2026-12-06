@@ -35,7 +35,7 @@ struct s_bot_threat {
 
 static void bot_assess_threat(long now_tick, const s_bot_brain &brain, const real_point3d &my_pos,
     const s_bot_weapon_use &my_use, bool my_gun_empty, long other_handle, long other_unit_index, const unit_datum *eu,
-    const real_point3d &epos, float dist, bool weak, const s_bot_view *view,
+    const real_point3d &epos, float dist, bool weak, const s_bot_view *view, float sight_range,
     const s_bot_visual_contact *contact, s_bot_threat *out)
 {
     memset(out, 0, sizeof(*out));
@@ -72,7 +72,7 @@ static void bot_assess_threat(long now_tick, const s_bot_brain &brain, const rea
     if (eu->object.parent_object_index != NONE) {
         long root = object_get_ultimate_parent(other_unit_index);
         const s_bot_vehicle *v = veh_find(root);
-        if (v && veh_can_see(view, *v)) {
+        if (v && veh_can_see(view, *v, sight_range)) {
             const s_bot_seat *s = veh_seat_of(*v, eu->object.parent_object_index, eu->unit.parent_seat_index);
             int role = s ? (int)s->role : _veh_seat_passenger;
             bool heavy = (v->cls >= 3);

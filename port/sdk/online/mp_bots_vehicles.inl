@@ -713,11 +713,11 @@ static bool veh_in_bounds(const s_bot_vehicle &v)
     return ok;
 }
 
-static bool veh_can_see(const s_bot_view *view, const s_bot_vehicle &vehicle)
+static bool veh_can_see(const s_bot_view *view, const s_bot_vehicle &vehicle, float range = 38.0f)
 {
     real_point3d body = vehicle.pos;
     body.z += 0.6f;
-    return !view || bot_observes_point(*view, body, vehicle.index);
+    return !view || bot_observes_point(*view, body, vehicle.index, range);
 }
 
 static bool veh_choose(long now_tick, int abs, const real_point3d &my_pos, bool carrying, float trip, bool posted,
