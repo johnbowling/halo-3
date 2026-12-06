@@ -68,7 +68,7 @@ HALO3_DISC=/path/to/halo3-disc ./port/build/container/build.sh windows
 You can compile the PC runtime, data converter, renderer, SDK, and any modified `tu/` unit directly with CMake + Ninja + Clang 19+ (no retail disc needed):
 ```bash
 cmake -S port/build -B build-ci -G Ninja \
-  --toolchain port/build/toolchains/x86_64-linux-gnu.cmake \
+  --toolchain "$PWD/port/build/toolchains/x86_64-linux-gnu.cmake" \
   -DHALO3_THINLTO=OFF
 ninja -C build-ci halo3_runtime halo3_data halo3_gpu halo3_sdk
 ```

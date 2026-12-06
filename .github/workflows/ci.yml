@@ -18,7 +18,7 @@ jobs:
     name: Cleanroom & Repo Hygiene
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -64,8 +64,8 @@ jobs:
     name: Server Smoke Tests
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
       - name: Run Halo 3 Online server smoke test
@@ -75,7 +75,7 @@ jobs:
     name: Linux x86_64 Compile Check
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -99,7 +99,7 @@ jobs:
       - name: Configure CMake (Linux x86_64, no retail disc required)
         run: |
           cmake -S port/build -B build-ci -G Ninja \
-            --toolchain port/build/toolchains/x86_64-linux-gnu.cmake \
+            --toolchain "$PWD/port/build/toolchains/x86_64-linux-gnu.cmake" \
             -DHALO3_THINLTO=OFF
 
       - name: Build port runtime, data, renderer, and SDK
