@@ -131,8 +131,13 @@ static bool bot_find_local_cover(const real_point3d &my_pos, const real_point3d 
 static bool bot_should_disengage_for_cover(float cur_shield, bool has_enemy, float enemy_shield, float enemy_dist,
     bool holding_melee_only, bool in_objective_area, bool objective_push, bool recently_hit, int nearby_enemies)
 {
-    if (holding_melee_only)
-        return false;
+    if (holding_melee_only) {
+        // Inside close melee/footsies range, stay in the fight; caught in the open against distant fire with low
+        // shields, duck behind cover to recharge and force an ambush instead of W-keying to death.
+        if (has_enemy && enemy_dist < 4.8f)
+            return false;
+        return cur_shield <= 0.35f && (recently_hit || (has_enemy && enemy_dist >= 4.8f));
+    }
     // Healthy shields: keep fighting.
     if (cur_shield > 0.38f)
         return false;
