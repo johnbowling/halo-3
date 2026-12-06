@@ -1529,9 +1529,9 @@ struct s_bot_view {
     long own_unit;
 };
 
-static bool bot_observes_point(const s_bot_view &view, const real_point3d &point, long object)
+static bool bot_observes_point(const s_bot_view &view, const real_point3d &point, long object, float range = 38.0f)
 {
-    if (vec_dist_sq(view.eye, point) > 38.0f * 38.0f)
+    if (vec_dist_sq(view.eye, point) > range * range)
         return false;
     const float dx = point.x - view.eye.x;
     const float dy = point.y - view.eye.y;
@@ -1928,7 +1928,7 @@ static bool nav_strike_edge(int a, int b)
     if (a < 0 || b < 0 || a == b || a >= g_nav.count || b >= g_nav.count)
         return false;
     // (Not one the player has walked more than once: it works, and what stopped the bot was something else.)
-    const s_bot_train_link *shown = bot_train_find_link(a, b);
+    const s_bot_train_link *shown = g_nav.experimental ? nullptr : bot_train_find_link(a, b);
     if (shown && shown->uses >= 2 && !(shown->flags & _bot_train_link_jumped))
         return false;
     for (int i = 0; i < 12; i++) {
@@ -2973,7 +2973,8 @@ static void bot_train_note_link(int from, int to, bool jumped)
     if (!l)
         return;
     // A way the graph did not have: it does now.
-    if (bot_train_link_for_bots(*l) && !bot_map_has_link(g_nav.nodes[from], to)) {
+    // The shared profile records the route for later matches. It cannot use a player's live trail.
+    if (!g_nav.experimental && bot_train_link_for_bots(*l) && !bot_map_has_link(g_nav.nodes[from], to)) {
         nav_add_edge(from, to);
         if (bot_map_has_link(g_nav.nodes[from], to)) {
             l->flags |= _bot_train_link_added;
@@ -3018,6 +3019,7 @@ static void bot_train_tick(long now_tick)
     if (++g_trainer.ticks >= 30) {
         g_trainer.ticks = 0;
         g_training.seconds++;
+        g_map_memory.dirty = true;
     }
     real_point3d feet = { pos.x, pos.y, pos.z + 0.3f };
     real_vector3d under = { 0.0f, 0.0f, -0.6f };
@@ -3181,6 +3183,14 @@ static void nav_ensure_built(long current_tick, bool experimental, unsigned __in
         bot_map_log_engine_pathfinding();
         // A map the bots have played before: they know it already.
         if (bot_map_memory_begin(experimental)) {
+            if (experimental) {
+                for (long i = 0; i < g_training.link_count; ++i) {
+                    const s_bot_train_link &link = g_training.links[i];
+                    if (bot_train_link_for_bots(link))
+                        nav_add_edge(link.from, link.to);
+                }
+                memcpy(g_map_shadow, g_nav.nodes, sizeof(s_bot_waypoint) * g_nav.count);
+            }
             bot_train_log_links();
             return;
         }
@@ -3310,8 +3320,7 @@ static void nav_ensure_built(long current_tick, bool experimental, unsigned __in
             g_nav.vantage_ready = true;
             // (What the player showed on the graph this one replaces. It may add waypoints: they are grown from
             // and scored in their turn, and this is come back to.)
-            if (!experimental)
-                bot_train_carry_apply();
+            bot_train_carry_apply();
             // A map just learned is written down at once.
             if (!g_map_memory.saved)
                 bot_map_memory_save(current_tick);
@@ -3697,9 +3706,9 @@ static int nav_next_step(int start_node, int goal_node, float height_pref = 0.0f
         }
     }
 
-    if (g_training.link_count > 0 && !g_train_use_valid)
+    const bool trained = !g_nav.experimental && g_training.link_count > 0;
+    if (trained && !g_train_use_valid)
         bot_train_use_rebuild();
-    const bool trained = (g_training.link_count > 0);
     static float dist[BOT_MAX_WAYPOINTS];
     static short parent[BOT_MAX_WAYPOINTS];
     struct s_entry { float d; short node; };
@@ -6174,9 +6183,9 @@ static void bots_shared_tick(long now_tick, s_data_array *players)
     if (!experimental) {
         nav_objects_tick(now_tick);
         nav_tmp_cuts_tick(now_tick);
-        bot_train_tick(now_tick);
         update_live_action_spots(now_tick);
     }
+    bot_train_tick(now_tick);
     update_hazards(now_tick);
     danger_tick(now_tick);
     if (!experimental)
@@ -7314,7 +7323,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             // (What they are riding in does not hide them.)
             long e_ignore = (eu->object.parent_object_index != NONE)
                 ? object_get_ultimate_parent(other->unit_index) : other->unit_index;
-            if (experimental ? !bot_observes_point(view, e_chest, e_ignore)
+            if (experimental ? !bot_observes_point(view, e_chest, e_ignore, sight)
                              : !bot_has_los(my_eye, e_chest, me->unit_index, e_ignore))
                 break;
             in_view = true;
@@ -7842,6 +7851,8 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         float trip = (task.kind == _bot_task_take || task.kind == _bot_task_carry || task.kind == _bot_task_hunt ||
             task.kind == _bot_task_stand) ? vec_dist(my_pos, task.pos)
             : (has_enemy_area ? enemy_area_dist : 0.0f);
+        if (experimental && trip == 0.0f && brain.goal_node >= 0 && brain.goal_node < g_nav.count)
+            trip = vec_dist(my_pos, g_nav.nodes[brain.goal_node].pos);
         bool enemy_near = (best_enemy_unit != 0 && best_enemy_dist < 20.0f) || recently_hit;
         bool posted = (task.kind == _bot_task_guard || task.kind == _bot_task_escort);
         veh_on_foot(now_tick, (int)player_absolute_index, my_pos, carried != 0, enemy_near, trip, posted, observed_view, &task, &board_look);
@@ -9100,12 +9111,14 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 base = atan2f(enemy_area_pos.y - my_pos.y, enemy_area_pos.x - my_pos.x);
             } else {
                 base = brain.yaw + bot_rand_signed() * 1.6f;
-                if (experimental) {
+                if (experimental && brain.hold_node >= 0 && brain.hold_node < g_nav.count) {
                     const s_bot_waypoint &hold = g_nav.nodes[brain.hold_node];
                     if (hold.neighbor_count > 0 && (bot_rand() & 3u) != 0) {
                         const int start = (int)(bot_rand() % hold.neighbor_count);
                         for (int i = 0; i < hold.neighbor_count; i++) {
                             const int node = hold.neighbors[(start + i) % hold.neighbor_count];
+                            if (node < 0 || node >= g_nav.count)
+                                continue;
                             const real_point3d &pos = g_nav.nodes[node].pos;
                             // Watch walkable approaches on this floor, skipping drops and near-vertical links.
                             if (fabsf(pos.z - hold.pos.z) > 1.0f || vec_dist_2d(my_pos, pos) < 1.0f)
@@ -10319,7 +10332,15 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         if (!team_game)
             return true;
         if (experimental) {
-            for (const auto &observation : brain.perception.players) {
+            const int our_side = known_players[player_absolute_index].side;
+            for (int i = 0; i < 16; ++i) {
+                if (i == player_absolute_index)
+                    continue;
+                const auto &ally = known_players[i];
+                if (ally.present && ally.alive && ally.side == our_side &&
+                    vec_dist(ally.pos, target_pt) < 3.2f)
+                    return false;
+                const auto &observation = brain.perception.players[i];
                 const auto *contact = observation.read(now_tick);
                 if (!contact || contact->enemy)
                     continue;
