@@ -107,6 +107,8 @@ static double sv_now_ms(void)
 static bool bot_physics_read(void)
 {
     const biped_definition *def = 0;
+    float trait_speed = 1.0f;
+    float trait_grav = 1.0f;
     s_data_array *players = tls_player_data();
     if (players && players->data) {
         c_data_iterator<player_datum> it;
@@ -119,6 +121,12 @@ static bool bot_physics_read(void)
             if (!obj || obj->definition_index == NONE)
                 continue;
             def = (const biped_definition *)tag_get(0, obj->definition_index);
+            float ts = pl->traits.get_movement_traits()->get_speed();
+            float tg = pl->traits.get_movement_traits()->get_gravity();
+            if (ts >= 0.25f && ts <= 3.0f)
+                trait_speed = ts;
+            if (tg >= 0.25f && tg <= 3.0f)
+                trait_grav = tg;
         }
     }
     if (!def)
@@ -127,18 +135,18 @@ static bool bot_physics_read(void)
     memset(&p, 0, sizeof(p));
     const s_physics_constants *pc = global_physics_constants_get();
     p.gravity = pc ? pc->gravity : 0.0f;
-    p.gravity_scale = def->physics.ground.gravity_scale;
+    p.gravity_scale = def->physics.ground.gravity_scale * trait_grav;
     p.jump_velocity = def->jump_velocity;
     p.stand_height = def->physics.height_standing;
     p.crouch_height = def->physics.height_crouching;
     p.radius = def->physics.radius;
     const s_player_information_definition *info = (global_game_globals && global_game_globals->player_information.address)
         ? (const s_player_information_definition *)global_game_globals->player_information.address : 0;
-    p.run_speed = info ? info->run_forward : 0.0f;
+    p.run_speed = (info ? info->run_forward : 2.25f) * trait_speed;
     float g = p.gravity * ((p.gravity_scale > 0.05f && p.gravity_scale < 5.0f) ? p.gravity_scale : 1.0f);
-    bool sane = (g > 0.5f && g < 40.0f && p.jump_velocity > 0.5f && p.jump_velocity < 20.0f);
+    bool sane = (g > 0.25f && g < 60.0f && p.jump_velocity > 0.5f && p.jump_velocity < 20.0f);
     p.jump_height = sane ? p.jump_velocity * p.jump_velocity / (2.0f * g) : 0.0f;
-    if (p.jump_height < 0.3f || p.jump_height > 2.5f)
+    if (p.jump_height < 0.25f || p.jump_height > 5.0f)
         sane = false;
     if (p.stand_height < 0.3f || p.stand_height > 3.0f)
         p.stand_height = 0.7f;
@@ -146,19 +154,16 @@ static bool bot_physics_read(void)
         p.crouch_height = p.stand_height * 0.7f;
     if (p.radius < 0.05f || p.radius > 1.0f)
         p.radius = 0.2f;
-    if (p.run_speed < 0.8f || p.run_speed > 8.0f)
-        p.run_speed = 2.25f;
+    if (p.run_speed < 0.5f || p.run_speed > 12.0f)
+        p.run_speed = 2.25f * trait_speed;
     p.read = sane;
     if (!sane)
         p.jump_height = 0.7f;
-    // A jump gets the feet up to the jump's height; crouching at the top lifts them by the difference between
-    // standing and crouching height. (Players were seen getting onto ledges 0.80 high in playtest 11: never less.)
     float tuck = p.stand_height - p.crouch_height;
-    p.hop = sane ? clampf(p.jump_height + tuck * 0.8f - 0.08f, 0.6f, 1.6f) : 0.86f;
-    if (p.hop < 0.8f)
+    p.hop = sane ? clampf(p.jump_height + tuck * 0.8f - 0.08f, 0.5f, 3.6f) : 0.86f;
+    if (p.hop < 0.8f && trait_grav <= 1.05f)
         p.hop = 0.8f;
-    // A running jump, level to level: the time in the air at the run speed, with a margin.
-    p.gap = sane ? clampf(p.run_speed * (2.0f * p.jump_velocity / g) * 0.85f, 1.0f, 5.0f) : 2.0f;
+    p.gap = sane ? clampf(p.run_speed * (2.0f * p.jump_velocity / g) * 0.85f, 1.0f, 9.0f) : 2.0f;
     // Drops: survived below the speed that kills on landing; landed easily below a hard landing.
     float v_death = def->death_hard_landing_velocity, v_hard = def->minimum_hard_landing_velocity;
     p.safe_fall = (sane && v_death > 1.0f && v_death < 60.0f) ? clampf(0.8f * v_death * v_death / (2.0f * g), 2.0f, 12.0f) : 4.0f;
@@ -186,6 +191,27 @@ static bool bot_physics_read(void)
             bot_log(line);
     }
     return true;
+}
+
+// Per-player live physics helper reading active `player_datum::traits` (for Infection zombies, Juggernaut,
+// Grifball carriers, low-grav / high-speed custom gametypes).
+static float bot_player_effective_hop(const player_datum *pl)
+{
+    float base_hop = (g_phys.hop > 0.4f) ? g_phys.hop : 0.86f;
+    if (!pl)
+        return base_hop;
+    float tg = pl->traits.get_movement_traits()->get_gravity();
+    if (tg < 0.25f || tg > 3.0f)
+        return base_hop;
+    // If g_phys was read with a different gravity (e.g. survivor vs zombie), scale relative jump height fairly.
+    float base_g = (g_phys.gravity > 0.5f && g_phys.gravity_scale > 0.05f) ? (g_phys.gravity * g_phys.gravity_scale) : 0.0f;
+    if (g_phys.read && base_g > 0.25f && g_phys.jump_velocity > 0.5f) {
+        float g_now = g_phys.gravity * tg;
+        float jh = g_phys.jump_velocity * g_phys.jump_velocity / (2.0f * g_now);
+        float tuck = g_phys.stand_height - g_phys.crouch_height;
+        return clampf(jh + tuck * 0.8f - 0.08f, 0.5f, 3.6f);
+    }
+    return clampf(base_hop / tg, 0.5f, 3.6f);
 }
 
 // How far a running jump carries before coming down `rise` higher (negative: lower) than it left.

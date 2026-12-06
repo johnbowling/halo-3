@@ -1163,6 +1163,7 @@ struct s_bot_brain {
     bool flushed_last_known;
     float last_shield;
     float last_body;
+    long hurt_react_tick;             // reaction delay before turning toward incoming damage direction
     long hurt_turn_until_tick;
     float hurt_yaw;
 
@@ -1312,6 +1313,7 @@ struct s_bot_brain {
     real_point3d cover_pos;
     int cover_node;
     bool has_cover;
+    bool cover_crouch;                // low-wall/crate cover that requires crouching to break LOS
     long cover_check_tick;
     // Holding a position
     bool hold_on_arrival;             // the roaming destination is a spot to hold once reached
@@ -1627,43 +1629,46 @@ static void update_live_action_spots(long now_tick)
         unit_datum *u = (unit_datum *)object_try_and_get_unsafe_and_verify_type(pl->unit_index, _object_mask_unit);
         if (!u)
             continue;
-        // A fight that can be heard: someone shooting, or someone being hit. (Not someone whose shield is merely
-        // still down: that is a player waiting behind a wall, and in a team game it drew the whole team onto them.)
+        // A fight that can be heard: active firearm gunfire (never silent melee swings or hidden vitality drops).
         long abs_index = it.get_index() & 0xFFFF;
-        float vitality = u->object.shield_vitality + u->object.body_vitality;
-        bool being_hit = false;
-        if (abs_index >= 0 && abs_index < 16) {
-            being_hit = (vitality < g_action_last_vitality[abs_index] - 0.02f);
-            g_action_last_vitality[abs_index] = vitality;
+        if (u->unit.primary_trigger > 0.15f) {
+            signed char ws = u->unit.current_weapon_set.weapon_indices[0];
+            long w_idx = (ws >= 0 && ws < 4) ? u->unit.weapon_object_indices[ws] : NONE;
+            if (w_idx != NONE && !weapon_is_melee_only(w_idx))
+                record_action_spot(u->object.position, now_tick, abs_index);
         }
-        if (u->unit.primary_trigger > 0.15f || being_hit)
-            record_action_spot(u->object.position, now_tick, abs_index);
     }
 }
 
 // `been_there`: a place the bot has already gone to look at and found nothing to shoot (0: none). Fights heard from
-// around there are left alone.
+// around there are left alone. Occluded gunfire is attenuated by walls and resolved to room-level bearing.
 static bool find_nearest_action_spot(const real_point3d &my_pos, long my_abs, long now_tick, float max_dist,
     const real_point3d *been_there, real_point3d *out_pos)
 {
     float best_score = 1e30f;
     bool found = false;
+    real_point3d ear = { my_pos.x, my_pos.y, my_pos.z + 0.55f };
     for (int i = 0; i < BOT_MAX_ACTION_SPOTS; i++) {
         long age = now_tick - g_action_spots[i].tick;
         if (g_action_spots[i].tick <= 0 || age < 0 || age > 180) // 6s decay
             continue;
         if (g_action_spots[i].source_player_abs == my_abs)
             continue;
-        float d = vec_dist(my_pos, g_action_spots[i].pos);
+        const real_point3d &sp = g_action_spots[i].pos;
+        float d = vec_dist(my_pos, sp);
         if (d < 2.2f || d > max_dist)
             continue;
-        if (been_there && vec_dist_sq(*been_there, g_action_spots[i].pos) < 9.0f * 9.0f)
+        if (been_there && vec_dist_sq(*been_there, sp) < 9.0f * 9.0f)
             continue;
-        // Prefer fresher and closer fights!
-        float score = d + (float)age * 0.08f;
+        // Fair acoustic attenuation: gunfire behind solid walls carries ~58% as far and carries slight room uncertainty.
+        real_vector3d to_s = { sp.x - ear.x, sp.y - ear.y, (sp.z + 0.5f) - ear.z };
+        bool occluded = bot_ray_static(ear, to_s, 0);
+        if (occluded && d > max_dist * 0.58f)
+            continue;
+        float score = d * (occluded ? 1.25f : 1.0f) + (float)age * 0.08f;
         if (score < best_score) {
             best_score = score;
-            *out_pos = g_action_spots[i].pos;
+            *out_pos = sp;
             found = true;
         }
     }
@@ -4204,17 +4209,19 @@ static int nav_next_step(int start_node, int goal_node, float height_pref = 0.0f
             if (nd < dist[nb]) {
                 dist[nb] = nd;
                 parent[nb] = (short)cur;
-                // Push.
-                int slot = heap_count++;
-                while (slot > 0) {
-                    int up = (slot - 1) / 2;
-                    if (heap[up].d <= nd)
-                        break;
-                    heap[slot] = heap[up];
-                    slot = up;
+                // Guard Dijkstra heap capacity so dense graphs can never overrun static storage!
+                if (heap_count < BOT_MAX_WAYPOINTS * BOT_MAX_NEIGHBORS) {
+                    int slot = heap_count++;
+                    while (slot > 0) {
+                        int up = (slot - 1) / 2;
+                        if (heap[up].d <= nd)
+                            break;
+                        heap[slot] = heap[up];
+                        slot = up;
+                    }
+                    heap[slot].d = nd;
+                    heap[slot].node = (short)nb;
                 }
-                heap[slot].d = nd;
-                heap[slot].node = (short)nb;
             }
         }
     }
@@ -6269,19 +6276,30 @@ static void update_hazards(long now_tick)
     }
 }
 
-// The explosive this bot most needs to get away from, if any.
-static const s_bot_hazard *find_threatening_hazard(const real_point3d &my_pos)
+// The explosive this bot most needs to get away from, if fairly perceived via FOV+LOS or short-range bounce/hiss audio.
+// Never telepathically dodges silent grenades thrown behind the bot's back or through solid walls!
+static const s_bot_hazard *find_threatening_hazard(const real_point3d &my_pos, const real_point3d &my_eye, float my_yaw)
 {
     const s_bot_hazard *worst = 0;
     float worst_margin = 0.0f;
     for (int i = 0; i < g_hazard_count; i++) {
-        if (fabsf(g_hazards[i].pos.z - my_pos.z) > 1.6f)
+        const s_bot_hazard &h = g_hazards[i];
+        if (fabsf(h.pos.z - my_pos.z) > 1.6f)
             continue;
-        float margin = g_hazards[i].radius - vec_dist_2d(my_pos, g_hazards[i].pos);
-        if (margin > worst_margin) {
-            worst_margin = margin;
-            worst = &g_hazards[i];
-        }
+        float d2d = vec_dist_2d(my_pos, h.pos);
+        float margin = h.radius - d2d;
+        if (margin <= worst_margin)
+            continue;
+        real_vector3d to_h = { h.pos.x - my_eye.x, h.pos.y - my_eye.y, (h.pos.z + 0.12f) - my_eye.z };
+        bool clear_los = (d2d < 0.6f) || !bot_ray_static(my_eye, to_h, 0);
+        float hyaw = atan2f(h.pos.y - my_pos.y, h.pos.x - my_pos.x);
+        bool in_fov = (fabsf(angle_diff(my_yaw, hyaw)) <= 1.32f); // ~±75 deg forward cone
+        // Fair perception: saw it in FOV+LOS, OR heard loud bounce/hiss right nearby in open room (<= 4.5 wu) or doorway lip (<= 2.2 wu).
+        bool perceived = (clear_los && (in_fov || d2d <= 4.5f)) || (d2d <= 2.2f);
+        if (!perceived)
+            continue;
+        worst_margin = margin;
+        worst = &h;
     }
     return worst;
 }
@@ -7932,21 +7950,22 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                     ? (object_datum *)object_try_and_get_unsafe_and_verify_type(attacker->unit_index, _object_mask_unit)
                     : 0;
                 if (au) {
-                    brain.hurt_yaw = wrap_yaw(atan2f(au->position.y - my_pos.y, au->position.x - my_pos.x));
-                    brain.hurt_turn_until_tick = now_tick + 28;
-                    brain.threat_pos = au->position;
-                    if (brain.target_player_index == NONE) {
-                        // Shot by someone out of view: go by where the shots came from.
-                        brain.last_known_enemy_pos = au->position;
-                        brain.chase_pos = au->position;
-                        brain.chase_stage = 0;
-                        brain.has_last_known_enemy = true;
-                        brain.flushed_last_known = false;
-                        brain.flush_decided = false;
-                        brain.last_known_enemy_weak = false;
-                        brain.target_lost_tick = now_tick;
-                        brain.chase_until_tick = now_tick + 150;
-                    }
+                    // Fair directional damage indicator (matching Halo 3's HUD red wedge): approximate bearing with
+                    // angular jitter + brief human reaction delay; NEVER snaps exact hidden 3D coordinates through
+                    // walls or across the map into last_known_enemy_pos / chase_pos!
+                    float raw_yaw = atan2f(au->position.y - my_pos.y, au->position.x - my_pos.x);
+                    float jitter = bot_rand_signed() * (0.26f + 0.12f * (float)(3 - brain.skill_tier));
+                    brain.hurt_yaw = wrap_yaw(raw_yaw + jitter);
+                    long react = 2 + skill.reaction_ticks / 2;
+                    brain.hurt_react_tick = now_tick + react;
+                    brain.hurt_turn_until_tick = now_tick + react + 28;
+                    // Synthetic directional threat probe clamped at nearest wall along hurt_yaw (8..12 wu) for cover geometry.
+                    real_vector3d dir_ray = { cosf(brain.hurt_yaw) * 11.0f, sinf(brain.hurt_yaw) * 11.0f, 0.0f };
+                    float wt = 1.0f;
+                    float probe_d = bot_ray_static(my_eye, dir_ray, &wt) ? clampf(wt * 11.0f, 2.5f, 11.0f) : 11.0f;
+                    brain.threat_pos.x = my_pos.x + cosf(brain.hurt_yaw) * probe_d;
+                    brain.threat_pos.y = my_pos.y + sinf(brain.hurt_yaw) * probe_d;
+                    brain.threat_pos.z = my_pos.z;
                 }
             }
         }
@@ -7967,8 +7986,10 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     unit_datum *cur_target_unit = 0;
     float cur_target_dist = 1e30f;
     int enemies_visible_count = 0;
-    // Rough whereabouts of the closest living enemy, seen or not. Only ever used to choose which part of the map
-    // to roam toward when nothing is happening; aiming and shooting still need the enemy in view.
+    real_point3d vis_enemy_pos[3];
+    int vis_enemy_cnt = 0;
+    // Fairly perceived enemy activity area (built strictly from sight, memory, legal radar, shared team sightings,
+    // or heard gunfire — NEVER omniscient live positions of unseen enemies!).
     bool has_enemy_area = false;
     real_point3d enemy_area_pos = my_pos;
     float enemy_area_dist = 1e30f;
@@ -8017,11 +8038,6 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
 
         if (!is_enemy_player(me, other, team_game))
             continue; // a teammate's fight is heard like any other (the action spots below)
-        if (dist < enemy_area_dist) {
-            enemy_area_dist = dist;
-            enemy_area_pos = epos;
-            has_enemy_area = true;
-        }
         // What the motion tracker shows of them, on the ticks the bot glances at it.
         real_point3d dot = epos;
         bool on_tracker = (radar_read && bot_radar_shows(other->unit_index, my_pos, radar_range, radar_always, &dot));
@@ -8128,6 +8144,8 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 score *= 0.55f;
         }
         enemies_visible_count++;
+        if (vis_enemy_cnt < 3)
+            vis_enemy_pos[vis_enemy_cnt++] = epos;
         if (is_current) {
             cur_target_unit_index = other->unit_index;
             cur_target_unit = eu;
@@ -8242,6 +8260,51 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     }
     if (best_enemy_unit)
         brain.radar_giveups = 0;
+
+    // Synthesize 100% fair `has_enemy_area` / `enemy_area_pos` from legal perception only (used for gaze glances,
+    // vehicle patrol/gunner look, and patrol bias — zero omniscient unseen-enemy leaks!).
+    {
+        if (best_enemy_unit) {
+            real_point3d bp = best_enemy_unit->object.position;
+            if (best_enemy_unit->object.parent_object_index != NONE)
+                object_get_origin(best_enemy_unit_index, &bp);
+            has_enemy_area = true;
+            enemy_area_pos = bp;
+            enemy_area_dist = vec_dist(my_pos, bp);
+        } else if (brain.has_last_known_enemy && now_tick - brain.target_lost_tick <= 300) {
+            has_enemy_area = true;
+            enemy_area_pos = brain.last_known_enemy_pos;
+            enemy_area_dist = vec_dist(my_pos, enemy_area_pos);
+        } else if (brain.radar_player != NONE && now_tick - brain.radar_seen_tick <= 90) {
+            has_enemy_area = true;
+            enemy_area_pos = brain.radar_pos;
+            enemy_area_dist = vec_dist(my_pos, enemy_area_pos);
+        } else {
+            // Check fair teammate callouts (g_plan_seen <= 300 ticks old) first, then heard gunfire!
+            int slot_ea = plan_side_slot(g_obj_players[player_absolute_index & 15].side);
+            if (slot_ea >= 0) {
+                for (int e = 0; e < 16; e++) {
+                    const s_plan_sighting &s = g_plan_seen[slot_ea][e];
+                    if (s.tick <= 0 || now_tick < s.tick || now_tick - s.tick > 300 || !plan_player_alive(e))
+                        continue;
+                    float de = vec_dist(my_pos, s.pos);
+                    if (de < enemy_area_dist) {
+                        enemy_area_dist = de;
+                        enemy_area_pos = s.pos;
+                        has_enemy_area = true;
+                    }
+                }
+            }
+            if (!has_enemy_area) {
+                real_point3d heard_ea;
+                if (find_nearest_action_spot(my_pos, player_absolute_index, now_tick, 32.0f, 0, &heard_ea)) {
+                    has_enemy_area = true;
+                    enemy_area_pos = heard_ea;
+                    enemy_area_dist = vec_dist(my_pos, heard_ea);
+                }
+            }
+        }
+    }
 
     // Committed to a target for the first two seconds: only losing sight of them changes it.
     if (cur_target_unit && best_enemy_handle != brain.target_player_index &&
@@ -8604,8 +8667,17 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             const real_point3d *keep_near = (objective_focus && (task_goto || task_inside)) ? &task.pos : 0;
             real_point3d cover_pos = my_pos;
             int cover_node = -1;
-            bool got_cover = bot_find_local_cover(my_pos, brain.threat_pos, me->unit_index, keep_near, &cover_pos);
+            bool need_crouch = false;
+            real_point3d extra_t[2];
+            int extra_n = 0;
+            for (int vi = 0; vi < vis_enemy_cnt && extra_n < 2; vi++) {
+                if (vec_dist_sq(vis_enemy_pos[vi], brain.threat_pos) > 2.25f)
+                    extra_t[extra_n++] = vis_enemy_pos[vi];
+            }
+            bool got_cover = bot_find_local_cover(my_pos, brain.threat_pos, me->unit_index, keep_near, &cover_pos,
+                extra_t, extra_n, &need_crouch);
             if (!got_cover) {
+                need_crouch = false;
                 int from_node = nav_find_nearest_reachable(my_pos, me->unit_index, &brain, now_tick);
                 got_cover = find_cover_position(my_pos, brain.threat_pos, from_node, -1, &cover_pos, &cover_node, 0,
                     keep_near);
@@ -8618,6 +8690,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 brain.cover_pos = cover_pos;
                 brain.cover_node = cover_node;
                 brain.has_cover = true;
+                brain.cover_crouch = need_crouch;
                 brain.cover_check_tick = now_tick + 15;
                 brain.route_tick = 0;
                 brain.hold_until_tick = 0;
@@ -8729,17 +8802,29 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                         brain.cover_tried[brain.cover_repicks & 3] = (short)(brain.cover_node + 1);
                     const real_point3d *keep_near = (objective_focus && (task_goto || task_inside)) ? &task.pos : 0;
                     bool repicked = false;
+                    bool repick_crouch = false;
                     if (++brain.cover_repicks <= 4) {
-                        if (!exposed)
-                            repicked = bot_find_local_cover(my_pos, brain.threat_pos, me->unit_index, keep_near, &cover_pos);
-                        if (!repicked)
+                        if (!exposed) {
+                            real_point3d extra_t[2];
+                            int extra_n = 0;
+                            for (int vi = 0; vi < vis_enemy_cnt && extra_n < 2; vi++) {
+                                if (vec_dist_sq(vis_enemy_pos[vi], brain.threat_pos) > 2.25f)
+                                    extra_t[extra_n++] = vis_enemy_pos[vi];
+                            }
+                            repicked = bot_find_local_cover(my_pos, brain.threat_pos, me->unit_index, keep_near,
+                                &cover_pos, extra_t, extra_n, &repick_crouch);
+                        }
+                        if (!repicked) {
+                            repick_crouch = false;
                             repicked = find_cover_position(my_pos, brain.threat_pos, from_node, exposed ? brain.cover_node : -1,
                                 &cover_pos, &cover_node, brain.cover_tried, keep_near);
+                        }
                     }
                     if (repicked) {
                         brain.cover_pos = cover_pos;
                         brain.cover_node = cover_node;
                         brain.has_cover = true;
+                        brain.cover_crouch = repick_crouch;
                         brain.route_tick = 0;
                     } else {
                         // Nowhere left to hide: stand and fight.
@@ -10196,7 +10281,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             desired_yaw = wrap_yaw(atan2f(dy, dx));
             desired_pitch = clampf(atan2f(dz, hdist > 0.1f ? hdist : 0.1f) + last_known_dist * 0.032f, -1.1f, 1.1f);
         }
-    } else if (now_tick < brain.hurt_turn_until_tick && !running_to_cover) {
+    } else if (now_tick >= brain.hurt_react_tick && now_tick < brain.hurt_turn_until_tick && !running_to_cover) {
         desired_yaw = brain.hurt_yaw;
         desired_pitch = 0.0f;
     } else if (brain.stuck_escape_ticks > 0) {
@@ -10472,7 +10557,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     // A grenade landing next to the bot comes before everything else: once the bot has had a moment to notice it,
     // it runs (and jumps) clear, whatever else it was doing. It can keep aiming and shooting while it does.
     const s_bot_hazard *hazard = (in_vehicle || bot_ab_off(player_absolute_index, _bot_ab_dodge))
-        ? 0 : find_threatening_hazard(my_pos);
+        ? 0 : find_threatening_hazard(my_pos, my_eye, brain.yaw);
     bool dodging = false;
     if (hazard) {
         if (brain.hazard_object != hazard->object_index) {
@@ -10905,17 +10990,24 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             brain.stuck_last_tick = now_tick;
             brain.stuck_last_pos = my_pos;
             float escape_drop = (brain.stuck_streak >= 3) ? 8.0f : (brain.stuck_streak == 2) ? 3.4f : 1.6f;
-            // The waypoint it was making for is right over or under it (the graph's way there is not one from
-            // here), or it has got stuck making for it before: it is left out of this bot's routes for a while.
+            // Immediately back off tight g_surf funnel cuts when corner-whiskers, scrapes, or edge-stops caused the stall,
+            // and mark repeatedly edge-blocked steps unreachable on the first stall so bots never loop 3-10x!
+            if (dbg[1] >= 6 || dbg[3] >= 6 || dbg[6] >= 8) {
+                brain.surf_short_until = now_tick + 150;
+                brain.surf_on = false;
+                brain.route_tick = 0;
+            }
             {
                 int step = brain.route_step_node;
                 if (step >= 0 && step < g_nav.count) {
                     const real_point3d &sp = g_nav.nodes[step].pos;
                     bool other_floor = (vec_dist_2d(my_pos, sp) < 2.5f && fabsf(sp.z - my_pos.z) >= 1.0f);
+                    bool edge_blocked = (dbg[3] >= 12);
                     bool again = (step == brain.stuck_last_step && now_tick - brain.stuck_last_step_tick < 450);
-                    if ((other_floor || again) && !bot_ab_off(player_absolute_index, _bot_ab_plan)) {
+                    if ((other_floor || edge_blocked || again) && !bot_ab_off(player_absolute_index, _bot_ab_plan)) {
                         bot_unreach_note(brain, step, now_tick);
-                        tele_event(now_tick, player_absolute_index, "unreach", step, other_floor ? 1 : 2);
+                        brain.route_tick = 0;
+                        tele_event(now_tick, player_absolute_index, "unreach", step, other_floor ? 1 : (edge_blocked ? 3 : 2));
                     }
                 }
                 brain.stuck_last_step = step;
@@ -11105,14 +11197,12 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             // The same goes for something up to jump height across a leg of a route (a railing, a platform lip):
             // the graph only has that leg because it can be jumped.
             bool ledge = false;
+            float my_hop = bot_player_effective_hop(me);
             if (hit_chest && t_chest < 0.70f && can_jump_now) {
-                // Clear above it for a foot's length past its front edge is room to land on it. (It need not be
-                // clear for a whole stride: the first of two steps up has the second right behind it.)
                 float t_top = 1.0f;
                 if (nav_target.z > my_pos.z + 0.45f && now_tick >= brain.ledge_retry_tick) {
-                    real_point3d head = { my_pos.x, my_pos.y, my_pos.z + 1.05f };
+                    real_point3d head = { my_pos.x, my_pos.y, my_pos.z + clampf(my_hop + 0.19f, 0.90f, 2.4f) };
                     ledge = !bot_ray_solid(head, fwd_ray, me->unit_index, &t_top) || t_top > t_chest + 0.30f;
-                    // One go at it. If that does not get the bot up, it is not a ledge: leave it for a while.
                     if (ledge) {
                         if (now_tick - brain.ledge_try_tick < 90 && my_pos.z < brain.ledge_try_z + 0.3f)
                             brain.ledge_retry_tick = now_tick + 240;
@@ -11121,7 +11211,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                         ledge = (now_tick >= brain.ledge_retry_tick);
                     }
                 } else if (brain.route_step_node >= 0) {
-                    real_point3d over = { my_pos.x, my_pos.y, my_pos.z + 0.90f };
+                    real_point3d over = { my_pos.x, my_pos.y, my_pos.z + clampf(my_hop + 0.04f, 0.80f, 2.2f) };
                     ledge = !bot_ray_solid(over, fwd_ray, me->unit_index, 0);
                 }
             }
@@ -11189,6 +11279,12 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 move_left = sinf(rel);
                 if (brain.dbg_whisker < 250)
                     brain.dbg_whisker++;
+                // If a tight g_surf funnel line is repeatedly snagging a corner/pillar lip, immediately yield back
+                // to the safe waypoint centerline instead of grinding against the corner for a full second!
+                if (brain.surf_on && brain.dbg_whisker >= 5) {
+                    brain.surf_short_until = now_tick + 90;
+                    brain.surf_on = false;
+                }
                 // Turn look gently toward the clear path too so the bot rounds corners naturally (not while its
                 // eyes are on an enemy).
                 if (!best_enemy_unit) {
@@ -11207,6 +11303,95 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                     move_left = clampf(move_left + 0.55f, -1.0f, 1.0f);
                 if (hl != hr && brain.dbg_scrape < 250)
                     brain.dbg_scrape++;
+
+                // ---- Local Teammate Separation, Doorway Yielding & Dynamic Vehicle/Crate Avoidance ----
+                // Eliminates tight doorway/bridge/lift body-blocking (especially around human teammates) and steers
+                // cleanly around parked vehicles & Forge crates even while following a static g_surf funnel line.
+                {
+                    float sep_x = 0.0f, sep_y = 0.0f;
+                    int my_side_sep = g_obj_players[player_absolute_index & 15].side;
+                    for (int p = 0; p < 16; p++) {
+                        if (p == player_absolute_index)
+                            continue;
+                        const s_obj_player &o = g_obj_players[p];
+                        if (!o.present || !o.alive || (team_game && o.side != my_side_sep))
+                            continue;
+                        if (fabsf(o.pos.z - my_pos.z) > 1.15f)
+                            continue;
+                        float dx = my_pos.x - o.pos.x, dy = my_pos.y - o.pos.y;
+                        float d2 = dx * dx + dy * dy;
+                        float rad = o.bot ? 1.45f : 1.75f; // extra generous doorway clearance for human teammates!
+                        if (d2 >= rad * rad || d2 < 0.0004f)
+                            continue;
+                        float d = sqrtf(d2);
+                        float nx = dx / d, ny = dy / d;
+                        float strength = (rad - d) / rad;
+                        // Head-on in a doorway/corridor: add consistent right-hand yielding pass so two bots slide
+                        // cleanly past each other instead of deadlocking head-to-head!
+                        float ahead_dot = (-nx * dir_x - ny * dir_y);
+                        if (ahead_dot > 0.30f) {
+                            // Right-hand pass vector relative to our travel direction (+dir_y, -dir_x)
+                            float pass_sign = (o.bot && player_absolute_index > p) ? 1.0f : 1.0f;
+                            float rx = dir_y * pass_sign, ry = -dir_x * pass_sign;
+                            sep_x += (nx * 0.65f + rx * 0.95f) * strength * (o.bot ? 0.95f : 1.25f);
+                            sep_y += (ny * 0.65f + ry * 0.95f) * strength * (o.bot ? 0.95f : 1.25f);
+                        } else {
+                            sep_x += nx * strength * 0.55f;
+                            sep_y += ny * strength * 0.55f;
+                        }
+                    }
+                    // Dynamic parked vehicles & solid crates on our floor (g_surf is static geometry only!).
+                    s_data_array *objs_av = tls_object_header_data();
+                    if (objs_av && objs_av->data) {
+                        long olimit = objs_av->first_unallocated;
+                        if (olimit > 1024) olimit = 1024;
+                        for (long oi = 0; oi < olimit; oi++) {
+                            const s_object_header *oh = (const s_object_header *)((const unsigned char *)objs_av->data + oi * objs_av->size);
+                            if (!oh || oh->identifier == 0 || !oh->datum)
+                                continue;
+                            if (oh->object_type != _object_type_vehicle && oh->object_type != _object_type_crate)
+                                continue;
+                            const object_datum *od = (const object_datum *)oh->datum;
+                            if (od->parent_object_index != NONE || fabsf(od->position.z - my_pos.z) > 1.4f)
+                                continue;
+                            float orad = clampf(od->bounding_radius, 0.45f, 3.2f) + 0.85f;
+                            float dx = my_pos.x - od->position.x, dy = my_pos.y - od->position.y;
+                            float d2 = dx * dx + dy * dy;
+                            if (d2 >= orad * orad || d2 < 0.01f)
+                                continue;
+                            // Don't repel away from a vehicle we are intentionally trying to board!
+                            long oh_idx = ((long)(unsigned short)oh->identifier << 16) | (oi & 0xFFFF);
+                            if (task.kind == _bot_task_board && task.object_index == oh_idx)
+                                continue;
+                            float d = sqrtf(d2);
+                            float nx = dx / d, ny = dy / d;
+                            float ahead_dot = (-nx * dir_x - ny * dir_y);
+                            if (ahead_dot > 0.15f) {
+                                float str = (orad - d) / orad;
+                                float cross = dir_x * ny - dir_y * nx;
+                                float tside = (cross >= 0.0f) ? 1.0f : -1.0f;
+                                sep_x += (nx * 0.5f - dir_y * tside * 0.9f) * str * 1.1f;
+                                sep_y += (ny * 0.5f + dir_x * tside * 0.9f) * str * 1.1f;
+                            }
+                        }
+                    }
+                    float sep_len = sqrtf(sep_x * sep_x + sep_y * sep_y);
+                    if (sep_len > 0.08f) {
+                        float blend_x = dir_x + clampf(sep_x, -1.1f, 1.1f);
+                        float blend_y = dir_y + clampf(sep_y, -1.1f, 1.1f);
+                        float blen = sqrtf(blend_x * blend_x + blend_y * blend_y);
+                        if (blen > 0.05f) {
+                            float sep_yaw = atan2f(blend_y, blend_x);
+                            // Never let separation steer a bot off a Construct ledge or Narrows bridge!
+                            if (ground_toward(sep_yaw, 0.95f, 2.2f)) {
+                                float rel = angle_diff(brain.yaw, sep_yaw);
+                                move_fwd = cosf(rel);
+                                move_left = sinf(rel);
+                                move_yaw = sep_yaw;
+                            }
+                        }
+                    }
+                }
 
                 // Cliff/pit guard: verify solid floor (structure OR Forge platform) exists ahead!
                 // (A leg of the route that goes down a drop is meant: the graph only has drops a player lands
@@ -11547,6 +11732,9 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     }
     if (now_tick < brain.gandhi_crouch_until_tick && !best_enemy_unit && !in_vehicle)
         flags |= (1UL << 0); // crouch held in the air to clear a ledge
+    if (retreating && brain.has_cover && brain.cover_crouch && !in_vehicle &&
+        vec_dist_2d(my_pos, brain.cover_pos) < 1.35f)
+        flags |= (1UL << 0); // crouch behind low-wall / crate cover while recharging shields!
     if (bot_tele_on()) {
         int slot = (int)(now_tick % 26);
         float cy = cosf(brain.yaw), sy = sinf(brain.yaw);
@@ -12193,7 +12381,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 on_ground, in_vehicle, enemy_close_j, recently_hit, &juggle_jump, &juggle_drop);
             if (juggle_jump) {
                 do_jump(_bot_jump_evade, 15);
-                if ((flags & 1UL) == 0)
+                if ((flags & (1UL << 1)) == 0)
                     brain.juggle_drop_tick = 0; // jump was rejected by cliff safety: cancel drop!
             }
             if (juggle_drop)

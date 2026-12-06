@@ -16,7 +16,7 @@
 #define NAV_OBJ_MAX 12
 #define NAV_OBJ_NODES 200
 #define NAV_OBJ_COVERED 64
-#define NAV_OBJ_CUTS 160
+#define NAV_OBJ_CUTS 512
 static const unsigned char k_nav_kind_on_object = 7;
 static const short k_nav_free_object_slot = -7; // (sight of a dead waypoint left by an object: free to use again)
 
@@ -44,12 +44,13 @@ static void nav_obj_cut(s_nav_object &o, int a, int b)
 {
     if (!bot_map_has_link(g_nav.nodes[a], b))
         return;
+    // Never delete an edge unless we have room to record and restore it in nav_obj_undo!
+    if (o.cut_count >= NAV_OBJ_CUTS)
+        return;
     nav_remove_edge(a, b);
-    if (o.cut_count < NAV_OBJ_CUTS) {
-        o.cut_from[o.cut_count] = (short)a;
-        o.cut_to[o.cut_count] = (short)b;
-        o.cut_count++;
-    }
+    o.cut_from[o.cut_count] = (short)a;
+    o.cut_to[o.cut_count] = (short)b;
+    o.cut_count++;
 }
 
 // Something over this spot at head height or below (it is under a hull, or inside one).

@@ -85,8 +85,8 @@ static bool bot_line_out_of_bounds(const real_point3d &a, const real_point3d &b,
     float len = sqrtf(dx * dx + dy * dy + dz * dz);
     float reach = vehicle ? k_bot_barrier_reach_vehicle : k_bot_barrier_reach_foot;
     int steps = (int)(len / reach) + 1;
-    if (steps > 24)
-        steps = 24;
+    if (steps > 128)
+        steps = 128;
     for (int i = 0; i <= steps; i++) {
         float f = (float)i / (float)steps;
         real_point3d p = { a.x + dx * f, a.y + dy * f, a.z + dz * f };
