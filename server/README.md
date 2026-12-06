@@ -42,6 +42,15 @@ a game completed and the EXP for winning at the end) and reads them back to show
 `DATA_DIR/stats.json`, one entry per account: back it up with `accounts.json`. Guests and the host's bots keep nothing.
 Skill (the 1-50 number) is not worked out yet: Live did that itself, so everyone stays at 1.
 
+## Careers (kills, medals, weapons, recent games)
+
+At the end of a game its host uploads the whole carnage report to `/upload_server/stats.ashx` on the title storage
+port, as it once did to Bungie.net. The server reads each player's kills, deaths, assists, medals and kills per weapon
+from it and adds them to their career, kept in `DATA_DIR/careers.json` with the last 10 games: back it up with
+`accounts.json`. A report counts once, only for players with an account here, only when it comes from the address a
+player in it signed in from, and only when the server saw those players in a session together. The website's service
+record shows it (`career` in `/web/v1/players/<gamertag>`).
+
 ## Friends and game invites
 
 Players add each other from the Guide's Friends page (by gamertag) or from a player's menu in a lobby; the other

@@ -22,14 +22,20 @@ typedef struct port_bot_stats {
     long playlist_skill, playlist_played, playlist_completed, playlist_won;
 } port_bot_stats;
 
-// Asks the server (on the Live worker, never waiting) for these bots' numbers, and those in the playlist whose skill is
-// kept in the Live view playlist_view (0: none, a Custom Games lobby). Bots asked about lately are not asked again.
+// Asks the server (on the Live worker, never waiting) for these bots' numbers, those in the playlist whose skill is
+// kept in the Live view playlist_view (0: none, a Custom Games lobby), and their TrueSkill rating in that playlist, kept
+// in rating_view (0xFFFF00xx ranked, 0xFFFE00xx social; 0: none). Bots asked about lately are not asked again.
 // Nothing happens when this machine is not signed in to Live.
-PORT_MS_ABI void port_bot_profiles_request(const unsigned long long *xuids, unsigned int count, unsigned int playlist_view);
+PORT_MS_ABI void port_bot_profiles_request(const unsigned long long *xuids, unsigned int count, unsigned int playlist_view,
+    unsigned int rating_view);
 
 // What is known of one bot: 1 and *out filled in (each part's *_valid says whether it is the server's), or 0 when the
 // bot has never been asked about.
 PORT_MS_ABI int port_bot_profiles_get(unsigned long long xuid, unsigned int playlist_view, port_bot_stats *out);
+
+// One bot's TrueSkill rating in the playlist rated in rating_view, as the server worked it out from the bot's matches:
+// 1 with *mu and *sigma, or 0 when the server has none for it there (a new player's then, mu 3 and sigma 1).
+PORT_MS_ABI int port_bot_profiles_get_rating(unsigned long long xuid, unsigned int rating_view, double *mu, double *sigma);
 
 #ifdef __cplusplus
 }

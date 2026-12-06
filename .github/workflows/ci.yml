@@ -1,0 +1,138 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: Cleanroom & Repo Hygiene
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check changed files for retail assets, large binaries, and guard style
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            base="${{ github.event.before }}"
+            if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+              base=$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)
+            fi
+          fi
+
+          mapfile -t changed < <(git diff --name-only --diff-filter=ACMR "$base" HEAD)
+          echo "Checking ${#changed[@]} changed file(s)..."
+
+          failed=0
+          for f in "${changed[@]}"; do
+            [ -f "$f" ] || continue
+            lower="${f,,}"
+            if [[ "$lower" =~ \.(iso|xex|map|pe|pack|xbe|bik|xma)$ ]]; then
+              echo "::error file=$f::Forbidden retail/binary asset extension: $f"
+              failed=1
+            fi
+            size=$(stat -c%s "$f")
+            if [ "$size" -gt 5242880 ]; then
+              echo "::error file=$f::File exceeds 5 MB limit ($size bytes): $f"
+              failed=1
+            fi
+            if [[ "$f" == tu/*.cpp ]]; then
+              if git diff -U0 "$base" HEAD -- "$f" | grep -E '^\+.*#\s*(if\s+defined\s*\(\s*HALO3_64BIT\s*\)|ifdef\s+HALO3_64BIT)' >/dev/null; then
+                echo "::warning file=$f::Prefer #if !defined(_XBOX) || defined(__clang__) for PC-port guards in tu/ unless genuinely 64-bit-only."
+              fi
+            fi
+          done
+
+          exit "$failed"
+
+  server-smoke:
+    name: Server Smoke Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Run Halo 3 Online server smoke test
+        run: node server/test/smoke.js
+
+  linux-compile:
+    name: Linux x86_64 Compile Check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install build dependencies (Clang 19+, CMake, Ninja, FreeType)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build libfreetype6-dev libx11-dev libdbus-1-dev
+          if apt-cache show clang-20 >/dev/null 2>&1; then
+            ver=20
+          else
+            ver=19
+          fi
+          sudo apt-get install -y --no-install-recommends "clang-${ver}"
+          sudo ln -sf "/usr/bin/clang-${ver}" /usr/local/bin/clang
+          sudo ln -sf "/usr/bin/clang++-${ver}" /usr/local/bin/clang++
+          clang --version
+
+      - name: Configure CMake (Linux x86_64, no retail disc required)
+        run: |
+          cmake -S port/build -B build-ci -G Ninja \
+            --toolchain "$PWD/port/build/toolchains/x86_64-linux-gnu.cmake" \
+            -DHALO3_THINLTO=OFF
+
+      - name: Build port runtime, data, renderer, and SDK
+        run: ninja -C build-ci halo3_runtime halo3_data halo3_gpu halo3_sdk
+
+      - name: Compile modified tu/ units
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            base="${{ github.event.before }}"
+            if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+              exit 0
+            fi
+          fi
+
+          mapfile -t changed_tus < <(git diff --name-only --diff-filter=ACMR "$base" HEAD -- 'tu/*.cpp')
+          if [ "${#changed_tus[@]}" -eq 0 ]; then
+            echo "No tu/*.cpp files changed."
+            exit 0
+          fi
+
+          targets=()
+          for tu in "${changed_tus[@]}"; do
+            obj=$(grep -E "^build CMakeFiles/halo3_game\.dir/.*${tu}\.obj:" build-ci/build.ninja | head -n1 | sed -E 's/^build ([^:]+):.*/\1/')
+            if [ -n "$obj" ]; then
+              targets+=("$obj")
+            fi
+          done
+
+          if [ "${#targets[@]}" -gt 0 ]; then
+            echo "Compiling ${#targets[@]} modified tu/ unit(s)..."
+            ninja -C build-ci "${targets[@]}"
+          fi

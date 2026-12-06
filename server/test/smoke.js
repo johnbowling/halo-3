@@ -18,7 +18,7 @@ fs.mkdirSync(path.join(storageDir, 'default_hoppers', '00109'), { recursive: tru
 fs.writeFileSync(path.join(storageDir, 'default_hoppers', '00109', 'game_set_006.bin'), 'GSET');
 
 const start = () => spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-    env: { ...process.env, API_PORT: API, RELAY_PORT: RELAY, STORAGE_PORT: STORAGE, DATA_DIR: path.join(dir, 'data'),
+    env: { ...process.env, SKILL_SETTLE_MS: '1000', API_PORT: API, RELAY_PORT: RELAY, STORAGE_PORT: STORAGE, DATA_DIR: path.join(dir, 'data'),
         STORAGE_DIR: storageDir, PUBLIC_IP: '127.0.0.1' },
     stdio: ['ignore', 'inherit', 'inherit'],
 });
@@ -306,6 +306,86 @@ async function main() {
     [ws] = await web('/web/v1/players/%E0%A4%A');
     assert.strictEqual(ws, 404);
 
+    // the host's carnage report at the end of a game: kills, medals and weapons on the service record, each game once
+    assert.strictEqual(rec.career, null, 'no games uploaded yet');
+    const report = (uniqueId, people, le = true) => {
+        const chunk = (type, size, fill) => {
+            const c = Buffer.alloc(size);
+            c.write(le ? [...type].reverse().join('') : type, 0, 'latin1');
+            if (le)
+                c.writeInt32LE(size, 4);
+            else
+                c.writeInt32BE(size, 4);
+            fill(c);
+            return c;
+        };
+        const text = (c, at, s) => {
+            const t = Buffer.from(s, 'utf16le');
+            if (!le)
+                t.swap16();
+            t.copy(c, at);
+        };
+        const half = (c, at, v) => (le ? c.writeUInt16LE(v << 1 | 1, at) : c.writeUInt16BE(v << 1 | 1, at));
+        const file = Buffer.concat([
+            chunk('_blf', 48, () => {}),
+            chunk('mpgd', 384, (c) => { c.writeBigUInt64LE(uniqueId, 13); text(c, 285, 'Guardian'); }),
+            chunk('mpmo', 104, (c) => { text(c, 14, 'Team Slayer'); c[78] = 1; }),
+            chunk('mppl', 0x11f0, (c) => people.forEach((x, i) => {
+                const p = 16 + i * 0x11e;
+                c[p] = 1;
+                text(c, p + 10, x.name);
+                if (le)
+                    c.writeBigUInt64LE(BigInt('0x' + x.xuid), p + 10 + 0x40);
+                else
+                    c.writeBigUInt64BE(BigInt('0x' + x.xuid), p + 10 + 0x40);
+                c[p + 0x11a] = i;
+            })),
+            chunk('_par', 16, (c) => c.writeInt32LE(3, 12)),
+            chunk('mps1', 0x4190, (c) => people.forEach((x, i) => {
+                const s = 16 + i * 0x418;
+                half(c, s + 2 * 2, x.won ? 1 : 0);
+                half(c, s + 8 * 2, x.kills);
+                half(c, s + 10 * 2, x.deaths);
+                half(c, s + 13 * 2, x.kills);
+                half(c, s + (51 + 2) * 2, x.doubles); // a double kill
+                c[s + 316 + 11 * 12] = 1; // battle rifle: kills, deaths, headshots
+                half(c, s + 316 + 11 * 12 + 2, x.kills);
+                half(c, s + 316 + 11 * 12 + 4, x.deaths);
+                half(c, s + 316 + 11 * 12 + 10, 2);
+            })),
+            chunk('_eof', 17, () => {}),
+        ]);
+        const packed = require('zlib').deflateSync(file);
+        const head = Buffer.alloc(12);
+        head.writeInt32LE(packed.length + 12, 0);
+        head.writeInt32LE(1, 4);
+        head.writeInt32LE(file.length, 8);
+        return Buffer.concat([head, packed]);
+    };
+    const upload = (bodyBytes) => rawStorage(Buffer.concat([Buffer.from('POST /upload_server/stats.ashx HTTP/1.0\r\n' +
+        `Content-Type: application/x-halo3-multi\r\nContent-Length: ${bodyBytes.length}\r\n\r\n`, 'latin1'), bodyBytes]));
+    const pair = [{ name: a.name, xuid: a.xuid, won: true, kills: 12, deaths: 4, doubles: 2 },
+        { name: b.name, xuid: b.xuid, won: false, kills: 4, deaths: 12, doubles: 0 }];
+    assert.ok((await upload(report(0x1122334455667788n, pair))).endsWith('DONE'));
+    assert.ok((await upload(report(0x1122334455667788n, pair))).endsWith('DONE'), 'the same game again');
+    assert.ok((await upload(report(0x99n, [{ ...pair[0], name: 'Not Alpha' }]))).endsWith('DONE'), 'a name not its own');
+    await new Promise((r) => setTimeout(r, 100));
+    [ws, rec] = await web('/web/v1/players/' + encodeURIComponent(a.name));
+    let career = rec.career;
+    assert.deepStrictEqual([career.games, career.won, career.kills, career.deaths, career.bestSpree, career.headshots,
+        career.medals], [1, 1, 12, 4, 12, 2, { 'multiple-kill-2': 2 }], JSON.stringify(career));
+    assert.deepStrictEqual(career.weapons, [{ id: 11, kills: 12, deaths: 4, headshots: 2 }]);
+    assert.deepStrictEqual(career.recent[0], { at: career.recent[0].at, map: 'Guardian', playlist: 'Team Slayer',
+        ranked: true, teams: false, won: true, tied: false, place: 1, score: 0, kills: 12, deaths: 4, assists: 0, medals: 2 });
+    // a port that keeps the console's memory sends it big-endian
+    await upload(report(0x2233n, pair, false));
+    await new Promise((r) => setTimeout(r, 100));
+    [ws, rec] = await web('/web/v1/players/' + encodeURIComponent(b.name));
+    career = rec.career;
+    assert.deepStrictEqual([career.games, career.won, career.kills, career.deaths, career.medals, career.recent.length,
+        career.recent[0].place], [2, 0, 8, 24, {}, 2, 2], JSON.stringify(career));
+    assert.ok(!JSON.stringify(rec).includes(b.xuid), 'still no xuid on the website');
+
     // gamertags with a slur in them are refused, made-up letters and all, as a new account or a rename;
     // ordinary names that only look close are not
     [st, body] = await call('POST', '/xlive/v1/accounts', { gamertag: 'Big N4z1' });
@@ -424,6 +504,7 @@ async function main() {
     assert.deepStrictEqual(await read(b.xuid), stayed, 'kept across a restart');
     [ws, rec] = await web('/web/v1/players/' + encodeURIComponent(b.name));
     assert.deepStrictEqual(rec.achievements.map((x) => x.id), [9, 6, 12], 'achievements kept across a restart');
+    assert.deepStrictEqual([rec.career.games, rec.career.kills], [2, 8], 'the career kept across a restart');
     assert.deepStrictEqual((await friends(b)).friends, [{ xuid: a.xuid, gamertag: a.name, online: false, state: 'offline' }],
         'friends are kept across a restart (nobody has signed in again yet)');
     assert.deepStrictEqual((await read(a.xuid))[0], { 4: 0, 5: 1, 7: 1, 13: 1, 12: 0, 14: 0, 6: 1700000000, 8: 1700000000 });
@@ -501,6 +582,66 @@ async function main() {
             macAddress: oldMate.macHex, port: 3074, xnaddr: b64(36, 9), xnkey: b64(16, 10) }, oldMate.token);
         assert.strictEqual(st, 200, 'a match of the old game moves host as before');
     }
+
+    // skill: a ranked match on playlist view 4 (XLAST index 1), a on team 0 beats c on team 1; the server works out
+    // their TrueSkill and the game reads it from view 0xFFFF0002, columns 63 (mu) and 64 (sigma), as doubles
+    const ssid = '5C0FFEE000000042';
+    [st] = await call('POST', `${T}/sessions`, { sessionId: ssid, flags: 0x3b, hostAddress: '127.0.0.1',
+        macAddress: a.macHex, port: 3074, xnaddr: b64(36, 3), xnkey: b64(16, 4), publicSlots: 4, privateSlots: 0,
+        properties: props, contexts: ctxs }, a.token);
+    assert.strictEqual(st, 200);
+    [st] = await call('POST', `${T}/sessions/${ssid}/join`, { players: [{ xuid: a.xuid }, { xuid: c.xuid }] }, a.token);
+    assert.strictEqual(st, 200);
+    const rankedWrite = (token, xuid, team, place, completed, view = 4, weight = 100) => call('POST', `${T}/sessions/${ssid}/stats`, { xuid,
+        flush: false, views: [
+            { viewId: 4294901760, properties: [int('1000800A', place), int('1000800B', team), int('1000800D', weight)] },
+            { viewId: view, properties: [int('10000016', 1), int('10000003', 1), int('10000004', completed)] },
+            { viewId: 1, properties: [int('10000009', 1), int('1000000A', completed)] }] }, token);
+    const skillOf = async (xuid) => (await read(xuid))[2];
+    const played = async (aPlace, cPlace, view = 4, wait = 3500, weight = 100) => {
+        for (const t of [a.token, c.token]) {
+            await rankedWrite(t, a.xuid, 0, 0, 0, view, weight);
+            await rankedWrite(t, c.xuid, 1, 0, 0, view, weight);
+        }
+        [st] = await call('POST', `${T}/sessions/${ssid}/stats`, { xuid: '0000000000000000', views: [{ viewId: 4294901760,
+            properties: [int('10008010', 10), { id: '3000800E', type: 'double', value: 0.5 },
+                { id: '3000800F', type: 'double', value: 0.01 }] }] }, a.token);
+        assert.strictEqual(st, 200);
+        for (const t of [a.token, c.token]) {
+            await rankedWrite(t, a.xuid, 0, aPlace, 1, view, weight);
+            if (cPlace !== null)
+                await rankedWrite(t, c.xuid, 1, cPlace, 1, view, weight);
+        }
+        await new Promise((resolve) => setTimeout(resolve, wait));
+    };
+    assert.strictEqual(await skillOf(a.xuid), null, 'no rating before a ranked match');
+    await played(1, 0);
+    const aSkill = await skillOf(a.xuid), cSkill = await skillOf(c.xuid);
+    assert.ok(aSkill[63] > 3.1 && aSkill[64] < 1 && cSkill[63] < 2.9 && cSkill[64] < 1, JSON.stringify([aSkill, cSkill]));
+    assert.ok(Math.abs(aSkill[63] - 3 - (3 - cSkill[63])) < 1e-6, 'a two-player match moves both the same way');
+    [st, body] = await call('POST', `${T}/stats/read`, { xuids: [a.xuid], specs: [{ viewId: 4294901762,
+        columnIds: [63, 64] }] }, c.token);
+    assert.deepStrictEqual(body.views[0].rows[0].columns.map((x) => x.type), [3, 3], 'sent as doubles');
+    await played(1, null, 4, 0); // c leaves before the end: a loss for c (read at once: rated with what has come)
+    const aSkill2 = await skillOf(a.xuid), cSkill2 = await skillOf(c.xuid);
+    assert.ok(aSkill2[63] > aSkill[63] && cSkill2[63] < cSkill[63], JSON.stringify([aSkill2, cSkill2]));
+    // XLAST index 30 (Team Swat) writes playlist view 0x17 and reads its rating from 0xFFFF001F, not 0xFFFF0015
+    await played(1, 0, 0x17);
+    [st, body] = await call('POST', `${T}/stats/read`, { xuids: [a.xuid], specs: [{ viewId: 0xFFFF001F, columnIds: [63] },
+        { viewId: 0xFFFF0015, columnIds: [63] }] }, a.token);
+    assert.ok(body.views[0].rows.length === 1 && body.views[1].rows.length === 0, JSON.stringify(body));
+    assert.ok(Math.abs(body.views[0].rows[0].columns[0].value - aSkill[63]) < 1e-9, 'a fresh rating per playlist');
+
+    // an update weight of 50 takes half the full update in precision and precision × mean (Herbrich's partial update):
+    // the same first match on XLAST index 2 (view 5, rating 0xFFFF0003) at weight 50, against a's full update above
+    await played(1, 0, 5, 0, 50);
+    [st, body] = await call('POST', `${T}/stats/read`, { xuids: [a.xuid], specs: [{ viewId: 0xFFFF0003, columnIds: [63, 64] }] },
+        a.token);
+    const [halfMu, halfSigma] = body.views[0].rows[0].columns.map((x) => x.value);
+    const pi0 = 1 / (1 + 0.01 * 0.01), pi1 = 1 / (aSkill[64] * aSkill[64]);
+    const pi = pi0 + 0.5 * (pi1 - pi0), tau = 3 * pi0 + 0.5 * (aSkill[63] * pi1 - 3 * pi0);
+    assert.ok(Math.abs(halfMu - tau / pi) < 1e-9 && Math.abs(halfSigma - Math.sqrt(1 / pi)) < 1e-9,
+        JSON.stringify([halfMu, halfSigma, tau / pi, Math.sqrt(1 / pi)]));
 
     console.log('smoke test passed');
 }

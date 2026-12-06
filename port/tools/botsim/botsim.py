@@ -61,7 +61,8 @@ def run_one(args, tag):
         "HALO3_BOT_SIM": "1",
     })
     env.pop("HALO3_INPUT_SCRIPT", None)
-    for name in ("HALO3_BOT_SIM_AB", "HALO3_BOT_SIM_TEAMS", "HALO3_BOT_SIM_MAPS", "HALO3_BOT_SIM_ENGINE"):
+    for name in ("HALO3_BOT_SIM_AB", "HALO3_BOT_SIM_TEAMS", "HALO3_BOT_SIM_MAPS", "HALO3_BOT_SIM_ENGINE",
+                 "HALO3_BOT_SIM_SURVEY"):
         env.pop(name, None)
     if args.engine:
         env["HALO3_BOT_SIM_ENGINE"] = str(ENGINES.get(args.engine, args.engine))
@@ -71,8 +72,14 @@ def run_one(args, tag):
         env["HALO3_BOT_SIM_MAPS"] = args.maps
     if args.ab:
         env["HALO3_BOT_SIM_AB"] = str(args.ab)
+    if args.survey:
+        env["HALO3_BOT_SIM_SURVEY"] = "1"
     if args.script:
         env["HALO3_INPUT_SCRIPT"] = args.script
+    elif args.headless:
+        # A script that does nothing until long after the match: it keeps controller 0 signed in, so the lobby does
+        # not depend on a real pad being on (one that went to sleep held every lobby at "controller detached").
+        env["HALO3_INPUT_SCRIPT"] = "900000:space"
     if args.headless:
         env["HALO3_VULKAN"] = "0"
         env["HALO3_HEADLESS"] = "1"
@@ -160,6 +167,8 @@ def main():
     ap.add_argument("--engine", default="",
                     help="game type, the game's default variant of it: " + ", ".join(sorted(ENGINES)) +
                          " (or its number). Default: whatever the lobby opens on (Slayer)")
+    ap.add_argument("--survey", action="store_true",
+                    help="survey each level as it loads (as for a Forge map variant), not the shipped or saved map")
     ap.add_argument("--no-analyze", action="store_true")
     args = ap.parse_args()
 

@@ -67,6 +67,19 @@ static void plan_note_sighting(int side, int enemy, const real_point3d &pos, lon
     s.weak = weak;
 }
 
+// True only when player slot `p` is present, has a live (non-hidden, non-dead) unit.
+// (In Halo 3, player_datum::unit_index can stay attached to a dying/ragdolling corpse for ~10-15 ticks.)
+static bool plan_player_alive(int p)
+{
+    if (p < 0 || p >= 16 || !g_obj_players[p].present || !g_obj_players[p].alive || g_obj_players[p].unit == NONE)
+        return false;
+    const object_datum *o = (const object_datum *)object_try_and_get_unsafe_and_verify_type(
+        g_obj_players[p].unit, _object_mask_unit);
+    if (!o || (o->flags & 1) != 0 || (o->damage_flags & (1 << 2)) != 0)
+        return false;
+    return true;
+}
+
 // The freshest the side knows of an enemy near a place: someone a teammate saw within `range` of it in the last
 // `max_age` ticks. (What a defender goes by: the attack is coming from there.)
 static bool plan_side_threat_near(int side, const real_point3d &place, float range, long now_tick, long max_age,
@@ -80,7 +93,7 @@ static bool plan_side_threat_near(int side, const real_point3d &place, float ran
         const s_plan_sighting &s = g_plan_seen[slot][e];
         if (s.tick <= 0 || now_tick - s.tick > max_age || s.tick <= best_tick)
             continue;
-        if (!g_obj_players[e].present || !g_obj_players[e].alive)
+        if (!plan_player_alive(e))
             continue;
         if (vec_dist_2d(s.pos, place) > range)
             continue;
@@ -104,8 +117,15 @@ static void plan_scan_fights(long now_tick)
         return;
     g_plan_scan_tick = now_tick;
     for (int p = 0; p < 16; p++) {
+        if (g_plan_fights[p].tick != 0 &&
+            (now_tick < g_plan_fights[p].tick || now_tick - g_plan_fights[p].tick > 150 ||
+             !plan_player_alive(g_plan_fights[p].enemy)))
+        {
+            g_plan_fights[p].tick = 0;
+            g_plan_fights[p].enemy = -1;
+        }
         const s_obj_player &o = g_obj_players[p];
-        if (!o.present || !o.alive)
+        if (!plan_player_alive(p))
             continue;
         const unit_datum *u = (const unit_datum *)object_try_and_get_unsafe_and_verify_type(o.unit, _object_mask_unit);
         if (!u || u->unit.primary_trigger < 0.15f)
@@ -119,7 +139,7 @@ static void plan_scan_fights(long now_tick)
         real_point3d best_pos = o.pos;
         for (int e = 0; e < 16; e++) {
             const s_obj_player &t = g_obj_players[e];
-            if (e == p || !t.present || !t.alive || t.side == o.side)
+            if (e == p || !plan_player_alive(e) || t.side == o.side)
                 continue;
             float dx = t.pos.x - eye.x, dy = t.pos.y - eye.y, dz = t.pos.z + 0.4f - eye.z;
             float along = dx * aim.i + dy * aim.j + dz * aim.k;
@@ -153,12 +173,13 @@ static void plan_scan_fights(long now_tick)
 // The fight a teammate is in, if any: a bot's own target while it can see it, otherwise who it was seen shooting at.
 static bool plan_fight_of(int mate, long now_tick, int *enemy, real_point3d *enemy_pos, long *tick)
 {
-    if (mate < 0 || mate >= 16 || !g_obj_players[mate].alive)
+    if (!plan_player_alive(mate))
         return false;
     const s_bot_brain &b = g_brains[mate];
     int bt = (b.target_player_index != NONE) ? (int)(b.target_player_index & 0xFFFF) : -1;
-    if (g_obj_players[mate].bot && b.alive && bt >= 0 && bt < 16 && g_obj_players[bt].alive &&
-        now_tick - b.target_lost_tick <= 2)
+    if (g_obj_players[mate].bot && b.alive && bt >= 0 && bt < 16 && plan_player_alive(bt) &&
+        g_obj_players[bt].side != g_obj_players[mate].side &&
+        now_tick >= b.target_lost_tick && now_tick - b.target_lost_tick <= 2)
     {
         *enemy = bt;
         *enemy_pos = b.last_known_enemy_pos;
@@ -167,7 +188,8 @@ static bool plan_fight_of(int mate, long now_tick, int *enemy, real_point3d *ene
     }
     const s_plan_fight &f = g_plan_fights[mate];
     if (f.tick != 0 && now_tick >= f.tick && now_tick - f.tick <= 60 && f.enemy >= 0 && f.enemy < 16 &&
-        g_obj_players[f.enemy].alive)
+        plan_player_alive(f.enemy) && g_obj_players[f.enemy].side != g_obj_players[mate].side &&
+        vec_dist_2d(f.enemy_pos, g_obj_players[f.enemy].pos) < 18.0f)
     {
         *enemy = f.enemy;
         *enemy_pos = f.enemy_pos;
@@ -333,13 +355,21 @@ static const char *const k_plan_names[] = { "none", "hunt", "support", "push", "
 
 static void plan_end(s_bot_brain &brain, const s_plan_ctx &c, int why)
 {
-    if (brain.plan_kind != _plan_none)
+    if (brain.plan_kind != _plan_none) {
         tele_event(c.now_tick, c.abs, "planend", brain.plan_kind, why);
+        // If a support plan collapsed almost immediately because the target died, cool down that area briefly
+        // so we don't thrash between distant fights that end seconds later.
+        if (brain.plan_kind == _plan_support && why == 33 && c.now_tick - brain.plan_since <= 45) {
+            brain.plan_failed_kind = _plan_support;
+            brain.plan_failed_pos = brain.plan_pos;
+            brain.plan_failed_until = c.now_tick + 120;
+        }
+    }
     brain.plan_kind = _plan_none;
     brain.plan_player = -1;
     brain.plan_mate = -1;
     brain.plan_node = -1;
-    brain.plan_think_tick = c.now_tick + 10;
+    brain.plan_think_tick = c.now_tick + ((why == 31 || why == 33) ? 30 : 10);
 }
 
 static void plan_start(s_bot_brain &brain, const s_plan_ctx &c, int kind, int player, int mate,
@@ -387,7 +417,7 @@ static bool bot_plan_tick(s_bot_brain &brain, const s_plan_ctx &c, real_point3d 
         switch (brain.plan_kind) {
         case _plan_hunt: {
             int e = brain.plan_player;
-            off = (e < 0 || e >= 16 || !g_obj_players[e].alive || age > (now - brain.plan_pos_tick <= 150 ? 900 : 540));
+            off = (!plan_player_alive(e) || age > (now - brain.plan_pos_tick <= 150 ? 900 : 540));
             // Seen since by someone on the side: that is where he is now.
             if (!off && slot >= 0) {
                 const s_plan_sighting &s = g_plan_seen[slot][e];
@@ -410,7 +440,7 @@ static bool bot_plan_tick(s_bot_brain &brain, const s_plan_ctx &c, real_point3d 
             if (on)
                 brain.plan_pos_tick = tick;
             off_why = (!on && now - brain.plan_pos_tick > 150) ? 31 : (age > 600) ? 32 :
-                (brain.plan_player >= 0 && brain.plan_player < 16 && !g_obj_players[brain.plan_player].alive) ? 33 : 0;
+                (brain.plan_player >= 0 && brain.plan_player < 16 && !plan_player_alive(brain.plan_player)) ? 33 : 0;
             off = (off_why != 0);
             break;
         }
@@ -513,7 +543,7 @@ static bool bot_plan_tick(s_bot_brain &brain, const s_plan_ctx &c, real_point3d 
             brain.plan_player == (int)(brain.recent_target_player_index & 0xFFFF) && now - brain.plan_pos_tick <= 300);
         if (brain.recent_target_player_index != NONE && (now - brain.target_lost_tick <= 300 || hunting_still)) {
             int e = (int)(brain.recent_target_player_index & 0xFFFF);
-            if (e >= 0 && e < 16 && g_obj_players[e].alive) {
+            if (plan_player_alive(e)) {
                 real_point3d pos = brain.last_known_enemy_pos;
                 long pos_tick = brain.target_lost_tick;
                 bool weak = brain.last_known_enemy_weak;
@@ -533,15 +563,17 @@ static bool bot_plan_tick(s_bot_brain &brain, const s_plan_ctx &c, real_point3d 
         if (slot >= 0) {
             for (int m = 0; m < 16; m++) {
                 const s_obj_player &mo = g_obj_players[m];
-                if (m == c.abs || !mo.present || !mo.alive || mo.side != c.side)
+                if (m == c.abs || !plan_player_alive(m) || mo.side != c.side)
                     continue;
                 int enemy = -1;
                 real_point3d epos;
                 long tick = 0;
                 if (!plan_fight_of(m, now, &enemy, &epos, &tick))
                     continue;
+                if (!plan_player_alive(enemy) || now < tick || now - tick > 150)
+                    continue;
                 float d = vec_dist(c.my_pos, epos);
-                if (d > 55.0f || d < 6.0f)
+                if (d > 42.0f || d < 6.0f)
                     continue;
                 float s = 2.2f - d * 0.03f - 0.7f * (float)plan_others_on(c.abs, c.side, _plan_support, enemy, epos) -
                     brain.positional * 0.6f;
@@ -560,7 +592,7 @@ static bool bot_plan_tick(s_bot_brain &brain, const s_plan_ctx &c, real_point3d 
             long seen_tick = 0;
             for (int e = 0; e < 16; e++) {
                 const s_plan_sighting &s = g_plan_seen[slot][e];
-                if (s.tick != 0 && now >= s.tick && now - s.tick <= 300 && g_obj_players[e].alive && s.tick > seen_tick &&
+                if (s.tick != 0 && now >= s.tick && now - s.tick <= 300 && plan_player_alive(e) && s.tick > seen_tick &&
                     vec_dist(c.my_pos, s.pos) > 8.0f && vec_dist(c.my_pos, s.pos) < 70.0f)
                 {
                     seen_tick = s.tick;
