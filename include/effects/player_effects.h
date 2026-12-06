@@ -14,6 +14,9 @@ void scripted_player_effect_screen_fade_out(float red, float green, float blue, 
 void player_effect_get_screen_tint_multiplier(long user_index, real_rgb_color *multiplier);
 void player_effect_apply_camera_effect_matrix(long user_index, real_matrix4x3 *matrix);
 void player_effect_render(long user_index);
+#if !defined(_XBOX) || defined(__clang__)
+bool player_effect_has_directional_flash(long effect_index, bool shielded);
+#endif
 
 struct player_effect_datum;
 union real_vector3d;

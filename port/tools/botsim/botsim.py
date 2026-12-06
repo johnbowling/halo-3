@@ -54,7 +54,9 @@ def run_one(args, tag):
         "PORT_STUB_CONTINUE": "1",
         "HALO3_SKIP_INTRO": "1",
         "HALO3_AUDIO_BACKEND": "null",
-        "HALO3_LIVE_SERVER": "off",
+        # A bare word is parsed as a hostname. An empty host disables the service.
+        "HALO3_LIVE_SERVER": ":",
+        "HALO3_LAN": "0",
         "HALO3_PROFILE_NAME": "BotSim",
         "HALO3_CUSTOM_BOTS": str(args.bots),
         "HALO3_BOT_LOG": "1",

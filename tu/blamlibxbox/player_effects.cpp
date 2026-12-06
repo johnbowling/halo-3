@@ -196,8 +196,12 @@ static __forceinline long player_effect_unit_player(long index)
 
 
 // @address 0x23e4b8 player_effect_start
-extern "C" void player_effect_start(long unit_index, long user_index, long effect_index, const s_damage_owner *owner,
-    const real_vector3d *direction, float magnitude, float duration, long flags, bool extra)
+#if !defined(_XBOX) || defined(__clang__)
+static
+#else
+static __forceinline
+#endif
+long player_effect_response_index(long effect_index)
 {
     unsigned long group_tag = tag_get_group_tag(effect_index);
     long response_index = -1;
@@ -209,6 +213,13 @@ extern "C" void player_effect_start(long unit_index, long user_index, long effec
         if (response_index == -1)
             response_index = ((s_player_information_definition *)global_game_globals->player_information.address)->damage_response.index;
     }
+    return response_index;
+}
+
+extern "C" void player_effect_start(long unit_index, long user_index, long effect_index, const s_damage_owner *owner,
+    const real_vector3d *direction, float magnitude, float duration, long flags, bool extra)
+{
+    long response_index = player_effect_response_index(effect_index);
     if (response_index != -1) {
         if (user_index == -1) {
             long player_index = player_effect_unit_player(unit_index);
@@ -282,6 +293,29 @@ static __forceinline unit_datum *player_effect_object_get_and_verify_type(long i
 {
     return (unit_datum *)((s_object_header *)player_effect_object_table()->data)[datum_index_to_absolute_index(index)].datum;
 }
+
+#if !defined(_XBOX) || defined(__clang__)
+bool player_effect_has_directional_flash(long effect_index, bool shielded)
+{
+    if (effect_index == -1)
+        return false;
+    const long response_index = player_effect_response_index(effect_index);
+    if (response_index == -1)
+        return false;
+    const s_damage_response_definition *response = player_effect_tag_response_definition(response_index);
+    if (!response)
+        return false;
+    for (long i = 0; i < response->classes.count(); ++i) {
+        const s_damage_response_class &entry = response->classes[i];
+        if (entry.type == (shielded ? 1 : 0))
+            continue;
+        const s_damage_response_directional_flash &flash = entry.directional_flash;
+        return flash.size > 0.0001f && flash.duration > 0.0001f &&
+            (flash.inner_scale > flash.outer_scale ? flash.inner_scale : flash.outer_scale) > 0.0001f;
+    }
+    return false;
+}
+#endif
 
 static __forceinline void player_effect_start_chud_directional_damage(long user, const real_vector3d *direction, float duration, short type,
     float intensity, float first, float second, real_argb_color *color)

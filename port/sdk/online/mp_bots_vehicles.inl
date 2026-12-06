@@ -1088,7 +1088,7 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
     }
 
     // ---- Aiming at whoever is in sight, as on foot: a reaction time, a slightly old read of them, a hand that drifts
-    bool reaction_ready = (c.enemy_unit != 0 && (now_tick - brain.target_spotted_tick) >= skill.reaction_ticks);
+    bool reaction_ready = (c.enemy_unit != 0 && now_tick >= brain.target_reaction_until_tick);
     if (now_tick >= brain.aim_drift_next_tick) {
         brain.aim_drift_goal_yaw = bot_rand_signed() * skill.aim_jitter;
         brain.aim_drift_goal_pitch = bot_rand_signed() * skill.aim_jitter * 0.55f;

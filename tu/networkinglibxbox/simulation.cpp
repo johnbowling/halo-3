@@ -172,6 +172,7 @@ extern "C" bool port_is_virtual_bot_player_id(const void *player_identifier);
 extern "C" bool port_is_virtual_bot_machine_id(const void *machine_identifier);
 extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *out_player_action);
 extern "C" bool port_bot_sim_enabled(void);
+extern "C" void port_bot_match_profile_tick(bool authority);
 extern "C" void port_bot_record_tick(const void *actions, unsigned long valid_mask, bool authority);
 #endif
 
@@ -182,6 +183,9 @@ extern "C" void simulation_build_player_and_actor_update(c_simulation_world *wor
     update->action_test_flags = 0;
     update->actor_valid_mask = 0;
     update->prediction_mask = 0;
+#if !defined(_XBOX) || defined(__clang__)
+    port_bot_match_profile_tick(world->is_authority());
+#endif
     for (long player_index = 0; player_index < 16; player_index++)
     {
         if (world->m_players[player_index].exists())

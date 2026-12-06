@@ -69,6 +69,9 @@
 #include "motor/motor_animation.h"
 #include "networking/network_configuration_types.h"
 #include "ai/ai_sound_volume_types.h"
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" void port_bot_note_weapon_noise(long source_unit, long volume);
+#endif
 #include "ai/sound_types.h"
 #include "items/weapon_interface_magazine_state_types.h"
 #include "objects/weapon_first_person_interface_definition_types.h"
@@ -4640,8 +4643,12 @@ void weapon_barrel_fire(long weapon_index, short barrel_index, bool force)
             barrel->flags |= 2;
             weapon->weapon_flags.set(0, true);
             long firing_noise = barrel_definition->firing_noise;
-            if (owner_unit_index != -1 && ((1 << object_get_type(owner_unit_index)) & 0x1003))
+            if (owner_unit_index != -1 && ((1 << object_get_type(owner_unit_index)) & 0x1003)) {
                 ai_handle_unit_effect(owner_unit_index, (e_sound_type)1, (e_ai_sound_volume)firing_noise);
+#if !defined(_XBOX) || defined(__clang__)
+                port_bot_note_weapon_noise(owner_unit_index, firing_noise);
+#endif
+            }
             if (firing_noise == 2)
                 tls_object_runtime_globals()->last_loud_weapon_fire_time = game_time_globals->time;
         }

@@ -133,6 +133,10 @@
 #include "units/unit_inventory_types.h"
 #include "effects/material_effect_types.h"
 #include "effects/player_effects.h"
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" bool port_bot_wants_damage_bearing(long player_index, long unit_index);
+extern "C" void port_bot_note_damage_bearing(long player_index, float incoming_x, float incoming_y);
+#endif
 #include "effects/effect_creation.h"
 #include "effects/effects.h"
 #include "interface/first_person_weapons_externs.h"
@@ -4738,6 +4742,14 @@ void unit_damage_aftermath_apply(long unit_index, const s_damage_aftermath_resul
     }
     long flags = (result->flags >> 3) & 1;
     long player_index = unit_get(unit_index)->unit.player_index;
+#if !defined(_XBOX) || defined(__clang__)
+    // For direct hits the HUD uses the recorded impact vector. Other damage can fall back to the
+    // attacker's current gun position in the HUD path, so give bots no bearing for those cases.
+    if (flags && (result->flags & 4) && total_damage > 0.0f &&
+        port_bot_wants_damage_bearing(player_index, unit_index) &&
+        player_effect_has_directional_flash(result->damage_definition_index, unit->object.shield_vitality > 0.0f))
+        port_bot_note_damage_bearing(player_index, result->direction.i, result->direction.j);
+#endif
     long user_index = NONE;
     while (true) {
         if (player_index != NONE)
