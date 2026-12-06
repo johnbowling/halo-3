@@ -5,6 +5,7 @@
 #include "networking/online/online_managed_session_types.h"
 #include <xtl.h>
 #if !defined(_XBOX) || defined(__clang__)
+#include "../../port/sdk/online/mp_bots.h"
 #include "simulation/simulation_globals.h"
 #include "simulation/simulation_watcher_types.h"
 #include "simulation/simulation_world_types.h"
@@ -156,9 +157,20 @@ void c_network_session::change_local_state_host_handoff(long peer_index, bool le
 {
     for (long peer = (&m_session_membership)->get_first_peer(); peer != -1; ) {
         long next_peer = (&m_session_membership)->get_next_peer(peer);
-        if (m_session_membership.m_local_peer_index != peer && m_session_membership.m_current_membership.host_peer_index != peer &&
-            m_session_membership.is_peer_valid(peer) && m_session_membership.m_current_membership.peers[peer].connection_state != 8)
-            m_session_membership.remove_peer(peer);
+        if (m_session_membership.m_local_peer_index != peer &&
+            m_session_membership.m_current_membership.host_peer_index != peer &&
+            m_session_membership.is_peer_valid(peer))
+        {
+            const auto &member = m_session_membership.m_current_membership.peers[peer];
+            bool remove = member.connection_state != _network_session_peer_state_established;
+#if !defined(_XBOX) || defined(__clang__)
+            // Squad bots are simulated by the departing host and cannot take over the session.
+            remove |= leaving && m_session_type == _network_session_type_squad &&
+                port_is_virtual_bot_address(&member.secure_address);
+#endif
+            if (remove)
+                m_session_membership.remove_peer(peer);
+        }
         peer = next_peer;
     }
     if (m_session_membership.get_established_peer_count() > 1) {

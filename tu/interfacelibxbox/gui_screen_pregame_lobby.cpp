@@ -83,6 +83,10 @@
 #include "interface/gui_screen_pregame_lobby_externs.h"
 #include "interface/user_interface_clock.h"
 #include "networking/session/network_session.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/session/network_session_membership.h"
+#include "../../port/sdk/online/mp_bots.h"
+#endif
 #include "networking/session/network_session_parameters.h"
 enum e_session_game_start_status;
 enum e_session_game_start_error;
@@ -697,6 +701,22 @@ bool c_gui_screen_pregame_lobby::handle_list_item_chosen(
     return handled;
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+static bool pregame_lobby_host_has_no_remote_humans()
+{
+    c_network_session *session = nullptr;
+    if (!network_life_cycle_in_session(&session) || !session->is_host())
+        return false;
+    const auto *membership = session->get_session_membership();
+    for (long peer = membership->get_first_peer(); peer != -1; peer = membership->get_next_peer(peer)) {
+        if (peer != membership->local_peer_index() &&
+            !port_is_virtual_bot_address(&membership->get_peer(peer)->secure_address))
+            return false;
+    }
+    return true;
+}
+#endif
+
 bool c_gui_screen_pregame_lobby::handle_dialog_result(const c_dialog_result_message *dialog_result_message)
 {
     bool handled = false;
@@ -718,7 +738,12 @@ bool c_gui_screen_pregame_lobby::handle_dialog_result(const c_dialog_result_mess
         break;
     case _pregame_lobby_string_back_out_lobby_remote_players:
         if (dialog_result_message->m_dialog_result == _gui_dialog_choice_first) {
+#if !defined(_XBOX) || defined(__clang__)
+            // The dialog counted virtual peers. Only real remote players can keep a party open.
+            user_interface_leave_squad(pregame_lobby_host_has_no_remote_humans());
+#else
             user_interface_leave_squad(false);
+#endif
         }
         handled = true;
         break;
