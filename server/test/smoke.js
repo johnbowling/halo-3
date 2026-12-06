@@ -511,27 +511,27 @@ async function main() {
     assert.strictEqual(st, 200);
     [st] = await call('POST', `${T}/sessions/${ssid}/join`, { players: [{ xuid: a.xuid }, { xuid: c.xuid }] }, a.token);
     assert.strictEqual(st, 200);
-    const rankedWrite = (token, xuid, team, place, completed, view = 4) => call('POST', `${T}/sessions/${ssid}/stats`, { xuid,
+    const rankedWrite = (token, xuid, team, place, completed, view = 4, weight = 100) => call('POST', `${T}/sessions/${ssid}/stats`, { xuid,
         flush: false, views: [
-            { viewId: 4294901760, properties: [int('1000800A', place), int('1000800B', team), int('1000800D', 100)] },
+            { viewId: 4294901760, properties: [int('1000800A', place), int('1000800B', team), int('1000800D', weight)] },
             { viewId: view, properties: [int('10000016', 1), int('10000003', 1), int('10000004', completed)] },
             { viewId: 1, properties: [int('10000009', 1), int('1000000A', completed)] }] }, token);
     const skillOf = async (xuid) => (await read(xuid))[2];
-    const played = async (aPlace, cPlace, view = 4) => {
+    const played = async (aPlace, cPlace, view = 4, wait = 3500, weight = 100) => {
         for (const t of [a.token, c.token]) {
-            await rankedWrite(t, a.xuid, 0, 0, 0, view);
-            await rankedWrite(t, c.xuid, 1, 0, 0, view);
+            await rankedWrite(t, a.xuid, 0, 0, 0, view, weight);
+            await rankedWrite(t, c.xuid, 1, 0, 0, view, weight);
         }
         [st] = await call('POST', `${T}/sessions/${ssid}/stats`, { xuid: '0000000000000000', views: [{ viewId: 4294901760,
             properties: [int('10008010', 10), { id: '3000800E', type: 'double', value: 0.5 },
                 { id: '3000800F', type: 'double', value: 0.01 }] }] }, a.token);
         assert.strictEqual(st, 200);
         for (const t of [a.token, c.token]) {
-            await rankedWrite(t, a.xuid, 0, aPlace, 1, view);
+            await rankedWrite(t, a.xuid, 0, aPlace, 1, view, weight);
             if (cPlace !== null)
-                await rankedWrite(t, c.xuid, 1, cPlace, 1, view);
+                await rankedWrite(t, c.xuid, 1, cPlace, 1, view, weight);
         }
-        await new Promise((resolve) => setTimeout(resolve, 3500));
+        await new Promise((resolve) => setTimeout(resolve, wait));
     };
     assert.strictEqual(await skillOf(a.xuid), null, 'no rating before a ranked match');
     await played(1, 0);
@@ -541,7 +541,7 @@ async function main() {
     [st, body] = await call('POST', `${T}/stats/read`, { xuids: [a.xuid], specs: [{ viewId: 4294901762,
         columnIds: [63, 64] }] }, c.token);
     assert.deepStrictEqual(body.views[0].rows[0].columns.map((x) => x.type), [3, 3], 'sent as doubles');
-    await played(1, null); // c leaves before the end: a loss for c
+    await played(1, null, 4, 0); // c leaves before the end: a loss for c (read at once: rated with what has come)
     const aSkill2 = await skillOf(a.xuid), cSkill2 = await skillOf(c.xuid);
     assert.ok(aSkill2[63] > aSkill[63] && cSkill2[63] < cSkill[63], JSON.stringify([aSkill2, cSkill2]));
     // XLAST index 30 (Team Swat) writes playlist view 0x17 and reads its rating from 0xFFFF001F, not 0xFFFF0015
@@ -550,6 +550,17 @@ async function main() {
         { viewId: 0xFFFF0015, columnIds: [63] }] }, a.token);
     assert.ok(body.views[0].rows.length === 1 && body.views[1].rows.length === 0, JSON.stringify(body));
     assert.ok(Math.abs(body.views[0].rows[0].columns[0].value - aSkill[63]) < 1e-9, 'a fresh rating per playlist');
+
+    // an update weight of 50 takes half the full update in precision and precision × mean (Herbrich's partial update):
+    // the same first match on XLAST index 2 (view 5, rating 0xFFFF0003) at weight 50, against a's full update above
+    await played(1, 0, 5, 0, 50);
+    [st, body] = await call('POST', `${T}/stats/read`, { xuids: [a.xuid], specs: [{ viewId: 0xFFFF0003, columnIds: [63, 64] }] },
+        a.token);
+    const [halfMu, halfSigma] = body.views[0].rows[0].columns.map((x) => x.value);
+    const pi0 = 1 / (1 + 0.01 * 0.01), pi1 = 1 / (aSkill[64] * aSkill[64]);
+    const pi = pi0 + 0.5 * (pi1 - pi0), tau = 3 * pi0 + 0.5 * (aSkill[63] * pi1 - 3 * pi0);
+    assert.ok(Math.abs(halfMu - tau / pi) < 1e-9 && Math.abs(halfSigma - Math.sqrt(1 / pi)) < 1e-9,
+        JSON.stringify([halfMu, halfSigma, tau / pi, Math.sqrt(1 / pi)]));
 
     console.log('smoke test passed');
 }

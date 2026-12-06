@@ -760,10 +760,33 @@ function noteSkillResult(session, xuid, match, mine, body, views, opening) {
     match.skill = { view, team: Math.trunc(p.get(P_TEAM)), weight, score: Math.trunc(p.get(P_RELATIVE_SCORE) || 0),
         finished: !opening };
     if (!opening) {
+        // Rated as soon as everyone who started this match has a closing result, so the game's read of the new
+        // rating straight after the match finds it; while someone has none (they left, or their machine is still
+        // sending), once the results stop coming. Every later copy of a result rates it again from the same start.
         clearTimeout(session.skillTimer);
         session.skillXuid = xuid;
-        session.skillTimer = setTimeout(() => rateMatch(session, xuid), SKILL_SETTLE_MS);
+        session.skillTimer = null;
+        let all = true;
+        for (const rec of session.stats.values())
+            if (rec.skill && rec.skill.view === view && rec.matchNo === match.matchNo && !rec.skill.finished)
+                all = false;
+        if (all)
+            rateMatch(session, xuid);
+        else
+            session.skillTimer = setTimeout(() => { session.skillTimer = null; rateMatch(session, xuid); },
+                SKILL_SETTLE_MS);
     }
+}
+
+// The game reads ratings straight after a match: a match still waiting on results is rated now with what it has
+// (and again when the rest come).
+function rateWaitingMatches(xuids) {
+    for (const m of matches.values())
+        if (m.skillTimer && m.stats && xuids.some((x) => {
+            const rec = m.stats.get(x);
+            return rec && rec.skill && rec.matchNo === m.matchNo;
+        }))
+            rateMatch(m, m.skillXuid);
 }
 
 const normPdf = (x) => Math.exp(-x * x / 2) / Math.sqrt(2 * Math.PI);
@@ -816,7 +839,7 @@ const wDraw = (t, e) => drawParts(t, e).w;
 // One match, rated with TrueSkill as Herbrich, Minka and Graepel published it: the sides are ranked by place (teams in
 // team games, players in free-for-all; a player who left before the end comes last), a side's performance is the sum
 // of its players', and the chain of comparisons between neighbouring sides is solved by message passing until it
-// settles. The game's update weight then sets how far each player moves from their old rating towards the new one.
+// settles. The game's update weight then sets what fraction of that update each player gets.
 const gauss = (pi, tau) => ({ pi, tau });                 // natural form: precision, precision × mean
 const fromMoments = (mu, v) => gauss(1 / v, mu / v);
 const mul = (a, b) => gauss(a.pi + b.pi, a.tau + b.tau);
@@ -873,14 +896,16 @@ function rateSides(sides, settings) {
         for (const pl of side.players) {
             const rest = side.players.reduce((t, o) => o === pl ? t : t + o.mu, 0);
             const restVar = side.players.reduce((t, o) => o === pl ? t : t + o.var + beta * beta, 0);
-            let mu = pl.mu, v = pl.var;
+            // The update weight takes that fraction of the full update "in the canonical space of parameters": what
+            // the outcome adds to the player's precision and precision × mean (Ralf Herbrich's description, quoted in
+            // Moserware's Skills, Rating.GetPartialUpdate). 100 gives the full update.
+            const f = pl.weight / 100;
+            let newMu = pl.mu, newVar = pl.var;
             if (outcome.pi > 0) {
                 const own = fromMoments(meanOf(outcome) - rest, 1 / outcome.pi + restVar + beta * beta);
-                const post = mul(fromMoments(pl.mu, pl.var), own);
-                mu = meanOf(post), v = 1 / post.pi;
+                const post = mul(fromMoments(pl.mu, pl.var), gauss(f * own.pi, f * own.tau));
+                newMu = meanOf(post), newVar = 1 / post.pi;
             }
-            const f = pl.weight / 100;
-            const newMu = pl.mu + f * (mu - pl.mu), newVar = pl.var + f * (v - pl.var);
             const ok = Number.isFinite(newMu) && Number.isFinite(newVar) && newVar > 0;
             pl.newMu = ok ? newMu : pl.mu;
             pl.newSigma = ok ? Math.sqrt(newVar) : pl.sigma;
@@ -892,7 +917,6 @@ function rateSides(sides, settings) {
 // Each player's rating from before the match is kept with their match record, so a result that comes again (every
 // machine sends it) works the same rating out again rather than counting twice.
 function rateMatch(session, xuid) {
-    session.skillTimer = null;
     const mine = session.stats.get(xuid);
     if (!mine || !mine.skill)
         return;
@@ -917,12 +941,18 @@ function rateMatch(session, xuid) {
     if (sides.length < 2 || !players.some((pl) => !pl.left))
         return;
     rateSides(sides, session.skillSettings || SKILL_DEFAULTS);
+    let changed = false;
     for (const pl of players) {
         let theirs = stats.get(pl.xuid);
         if (!theirs)
             stats.set(pl.xuid, theirs = {});
+        const was = theirs[view];
+        if (!was || was[MU_COLUMN] !== pl.newMu || was[SIGMA_COLUMN] !== pl.newSigma)
+            changed = true;
         theirs[view] = { [MU_COLUMN]: pl.newMu, [SIGMA_COLUMN]: pl.newSigma };
     }
+    if (!changed) // the same result again (another machine's copy): already said
+        return;
     saveStats();
     log('skill', (view >>> 16 === 0xFFFF ? 'ranked' : 'social') + ' view ' + view.toString(16).toUpperCase() + ':',
         players.sort((a, b) => b.place - a.place).map((pl) =>
@@ -945,6 +975,7 @@ function statsRefused(sid, account, why) {
 function routeStatsRead(body) {
     const xuids = (Array.isArray(body.xuids) ? body.xuids : [])
         .filter((x) => typeof x === 'string' && HEX16.test(x)).slice(0, 16).map(upper);
+    rateWaitingMatches(xuids);
     const views = [];
     for (const spec of (Array.isArray(body.specs) ? body.specs : []).slice(0, 8)) {
         const viewId = spec ? Number(spec.viewId) : NaN;
