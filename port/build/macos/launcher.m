@@ -152,20 +152,225 @@ static BOOL publish_directory(NSString *staged, NSString *destination)
     return renameatx_np(AT_FDCWD, staged.fileSystemRepresentation, AT_FDCWD, destination.fileSystemRepresentation, flags) == 0;
 }
 
-@interface SetupProgress : NSObject
-@property (nonatomic) BOOL cancelled;
-- (void)cancel:(NSButton *)sender;
+typedef NS_ENUM(NSInteger, SetupAction) {
+    SetupActionClose = 1,
+    SetupActionChooseDisc,
+    SetupActionChooseODST,
+    SetupActionClearODST,
+    SetupActionCheckUpdates,
+    SetupActionPlay,
+};
+
+@interface SetupWindow : NSObject <NSApplicationDelegate, NSWindowDelegate>
+@property (nonatomic, readonly) NSWindow *window;
+@property (nonatomic, readonly) BOOL cancelled;
+- (void)showDisc:(NSString *)disc odst:(NSString *)odst installed:(BOOL)installed ready:(BOOL)ready;
+- (SetupAction)nextAction;
+- (void)beginPreparation;
+- (void)showProgress:(NSString *)message;
+- (void)endPreparation;
 @end
 
-@implementation SetupProgress
-- (void)cancel:(NSButton *)sender
+static NSTextField *setup_label(NSView *view, NSString *text, NSFont *font, NSRect frame)
 {
-    self.cancelled = YES;
-    sender.enabled = NO;
+    NSTextField *label = [NSTextField labelWithString:text];
+    label.font = font;
+    label.frame = frame;
+    label.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    [view addSubview:label];
+    return label;
+}
+
+static void setup_divider(NSView *view, CGFloat y)
+{
+    NSBox *divider = [[NSBox alloc] initWithFrame:NSMakeRect(24, y, 552, 1)];
+    divider.boxType = NSBoxSeparator;
+    [view addSubview:divider];
+}
+
+@implementation SetupWindow {
+    NSTextField *_disc_status;
+    NSTextField *_odst_status;
+    NSTextField *_status;
+    NSProgressIndicator *_progress;
+    NSButton *_choose_disc;
+    NSButton *_choose_odst;
+    NSButton *_clear_odst;
+    NSButton *_updates;
+    NSButton *_close;
+    NSButton *_play;
+    SetupAction _action;
+    BOOL _has_disc;
+    BOOL _waiting_for_action;
+    BOOL _preparing;
+}
+
+- (NSButton *)button:(NSString *)title action:(SetupAction)action frame:(NSRect)frame
+{
+    NSButton *button = [NSButton buttonWithTitle:title target:self action:@selector(press:)];
+    button.frame = frame;
+    button.tag = action;
+    [_window.contentView addSubview:button];
+    return button;
+}
+
+- (instancetype)init
+{
+    self = [super init];
+    if (!self)
+        return nil;
+
+    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 600, 320)
+                                         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                                           backing:NSBackingStoreBuffered defer:NO];
+    _window.title = @"Halo 3";
+    _window.delegate = self;
+    NSApp.delegate = self;
+    [_window center];
+
+    NSView *view = _window.contentView;
+    NSImageView *icon = [NSImageView imageViewWithImage:NSApp.applicationIconImage];
+    icon.imageScaling = NSImageScaleProportionallyUpOrDown;
+    icon.frame = NSMakeRect(22, 244, 62, 62);
+    [view addSubview:icon];
+    setup_label(view, @"Game Setup", [NSFont systemFontOfSize:24 weight:NSFontWeightSemibold],
+                NSMakeRect(98, 270, 460, 30));
+    NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    NSTextField *version_label = setup_label(view, [NSString stringWithFormat:@"Version %@", version],
+                                              [NSFont systemFontOfSize:13], NSMakeRect(99, 247, 460, 19));
+    version_label.textColor = NSColor.secondaryLabelColor;
+
+    NSFont *section = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+    NSFont *detail = [NSFont systemFontOfSize:13];
+    setup_divider(view, 230);
+    setup_label(view, @"Halo 3 Disc", section, NSMakeRect(24, 196, 340, 20));
+    _disc_status = setup_label(view, @"", detail, NSMakeRect(24, 174, 340, 18));
+    _disc_status.textColor = NSColor.secondaryLabelColor;
+    _choose_disc = [self button:@"Choose Halo 3 Disc…" action:SetupActionChooseDisc
+                          frame:NSMakeRect(387, 179, 189, 32)];
+
+    setup_divider(view, 158);
+    setup_label(view, @"ODST Disc 2", section, NSMakeRect(24, 124, 340, 20));
+    _odst_status = setup_label(view, @"", detail, NSMakeRect(24, 102, 340, 18));
+    _odst_status.textColor = NSColor.secondaryLabelColor;
+    _choose_odst = [self button:@"Add ODST Disc 2…" action:SetupActionChooseODST
+                          frame:NSMakeRect(387, 107, 189, 32)];
+    _clear_odst = [self button:@"Clear" action:SetupActionClearODST frame:NSMakeRect(303, 107, 76, 32)];
+    _clear_odst.accessibilityLabel = @"Clear ODST disc selection";
+
+    setup_divider(view, 86);
+    _progress = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(24, 57, 16, 16)];
+    _progress.style = NSProgressIndicatorStyleSpinning;
+    _progress.controlSize = NSControlSizeSmall;
+    _progress.displayedWhenStopped = NO;
+    [view addSubview:_progress];
+    _status = setup_label(view, @"", detail, NSMakeRect(24, 55, 552, 20));
+    _status.textColor = NSColor.secondaryLabelColor;
+    _updates = [self button:@"Check for Updates…" action:SetupActionCheckUpdates
+                      frame:NSMakeRect(24, 14, 165, 32)];
+    _close = [self button:@"Close" action:SetupActionClose frame:NSMakeRect(335, 14, 86, 32)];
+    _close.keyEquivalent = @"\e";
+    _play = [self button:@"Play" action:SetupActionPlay frame:NSMakeRect(433, 14, 143, 32)];
+    _window.defaultButtonCell = _play.cell;
+    _window.initialFirstResponder = _choose_disc;
+    return self;
+}
+
+- (void)showDisc:(NSString *)disc odst:(NSString *)odst installed:(BOOL)installed ready:(BOOL)ready
+{
+    _has_disc = disc != nil;
+    _disc_status.stringValue = disc.lastPathComponent ?: @"Retail ISO or extracted disc folder required";
+    _disc_status.toolTip = disc;
+    _odst_status.stringValue = odst ? odst.lastPathComponent : (installed ? @"Maps installed" : @"Optional multiplayer maps");
+    _odst_status.toolTip = odst;
+    _odst_status.frame = NSMakeRect(24, 102, odst ? 269 : 340, 18);
+    _clear_odst.hidden = odst == nil;
+    _choose_disc.title = disc ? @"Change Halo 3 Disc…" : @"Choose Halo 3 Disc…";
+    _choose_odst.title = (odst || installed) ? @"Change ODST Disc 2…" : @"Add ODST Disc 2…";
+    _play.title = (ready || !disc) ? @"Play" : @"Set Up and Play";
+    _status.stringValue = ready ? @"Ready to play" : (disc ? @"One-time setup required" : @"");
+}
+
+- (SetupAction)nextAction
+{
+    _waiting_for_action = YES;
+    _choose_disc.enabled = _choose_odst.enabled = _updates.enabled = _close.enabled = YES;
+    _clear_odst.enabled = !_clear_odst.hidden;
+    _play.enabled = _has_disc;
+    [_window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    _action = SetupActionClose;
+    [NSApp run];
+    _waiting_for_action = NO;
+    _choose_disc.enabled = _choose_odst.enabled = _clear_odst.enabled = NO;
+    _updates.enabled = _close.enabled = _play.enabled = NO;
+    return _action;
+}
+
+- (void)finishAction:(SetupAction)action
+{
+    _action = action;
+    [NSApp stop:nil];
+    // Accessibility actions can arrive outside an event dispatch.
+    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint
+                                     modifierFlags:0 timestamp:0 windowNumber:_window.windowNumber
+                                            context:nil subtype:0 data1:0 data2:0] atStart:YES];
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)sender
+{
+    (void)sender;
+    if (_waiting_for_action)
+        [self finishAction:SetupActionClose];
+    return NO;
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender
+{
+    (void)sender;
+    return _waiting_for_action ? NSTerminateNow : NSTerminateCancel;
+}
+
+- (void)press:(NSButton *)sender
+{
+    if (_waiting_for_action) {
+        [self finishAction:sender.tag];
+    } else if (_preparing && sender == _close) {
+        _cancelled = YES;
+        sender.enabled = NO;
+        [self showProgress:@"Cancelling setup…"];
+    }
+}
+
+- (void)beginPreparation
+{
+    _preparing = YES;
+    _cancelled = NO;
+    _choose_disc.enabled = _choose_odst.enabled = _clear_odst.enabled = _play.enabled = _updates.enabled = NO;
+    _close.title = @"Cancel";
+    _close.enabled = YES;
+    _status.frame = NSMakeRect(48, 55, 528, 20);
+    [_progress startAnimation:nil];
+    [_window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
+- (void)showProgress:(NSString *)message
+{
+    _status.stringValue = message;
+}
+
+- (void)endPreparation
+{
+    _preparing = NO;
+    [_progress stopAnimation:nil];
+    _status.frame = NSMakeRect(24, 55, 552, 20);
+    _close.title = @"Close";
+    _close.enabled = NO;
 }
 @end
 
-static BOOL run_tool(NSString *path, NSArray<NSString *> *arguments, NSFileHandle *log, SetupProgress *progress)
+static BOOL run_tool(NSString *path, NSArray<NSString *> *arguments, NSFileHandle *log, SetupWindow *progress)
 {
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:path];
@@ -189,7 +394,7 @@ static BOOL run_tool(NSString *path, NSArray<NSString *> *arguments, NSFileHandl
 
 // The shader tool reads the new maps and any other packages in the user's DLC folder.
 static BOOL stage_dlc(NSString *root, NSString *staged, NSString *source, NSString *tool,
-                      NSFileHandle *log, SetupProgress *setup)
+                      NSFileHandle *log, SetupWindow *setup)
 {
     NSFileManager *files = NSFileManager.defaultManager;
     if (![files createDirectoryAtPath:staged withIntermediateDirectories:NO attributes:nil error:nil])
@@ -206,7 +411,7 @@ static BOOL stage_dlc(NSString *root, NSString *staged, NSString *source, NSStri
 
 static NSString *prepare_assets(NSString *tools, NSString *source, NSString *data, NSString *pack,
                                 NSString *selection, NSString *staging, NSString *dlc, NSString *odst,
-                                NSString *stamp_path, SetupProgress *setup)
+                                NSString *stamp_path, SetupWindow *setup)
 {
     NSFileManager *files = NSFileManager.defaultManager;
     if ([files fileExistsAtPath:staging] && ![files removeItemAtPath:staging error:nil])
@@ -220,25 +425,8 @@ static NSString *prepare_assets(NSString *tools, NSString *source, NSString *dat
     if (![files createDirectoryAtPath:staging withIntermediateDirectories:NO attributes:nil error:nil])
         return nil;
 
-    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 440, 125)
-                                               styleMask:NSWindowStyleMaskTitled
-                                                 backing:NSBackingStoreBuffered defer:NO];
-    panel.title = @"Preparing Halo 3";
     const BOOL importing = disc_image(source);
-    NSTextField *label = [NSTextField labelWithString:importing ? @"Extracting your Halo 3 disc image…" :
-                                                                @"Preparing game data and shaders…"];
-    label.frame = NSMakeRect(20, 82, 400, 24);
-    [panel.contentView addSubview:label];
-    NSProgressIndicator *progress = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20, 58, 400, 16)];
-    progress.indeterminate = YES;
-    [panel.contentView addSubview:progress];
-    [progress startAnimation:nil];
-    NSButton *cancel = [NSButton buttonWithTitle:@"Cancel" target:setup action:@selector(cancel:)];
-    cancel.frame = NSMakeRect(330, 12, 90, 30);
-    cancel.keyEquivalent = @"\e";
-    [panel.contentView addSubview:cancel];
-    [panel center];
-    [panel makeKeyAndOrderFront:nil];
+    [setup showProgress:importing ? @"Extracting your Halo 3 disc image…" : @"Preparing game data…"];
 
     NSString *disc = importing ? [staging stringByAppendingPathComponent:@"disc"] : source;
     BOOL ok = !importing || run_tool([tools stringByAppendingPathComponent:@"xiso"],
@@ -249,10 +437,11 @@ static NSString *prepare_assets(NSString *tools, NSString *source, NSString *dat
     }
     NSString *staged_dlc = [staging stringByAppendingPathComponent:@"dlc"];
     if (ok && odst) {
-        label.stringValue = @"Adding the ODST Disc 2 maps…";
+        [setup showProgress:@"Adding the ODST Disc 2 maps…"];
         ok = stage_dlc(dlc, staged_dlc, odst, [tools stringByAppendingPathComponent:@"extract-odst-dlc"], log, setup);
     }
-    label.stringValue = @"Preparing game data and shaders…";
+    if (ok)
+        [setup showProgress:@"Preparing game data and shaders…"];
     NSString *image = [staging stringByAppendingPathComponent:@"default.pe"];
     NSString *shaders = [staging stringByAppendingPathComponent:@"shaders.pack"];
     NSString *jobs = [@(NSProcessInfo.processInfo.activeProcessorCount) stringValue];
@@ -283,7 +472,6 @@ static NSString *prepare_assets(NSString *tools, NSString *source, NSString *dat
          [dlc_stamp(dlc) writeToFile:stamp_path atomically:YES encoding:NSUTF8StringEncoding error:nil];
     if (publishing && !ok)
         [log writeData:[@"Could not finish installing the prepared disc files.\n" dataUsingEncoding:NSUTF8StringEncoding]];
-    [panel orderOut:nil];
     [log closeFile];
     // An interrupted publish must invalidate the cached setup on the next launch.
     if (ok || !publishing)
@@ -297,6 +485,7 @@ int main(int argc, char **argv)
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        [NSApp finishLaunching];
         NSFileManager *files = NSFileManager.defaultManager;
         NSString *support = [files URLsForDirectory:NSApplicationSupportDirectory
                                           inDomains:NSUserDomainMask].firstObject.path;
@@ -333,70 +522,91 @@ int main(int argc, char **argv)
         NSString *odst = environment(@"HALO3_ODST_DISC");
         NSString *stamp_path = [data stringByAppendingPathComponent:@"dlc-shader-stamp"];
         NSString *cached_stamp = [NSString stringWithContentsOfFile:stamp_path encoding:NSUTF8StringEncoding error:nil] ?: @"";
+        BOOL interactive = (NSEvent.modifierFlags & NSEventModifierFlagOption) != 0 ||
+                           [arguments containsObject:@"--game-setup"];
         BOOL reselect = [arguments containsObject:@"--setup"];
-        BOOL add_dlc = [arguments containsObject:@"--add-dlc"];
-        BOOL check_update = [arguments containsObject:@"--check-updates"];
-        if ((NSEvent.modifierFlags & NSEventModifierFlagOption) != 0 || [arguments containsObject:@"--game-setup"]) {
+        if (halo3_check_for_update(NSBundle.mainBundle, data, lock, [arguments containsObject:@"--check-updates"]))
+            return 0;
+        if (reselect) {
             [NSApp activateIgnoringOtherApps:YES];
-            NSAlert *alert = [[NSAlert alloc] init];
-            alert.messageText = @"Halo 3 Setup";
-            [alert addButtonWithTitle:@"Play"];
-            [alert addButtonWithTitle:@"Choose Halo 3 Disc…"];
-            [alert addButtonWithTitle:@"Add ODST Disc 2…"];
-            [alert addButtonWithTitle:@"Check for Updates…"];
-            [alert addButtonWithTitle:@"Quit"];
-            NSModalResponse choice = [alert runModal];
-            reselect = choice == NSAlertSecondButtonReturn;
-            add_dlc = choice == NSAlertThirdButtonReturn;
-            check_update = choice == NSAlertFirstButtonReturn + 3;
-            if (choice == NSAlertFirstButtonReturn + 4)
+            disc = choose_disc();
+            if (!disc)
                 return 0;
         }
-        if (halo3_check_for_update(NSBundle.mainBundle, data, lock, check_update))
-            return 0;
-        if (add_dlc && !odst) {
+        if ([arguments containsObject:@"--add-dlc"] && !odst) {
             [NSApp activateIgnoringOtherApps:YES];
             odst = choose_odst_disc();
             if (!odst)
                 return 0;
         }
+        SetupWindow *setup = nil;
         while (YES) {
-            if (reselect || (!disc_valid(disc) && !disc_image(disc))) {
-                [NSApp activateIgnoringOtherApps:YES];
-                disc = choose_disc();
-                if (disc == nil)
-                    return 0;
-            }
+            BOOL extracted = disc_valid(disc);
+            BOOL usable = extracted || disc_image(disc);
             BOOL matching = [saved isEqualToString:disc] || external_pack.length > 0;
             BOOL pack_ready = external_pack ? regular_file(pack) : cached_pack_valid(pack);
-            if (!reselect && !odst && disc_valid(disc) && matching && pack_ready &&
-                (external_pack || [cached_stamp isEqualToString:dlc_stamp(dlc)]) &&
-                ![files fileExistsAtPath:staging] && cached_image_valid([data stringByAppendingPathComponent:@"default.pe"]))
+            BOOL ready = !reselect && !odst && extracted && matching && pack_ready &&
+                         (external_pack || [cached_stamp isEqualToString:dlc_stamp(dlc)]) &&
+                         ![files fileExistsAtPath:staging] &&
+                         cached_image_valid([data stringByAppendingPathComponent:@"default.pe"]);
+            interactive = interactive || !usable;
+            if (!interactive && ready)
                 break;
-            SetupProgress *setup = [[SetupProgress alloc] init];
+            if (!setup)
+                setup = [[SetupWindow alloc] init];
+            BOOL installed = regular_file([dlc stringByAppendingPathComponent:@"odst_mythic/docks.map"]);
+            [setup showDisc:usable ? disc : nil odst:odst installed:installed ready:ready];
+            if (interactive) {
+                switch ([setup nextAction]) {
+                    case SetupActionChooseDisc: {
+                        NSString *chosen = choose_disc();
+                        if (chosen && ![disc isEqualToString:chosen]) {
+                            disc = chosen;
+                            reselect = YES;
+                        }
+                        continue;
+                    }
+                    case SetupActionChooseODST: {
+                        NSString *chosen = choose_odst_disc();
+                        if (chosen)
+                            odst = chosen;
+                        continue;
+                    }
+                    case SetupActionClearODST:
+                        odst = nil;
+                        continue;
+                    case SetupActionCheckUpdates:
+                        [setup showProgress:@"Checking for updates…"];
+                        if (halo3_check_for_update(NSBundle.mainBundle, data, lock, YES))
+                            return 0;
+                        continue;
+                    case SetupActionPlay:
+                        break;
+                    default:
+                        return 0;
+                }
+                if (ready)
+                    break;
+            }
+            [setup beginPreparation];
             NSString *prepared = prepare_assets(tools, disc, data, pack, selection, staging, dlc, odst, stamp_path, setup);
+            [setup endPreparation];
             if (prepared) {
                 disc = prepared;
                 break;
             }
-            if (setup.cancelled)
-                return 0;
-            if (odst) {
-                if (!choose_again(@"Halo 3 could not add the ODST maps",
-                                  @"Choose an ODST Disc 2 ISO or folder, or open the setup log for details.",
+            if (setup.cancelled) {
+                if (!interactive)
+                    return 0;
+            } else {
+                if (!choose_again(@"Halo 3 could not prepare your selected discs",
+                                  @"Check your Halo 3 and ODST Disc 2 selections, or open the setup log for details.",
                                   [data stringByAppendingPathComponent:@"setup.log"]))
                     return 1;
-                odst = choose_odst_disc();
-                if (!odst)
-                    return 0;
-                continue;
+                interactive = YES;
             }
-            if (!choose_again(@"Halo 3 could not prepare this disc",
-                              @"Choose a retail Halo 3 disc image or folder, or open the setup log for details.",
-                              [data stringByAppendingPathComponent:@"setup.log"]))
-                return 1;
-            reselect = YES;
         }
+        [setup.window orderOut:nil];
 
         NSString *config = environment(@"HALO3_CONFIG") ?: [data stringByAppendingPathComponent:@"halo3.ini"];
         if (environment(@"HALO3_CONFIG") == nil && ![files fileExistsAtPath:config]) {

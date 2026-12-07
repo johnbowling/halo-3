@@ -43,10 +43,11 @@ to Applications. Halo 3 checks for a newer installer for your architecture on la
 **Halo 3 → Game Setup → Check for Updates**. The updater verifies the installer and replaces the app in place.
 Your saves remain in Application Support. Set `HALO3_NO_UPDATE=1` to skip the automatic check.
 
-Open the app and select your retail Halo 3 ISO or extracted disc folder. The launcher prepares the game data and
-shaders under `~/Library/Application Support/Halo 3 macOS`. An ISO is extracted once, and the app uses the extracted
-files on later launches. Choose **Halo 3 → Game Setup → Choose Halo 3 Disc** to change the disc. You can also open
-Game Setup by holding Option while launching Halo 3.
+On first launch, choose your retail Halo 3 ISO or extracted disc folder in **Game Setup**. You can also select
+ODST Disc 2 here. Click **Set Up and Play** to prepare the game data and shaders under
+`~/Library/Application Support/Halo 3 macOS`. Later launches go straight to the game using the saved disc.
+To change discs, add maps, or check for updates, choose **Halo 3 → Game Setup** in the menu bar or hold Option
+while launching the app.
 
 New profiles start at 30 FPS with retail render resolution, draw distance, texture filtering, and shadow quality.
 Display preferences are available in the game and in the app's `halo3.ini`.

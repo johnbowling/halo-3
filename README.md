@@ -52,7 +52,7 @@ The AppImage updates itself too. A Flatpak and a plain `.tar.gz` are also on the
 ### Install on macOS
 
 Build the Mac app or disk image using the [macOS build instructions](port/build/macos/README-macos.md).
-If you built a disk image, open it and drag **Halo 3** into Applications. Open the app and choose your retail ISO or extracted disc folder.
+If you built a disk image, open it and drag **Halo 3** into Applications. Open the app, choose your retail ISO or extracted disc folder in **Game Setup**, then click **Set Up and Play**. You can add ODST Disc 2 from the same window.
 Your saves and prepared game data are in `~/Library/Application Support/Halo 3 macOS`.
 
 ### Play online
