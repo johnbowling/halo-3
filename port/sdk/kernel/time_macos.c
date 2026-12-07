@@ -1,6 +1,7 @@
 // port/sdk/kernel (macOS host): time. The performance counter runs at the Xbox 360's time-base rate, 50 MHz, so
 // the counter, its frequency and __mftb agree with each other and with the console.
 #include <errno.h>
+#include <pthread.h>
 #include <time.h>
 
 #define PORT_TIME_BASE_HZ 50000000ull
@@ -25,11 +26,20 @@ int PORT_MS_ABI QueryPerformanceFrequency(long long *frequency)
     return 1;
 }
 
+static pthread_once_t tick_origin_once = PTHREAD_ONCE_INIT;
+static unsigned long long tick_origin;
+
+static void initialize_tick_origin(void)
+{
+    tick_origin = port_time_base();
+}
+
 unsigned long PORT_MS_ABI GetTickCount(void)
 {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (unsigned long)((unsigned long long)now.tv_sec * 1000ull + (unsigned long long)now.tv_nsec / 1000000ull);
+    pthread_once(&tick_origin_once, initialize_tick_origin);
+    // Like the Windows port, start above zero so sentinel timestamps are valid and host uptime can't
+    // make the game's signed 32-bit lobby timers start negative.
+    return (unsigned long)(10000ull + (port_time_base() - tick_origin) / (PORT_TIME_BASE_HZ / 1000ull));
 }
 
 unsigned long long PORT_MS_ABI __mftb(void)
