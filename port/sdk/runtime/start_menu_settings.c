@@ -42,6 +42,9 @@ static const port_setting_descriptor k_gameplay_rows[] = {
     { PORT_SETTING_FIELD_OF_VIEW, "Field of View",
       "How wide the view is, in degrees: 70 (Halo 3's own) to 90. The weapon in hand widens with it.",
       { 0 }, { 0 } },
+    { PORT_SETTING_CROSSHAIR_POSITION, "Crosshair Position",
+      "Lowered: Halo 3's own reticle below center. Centered: moves the first-person reticle and aim to the middle of the screen.",
+      { "lowered", "centered" }, { "Lowered (Original)", "Centered" } },
     { PORT_SETTING_CONTROLLER_AIMING, "Controller Aiming",
       "Original: Halo 3's own stick feel. Modern: a smaller dead zone, smooth diagonals and steadier turning. Aim assist is the same in both.",
       { "original", "modern" }, { "Original", "Modern" } },
@@ -115,7 +118,7 @@ static const port_setting_descriptor k_kbm_rows[] = {
 static const port_settings_category k_categories[] = {
     { "Display", "Window mode, output resolution and frame pacing.", k_display_rows, ROW_COUNT(k_display_rows), 0 },
     { "Graphics", "Image quality, draw distance and split-screen detail.", k_graphics_rows, ROW_COUNT(k_graphics_rows), 0 },
-    { "Gameplay / HUD", "Field of view, controller aiming and vibration, co-op and split-screen HUD margins.", k_gameplay_rows, ROW_COUNT(k_gameplay_rows), 0 },
+    { "Gameplay / HUD", "Field of view, crosshair position, controller aiming and vibration, co-op and split-screen HUD.", k_gameplay_rows, ROW_COUNT(k_gameplay_rows), 0 },
     { "Audio", "Volume of music, dialogue, sound effects, menus and voice chat, and the microphone.", k_audio_rows, ROW_COUNT(k_audio_rows), 0 },
     { "Network", "System Link, bots and multiplayer connectivity.", k_network_rows, ROW_COUNT(k_network_rows), 0 },
     { "Keyboard & Mouse", "Mouse look, crouch behavior and key bindings.", k_kbm_rows, ROW_COUNT(k_kbm_rows), 1 },

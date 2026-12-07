@@ -11,10 +11,15 @@
 // no nearby geometry does the caller fall back to waypoint-graph cover.
 
 // Probes local geometry around `my_pos` for an immediate spot (1.2..4.2 wu) that breaks line-of-sight from
-// `threat_pos` without crossing toward the threat. Returns true and fills *out_pos when found.
+// `threat_pos` (and penalizes/avoids exposure to additional visible threats `extra_threats[0..extra_count-1]`).
+// Slope-aware (follows ramps/steps) and crouch-aware (low half-walls/crates are accepted as valid crouch cover
+// via `*out_needs_crouch`). Returns true and fills *out_pos when found.
 static bool bot_find_local_cover(const real_point3d &my_pos, const real_point3d &threat_pos, long ignore_unit,
-    const real_point3d *keep_near, real_point3d *out_pos)
+    const real_point3d *keep_near, real_point3d *out_pos,
+    const real_point3d *extra_threats = 0, int extra_count = 0, bool *out_needs_crouch = 0)
 {
+    if (out_needs_crouch)
+        *out_needs_crouch = false;
     real_point3d threat_eye = { threat_pos.x, threat_pos.y, threat_pos.z + 0.55f };
     float tx = threat_pos.x - my_pos.x, ty = threat_pos.y - my_pos.y;
     float tlen = sqrtf(tx * tx + ty * ty);
@@ -24,14 +29,11 @@ static bool bot_find_local_cover(const real_point3d &my_pos, const real_point3d 
     ty /= tlen;
     float threat_yaw = atan2f(ty, tx);
 
-    // Search angles biased sideways and away from the threat (never straight at the shooter).
-    // Ordering checks perpendicular duck-behind-corner angles first, then diagonal back, then straight back.
     static const float k_rel_angles[9] = {
         1.57f, -1.57f, 2.09f, -2.09f, 1.15f, -1.15f, 2.62f, -2.62f, 3.14f
     };
     static const float k_radii[3] = { 1.4f, 2.5f, 3.8f };
 
-    // A slightly shifted threat view (1.5 wu sideways each way) so we prefer solid corners over thin posts.
     real_point3d peek_l = { threat_eye.x - ty * 1.5f, threat_eye.y + tx * 1.5f, threat_eye.z };
     real_point3d peek_r = { threat_eye.x + ty * 1.5f, threat_eye.y - tx * 1.5f, threat_eye.z };
     real_vector3d to_pl = { peek_l.x - threat_eye.x, peek_l.y - threat_eye.y, 0.0f };
@@ -42,17 +44,21 @@ static bool bot_find_local_cover(const real_point3d &my_pos, const real_point3d 
     float walk_k = (g_phys.walk_k > 0.3f) ? g_phys.walk_k : k_bot_steep;
     float best_score = 1e30f;
     bool found = false;
+    bool best_crouch = false;
     real_point3d best_pt = my_pos;
 
-    real_point3d my_chest = { my_pos.x, my_pos.y, my_pos.z + 0.52f };
+    real_point3d my_chest = { my_pos.x, my_pos.y, my_pos.z + 0.56f };
 
     for (int a = 0; a < 9; a++) {
         float ang = threat_yaw + k_rel_angles[a];
         float ca = cosf(ang), sa = sinf(ang);
-        // Check how far we can walk cleanly in this direction without hitting a wall at chest height.
-        real_vector3d max_ray = { ca * 4.2f, sa * 4.2f, 0.0f };
-        float hit_t = 1.0f;
-        float clear_dist = bot_ray_solid(my_chest, max_ray, ignore_unit, &hit_t) ? (hit_t * 4.2f - 0.38f) : 4.2f;
+        // Slope-aware clearance ray: test both horizontal and slightly uphill (+0.45 wu) so ramps/stairs aren't rejected!
+        real_vector3d horiz_ray = { ca * 4.2f, sa * 4.2f, 0.0f };
+        real_vector3d slope_ray = { ca * 4.2f, sa * 4.2f, 0.55f };
+        float hit_h = 1.0f, hit_s = 1.0f;
+        float clear_h = bot_ray_solid(my_chest, horiz_ray, ignore_unit, &hit_h) ? (hit_h * 4.2f - 0.38f) : 4.2f;
+        float clear_s = bot_ray_solid(my_chest, slope_ray, ignore_unit, &hit_s) ? (hit_s * 4.2f - 0.38f) : 4.2f;
+        float clear_dist = (clear_s > clear_h) ? clear_s : clear_h;
         if (clear_dist < 1.1f)
             continue;
 
@@ -64,44 +70,56 @@ static bool bot_find_local_cover(const real_point3d &my_pos, const real_point3d 
                 else
                     break;
             }
-            real_point3d probe = { my_pos.x + ca * r, my_pos.y + sa * r, my_pos.z + 0.65f };
-            real_vector3d down = { 0.0f, 0.0f, -2.0f };
+            real_point3d probe = { my_pos.x + ca * r, my_pos.y + sa * r, my_pos.z + 1.05f };
+            real_vector3d down = { 0.0f, 0.0f, -2.5f };
             float ft = 1.0f, flvl = 1.0f;
             if (!bot_ray_solid(probe, down, ignore_unit, &ft, &flvl) || flvl < walk_k)
                 continue;
-            real_point3d cand = { probe.x, probe.y, probe.z - ft * 2.0f };
-            if (fabsf(cand.z - my_pos.z) > 0.9f || bot_out_of_bounds(cand))
+            real_point3d cand = { probe.x, probe.y, probe.z - ft * 2.5f };
+            if (fabsf(cand.z - my_pos.z) > 1.05f || bot_out_of_bounds(cand))
                 continue;
-            // When the walkable surface is ready, prefer spots on verified floor (stops tucking onto ledges/rims).
             if (g_surf.ready && surf_find(cand, 1, 0.9f) < 0)
                 continue;
-            // Verify ground continuity halfway so we don't pick across a pit or railing gap.
-            real_point3d mid = { my_pos.x + ca * (r * 0.5f), my_pos.y + sa * (r * 0.5f), my_pos.z + 0.65f };
+            // Verify ground continuity halfway AND actual path clearance at candidate's slope height!
+            real_point3d mid = { my_pos.x + ca * (r * 0.5f), my_pos.y + sa * (r * 0.5f), my_pos.z + 1.05f };
             float mt = 1.0f, mlvl = 1.0f;
             if (!bot_ray_solid(mid, down, ignore_unit, &mt, &mlvl) || mlvl < walk_k)
                 continue;
-            float mid_z = mid.z - mt * 2.0f;
-            if (fabsf(mid_z - my_pos.z) > 0.8f || fabsf(cand.z - mid_z) > 0.8f)
+            float mid_z = mid.z - mt * 2.5f;
+            if (fabsf(mid_z - my_pos.z) > 0.85f || fabsf(cand.z - mid_z) > 0.85f)
+                continue;
+            real_vector3d to_cand_body = { cand.x - my_chest.x, cand.y - my_chest.y, (cand.z + 0.52f) - my_chest.z };
+            if (bot_ray_solid(my_chest, to_cand_body, ignore_unit, 0))
                 continue;
 
-            // Does solid cover (static world OR Forge crates/structures) block LOS from the threat to `cand`?
-            real_vector3d to_low = { cand.x - threat_eye.x, cand.y - threat_eye.y, (cand.z + 0.32f) - threat_eye.z };
+            // Crouch-aware cover check: standing cover blocks both low (+0.34) and high (+0.65);
+            // low half-walls/crates that block crouch height (+0.38) are valid crouch cover!
+            real_vector3d to_low = { cand.x - threat_eye.x, cand.y - threat_eye.y, (cand.z + 0.36f) - threat_eye.z };
             real_vector3d to_hi = { cand.x - threat_eye.x, cand.y - threat_eye.y, (cand.z + 0.65f) - threat_eye.z };
-            if (!bot_ray_solid(threat_eye, to_low, ignore_unit, 0) || !bot_ray_solid(threat_eye, to_hi, ignore_unit, 0))
+            bool blk_low = bot_ray_solid(threat_eye, to_low, ignore_unit, 0);
+            if (!blk_low)
                 continue;
+            bool blk_hi = bot_ray_solid(threat_eye, to_hi, ignore_unit, 0);
+            bool crouch_only = !blk_hi;
 
-            // Score: closer is much better (fast duck behind corner), solid against slight enemy strafe is better,
-            // and staying near the objective (e.g., hill) is rewarded.
-            float score = r * 1.1f;
+            float score = r * 1.1f + (crouch_only ? 0.65f : 0.0f);
+            float check_h = crouch_only ? 0.36f : 0.62f;
             if (pl_ok) {
-                real_vector3d to_c = { cand.x - peek_l.x, cand.y - peek_l.y, (cand.z + 0.62f) - peek_l.z };
+                real_vector3d to_c = { cand.x - peek_l.x, cand.y - peek_l.y, (cand.z + check_h) - peek_l.z };
                 if (!bot_ray_solid(peek_l, to_c, ignore_unit, 0))
                     score += 1.4f;
             }
             if (pr_ok) {
-                real_vector3d to_c = { cand.x - peek_r.x, cand.y - peek_r.y, (cand.z + 0.62f) - peek_r.z };
+                real_vector3d to_c = { cand.x - peek_r.x, cand.y - peek_r.y, (cand.z + check_h) - peek_r.z };
                 if (!bot_ray_solid(peek_r, to_c, ignore_unit, 0))
                     score += 1.4f;
+            }
+            // Multi-threat awareness: heavily penalize spots exposed to a 2nd/3rd visible enemy!
+            for (int ei = 0; ei < extra_count; ei++) {
+                real_point3d ee = { extra_threats[ei].x, extra_threats[ei].y, extra_threats[ei].z + 0.55f };
+                real_vector3d to_e = { cand.x - ee.x, cand.y - ee.y, (cand.z + check_h) - ee.z };
+                if (!bot_ray_solid(ee, to_e, ignore_unit, 0))
+                    score += 4.5f;
             }
             if (keep_near) {
                 float lost = vec_dist_2d(cand, *keep_near) - vec_dist_2d(my_pos, *keep_near);
@@ -111,15 +129,17 @@ static bool bot_find_local_cover(const real_point3d &my_pos, const real_point3d 
             if (score < best_score) {
                 best_score = score;
                 best_pt = cand;
+                best_crouch = crouch_only;
                 found = true;
             }
-            // Once we found solid local cover along this angle, no need to test further out on the same ray.
             break;
         }
     }
 
     if (found) {
         *out_pos = best_pt;
+        if (out_needs_crouch)
+            *out_needs_crouch = best_crouch;
         return true;
     }
     return false;
@@ -131,8 +151,13 @@ static bool bot_find_local_cover(const real_point3d &my_pos, const real_point3d 
 static bool bot_should_disengage_for_cover(float cur_shield, bool has_enemy, float enemy_shield, float enemy_dist,
     bool holding_melee_only, bool in_objective_area, bool objective_push, bool recently_hit, int nearby_enemies)
 {
-    if (holding_melee_only)
-        return false;
+    if (holding_melee_only) {
+        // Inside close melee/footsies range, stay in the fight; caught in the open against distant fire with low
+        // shields, duck behind cover to recharge and force an ambush instead of W-keying to death.
+        if (has_enemy && enemy_dist < 4.8f)
+            return false;
+        return cur_shield <= 0.35f && (recently_hit || (has_enemy && enemy_dist >= 4.8f));
+    }
     // Healthy shields: keep fighting.
     if (cur_shield > 0.38f)
         return false;

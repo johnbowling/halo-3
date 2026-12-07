@@ -40,6 +40,7 @@
 #include "game/player_interaction.h"
 #include "items/weapon_definitions.h"
 #include "camera/camera_field_of_view_setting.h"
+#include "camera/camera_crosshair_setting.h"
 // @address 0x9a590 ?first_person_camera_deterministic@@YAXJPATreal_point3d@@PATreal_vector3d@@@Z
 // @address 0x8c42a0 ?g_camera_globals@@3Us_camera_globals@@A
 // @address 0x761454 ?g_observer_default_field_of_view@@3MA
@@ -236,7 +237,8 @@ void c_first_person_camera::update(long user_index, float elapsed_time, s_observ
                 &player_control_globals->states[user_index].action.look, &forward);
         first_person_camera_for_unit_and_vector(m_target, &forward, command);
         real_point2d crosshair = global_game_globals->player_control[0].crosshair_location;
-        set_real_vector2d(&command->focus_offset, 1.0f, crosshair.y);
+        // PC: the Crosshair Position setting (camera/camera_crosshair_setting.h); focus_offset.i stays 1.0 for CHUD perspective.
+        set_real_vector2d(&command->focus_offset, 1.0f, camera_crosshair_setting_vertical_offset(crosshair.y));
         long object_index = m_target;
         unit_datum *unit = first_person_camera_unit_get_absolute(object_index);
         short zoom_level = unit->unit.zoom_level;

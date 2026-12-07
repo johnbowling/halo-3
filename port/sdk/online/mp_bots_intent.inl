@@ -1,24 +1,41 @@
-// ---- Phase 5: Intent Commitment & Hysteresis ----
-// (Included by mp_bots.cpp; not compiled on its own.)
+// ---- Unified Decision & Intent Arbiter (Milestone 3) ----
+// (Included by mp_bots.cpp inside its anonymous namespace; not compiled on its own.)
 //
-// Replaces tick-by-tick flip-flopping with human "assess -> commit -> execute -> re-assess" pacing:
-//   1. Cover commitment & anti-oscillation: once a bot commits to ducking behind cover, it avoids repicking
-//      a new corner every 0.5 s (min 35-tick repick cooldown, capped at 2 repicks before standing and fighting)
-//      and enforces a short post-exit hysteresis cooldown (60 ticks, or 90 after failed repicks) so bots
-//      never dither back and forth across a hill/doorway edge unless they drop to one-shot shields (<= 0.12).
-//   2. Non-combat travel commitment: between fights, non-urgent destinations (roam, gunfire, chase, plans,
-//      optional pickups) are held for a short commitment window (60 ticks / 2 s) instead of whipping 180 deg
-//      mid-stride when two low-priority pulls flicker. Enemies, cover, vehicles, carrying, high-priority
-//      objectives, and stuck recovery always preempt immediately.
+// Consolidates the competing navigation/behavior pulls (cover retreat, vehicle boarding, combat engagement,
+// objective execution, weapon/powerup pickups, strategic plans, chase/radar, gunfire investigation,
+// vantage holding, and roaming) into ONE scored intent arbiter with:
+//   1. Cover commitment & anti-oscillation (min repick interval, repick cap, post-exit cooldown).
+//   2. Single scored utility competition across all active candidate intents.
+//   3. Clean commitment hysteresis + anti-180-deg reversal damping so bots follow through on strides
+//      and stop flip-flopping between similarly scored destinations.
+//   4. Immediate emergency interrupts (heavy incoming fire / low shields, immediate point-blank threat,
+//      carry-state change, urgent objective shift, or stuck/stalled recovery).
 
 enum {
     _intent_none = 0,
-    _intent_objective = 1,
-    _intent_pickup = 2,
-    _intent_plan = 3,
-    _intent_chase = 4,
-    _intent_action = 5,
-    _intent_roam = 6,
+    _intent_cover = 1,
+    _intent_board = 2,
+    _intent_engage = 3,
+    _intent_objective = 4,
+    _intent_pickup = 5,
+    _intent_plan = 6,
+    _intent_chase = 7,
+    _intent_action = 8,
+    _intent_hold = 9,
+    _intent_roam = 10,
+};
+
+struct s_bot_intent_cand {
+    int kind;               // _intent_*
+    float score;            // unified utility score (0..12)
+    real_point3d target;    // destination
+    int mode;               // e_bot_mode
+    bool holding;           // hold position at target instead of active route
+    bool approach_by_route; // route around walls/levels toward combat target
+    bool to_fight_spot;     // climb to high-ground perch mid-fight
+    bool task_through;      // keep moving to objective while shooting on the way
+    bool emergency;         // bypasses hysteresis immediately
+    int sub_id;             // disambiguator (e.g. plan kind, task kind)
 };
 
 struct s_bot_intent_state {
@@ -30,13 +47,18 @@ struct s_bot_intent_state {
     long cover_repick_after;
     long cover_cooldown_until;
     int cover_repick_count;
-    // Travel-goal commitment
-    int travel_kind;
-    real_point3d travel_pos;
-    int travel_mode;
-    long travel_commit_until;
-    float travel_best_dist;
-    long travel_progress_tick;
+    // Unified committed intent
+    int cur_kind;
+    int cur_sub_id;
+    real_point3d cur_pos;
+    int cur_mode;
+    bool cur_holding;
+    long commit_tick;
+    long commit_until;
+    float best_dist;
+    long progress_tick;
+    bool last_carried;
+    int last_task_kind;
 };
 
 static s_bot_intent_state g_bot_intent[16];
@@ -67,7 +89,7 @@ static void bot_intent_on_cover_enter(int abs_idx, long unit_index, long now_tic
     s.cover_enter_tick = now_tick;
     s.cover_repick_after = now_tick + 35;
     s.cover_repick_count = 0;
-    s.travel_kind = _intent_none;
+    s.cur_kind = _intent_cover;
 }
 
 static void bot_intent_on_cover_exit(int abs_idx, long unit_index, long now_tick, bool failed_no_cover)
@@ -75,11 +97,11 @@ static void bot_intent_on_cover_exit(int abs_idx, long unit_index, long now_tick
     s_bot_intent_state &s = bot_intent_get(abs_idx, unit_index, now_tick);
     s.in_cover = false;
     s.cover_cooldown_until = now_tick + (failed_no_cover ? 90 : 60);
+    if (s.cur_kind == _intent_cover)
+        s.cur_kind = _intent_none;
 }
 
 // Gates cover repicks so a bot behind a pillar/corner doesn't ping-pong between two spots every 0.5 s.
-// Returns true if a repick is permitted right now. Sets *out_give_up = true if the repick cap is reached
-// (caller should drop cover and stand & fight).
 static bool bot_intent_allow_cover_repick(int abs_idx, long unit_index, long now_tick, bool has_cover, bool exposed,
     bool *out_give_up)
 {
@@ -102,44 +124,137 @@ static bool bot_intent_allow_cover_repick(int abs_idx, long unit_index, long now
     return true;
 }
 
-// Stabilizes non-combat travel destinations so bots follow through on a stride instead of flipping 180 deg
-// between two low-priority pulls. Combat, cover, vehicles, carrying, high-priority objectives, and stuck
-// recovery bypass and clear the commitment immediately.
-static void bot_intent_arbitrate_travel(int abs_idx, long unit_index, long now_tick, const real_point3d &my_pos,
-    bool urgent_override, bool just_stuck, int cand_kind, real_point3d *io_target, int *io_mode)
+// Unified scored intent arbiter: chooses one winning intent from `cands[0..count-1]` using utility scoring,
+// commitment hysteresis, anti-reversal damping, and immediate emergency interrupts.
+static bool bot_intent_decide(int abs_idx, long unit_index, long now_tick, const real_point3d &my_pos,
+    const real_vector3d &my_vel, bool carried, int task_kind, bool just_stuck, bool emergency_interrupt,
+    const s_bot_intent_cand *cands, int count, s_bot_intent_cand *out_win)
 {
+    if (count <= 0)
+        return false;
     s_bot_intent_state &s = bot_intent_get(abs_idx, unit_index, now_tick);
-    if (urgent_override || just_stuck || cand_kind == _intent_none) {
-        s.travel_kind = _intent_none;
-        return;
+
+    bool carry_changed = (carried != s.last_carried);
+    bool task_changed_urg = (task_kind != s.last_task_kind &&
+        (task_kind == _bot_task_carry || task_kind == _bot_task_take || task_kind == _bot_task_stand));
+    s.last_carried = carried;
+    s.last_task_kind = task_kind;
+
+    // Check whether our currently committed travel/hold intent is still active, arrived, or stalled.
+    bool cur_valid = (s.cur_kind != _intent_none);
+    bool cur_stalled = false;
+    bool cur_arrived = false;
+    if (cur_valid) {
+        if (!s.cur_holding) {
+            float d = vec_dist(my_pos, s.cur_pos);
+            cur_arrived = (vec_dist_2d(my_pos, s.cur_pos) < 1.8f && fabsf(my_pos.z - s.cur_pos.z) < 1.6f);
+            if (d < s.best_dist - 0.7f) {
+                s.best_dist = d;
+                s.progress_tick = now_tick;
+            }
+            cur_stalled = (now_tick - s.progress_tick >= 85);
+        }
+        if (just_stuck || cur_stalled || carry_changed || task_changed_urg || emergency_interrupt)
+            cur_valid = false;
     }
-    if (s.travel_kind != _intent_none) {
-        float dist_cur = vec_dist(my_pos, s.travel_pos);
-        bool arrived = (vec_dist_2d(my_pos, s.travel_pos) < 1.8f && fabsf(my_pos.z - s.travel_pos.z) < 1.6f);
-        if (dist_cur < s.travel_best_dist - 0.8f) {
-            s.travel_best_dist = dist_cur;
-            s.travel_progress_tick = now_tick;
+
+    // Current horizontal movement direction for anti-180-deg reversal damping (only outside active combat).
+    float vspd = sqrtf(my_vel.i * my_vel.i + my_vel.j * my_vel.j);
+    float vdx = (vspd > 0.65f) ? (my_vel.i / vspd) : 0.0f;
+    float vdy = (vspd > 0.65f) ? (my_vel.j / vspd) : 0.0f;
+
+    int best_idx = -1;
+    float best_eval = -1e9f;
+    for (int i = 0; i < count; i++) {
+        const s_bot_intent_cand &c = cands[i];
+        float eval = c.score;
+
+        // Commitment hysteresis bonus for staying with our current intent (prevents ping-ponging!).
+        if (cur_valid && !cur_arrived) {
+            bool same_kind = (c.kind == s.cur_kind);
+            bool same_sub = (c.sub_id == s.cur_sub_id);
+            bool same_spot = (vec_dist_2d(c.target, s.cur_pos) < 4.5f);
+            if (same_kind && (same_sub || same_spot || c.kind == _intent_engage || c.kind == _intent_objective)) {
+                long age = now_tick - s.commit_tick;
+                // Strong lock during first 2.5s (75 ticks), softer stickiness up to 5s (150 ticks).
+                float bonus = (age < 75) ? 1.25f : ((age < 150) ? 0.65f : 0.30f);
+                if (c.kind == _intent_hold)
+                    bonus += 0.35f; // don't break a good vantage hold for minor noise
+                eval += bonus;
+            }
         }
-        bool stalled = (now_tick - s.travel_progress_tick >= 90);
-        // Same destination area (e.g. a moving chase target or refined node): smoothly track without resetting.
-        bool same_area = (cand_kind == s.travel_kind && vec_dist_2d(*io_target, s.travel_pos) < 3.5f);
-        // Strictly higher-priority objective/pickup preempts casual roaming/gunfire.
-        bool higher_urgent = (cand_kind <= _intent_pickup && cand_kind < s.travel_kind);
-        if (same_area) {
-            s.travel_pos = *io_target;
-            s.travel_mode = *io_mode;
-            return;
+
+        // Anti-reversal damping: out-of-combat non-emergency candidates that whip > 120 deg behind our
+        // current stride must beat our current path by a clear margin so bots don't ping-pong 180 deg!
+        if (!c.emergency && !c.holding && vspd > 0.65f &&
+            c.kind >= _intent_pickup && c.kind != _intent_engage && c.kind != _intent_cover)
+        {
+            float tx = c.target.x - my_pos.x, ty = c.target.y - my_pos.y;
+            float td = sqrtf(tx * tx + ty * ty);
+            if (td > 3.0f) {
+                float dot = (tx * vdx + ty * vdy) / td;
+                if (dot < -0.50f) // > 120 deg reversal
+                    eval -= 0.90f;
+                else if (dot < 0.0f) // 90..120 deg sharp turn
+                    eval -= 0.30f;
+            }
         }
-        if (!arrived && !stalled && !higher_urgent && now_tick < s.travel_commit_until) {
-            *io_target = s.travel_pos;
-            *io_mode = s.travel_mode;
-            return;
+
+        if (eval > best_eval) {
+            best_eval = eval;
+            best_idx = i;
         }
     }
-    s.travel_kind = cand_kind;
-    s.travel_pos = *io_target;
-    s.travel_mode = *io_mode;
-    s.travel_commit_until = now_tick + 60;
-    s.travel_best_dist = vec_dist(my_pos, *io_target);
-    s.travel_progress_tick = now_tick;
+
+    if (best_idx < 0)
+        return false;
+
+    const s_bot_intent_cand &win = cands[best_idx];
+
+    // If we are still within our short non-combat stride commitment window and the new winner is NOT
+    // an emergency / combat / cover / objective upgrade, keep gliding smoothly toward our committed spot.
+    if (cur_valid && !cur_arrived && !win.emergency &&
+        s.cur_kind >= _intent_pickup && win.kind >= _intent_pickup &&
+        now_tick < s.commit_until && win.kind != s.cur_kind)
+    {
+        // Only preempt mid-stride if the new candidate is genuinely much better (+1.1 utility).
+        bool found_cur = false;
+        float cur_score = -1e9f;
+        for (int i = 0; i < count; i++) {
+            if (cands[i].kind == s.cur_kind &&
+                (cands[i].sub_id == s.cur_sub_id || vec_dist_2d(cands[i].target, s.cur_pos) < 4.5f))
+            {
+                found_cur = true;
+                cur_score = cands[i].score;
+                *out_win = cands[i];
+                break;
+            }
+        }
+        if (found_cur && win.score < cur_score + 1.10f) {
+            s.cur_pos = out_win->target;
+            s.cur_mode = out_win->mode;
+            s.cur_holding = out_win->holding;
+            return true;
+        }
+    }
+
+    *out_win = win;
+    bool same_as_cur = (win.kind == s.cur_kind &&
+        (win.sub_id == s.cur_sub_id || vec_dist_2d(win.target, s.cur_pos) < 4.5f));
+    if (!same_as_cur || cur_arrived || !cur_valid) {
+        s.cur_kind = win.kind;
+        s.cur_sub_id = win.sub_id;
+        s.cur_pos = win.target;
+        s.cur_mode = win.mode;
+        s.cur_holding = win.holding;
+        s.commit_tick = now_tick;
+        s.commit_until = now_tick + (win.holding ? 90 : 75); // 2.5..3.0s commitment window
+        s.best_dist = vec_dist(my_pos, win.target);
+        s.progress_tick = now_tick;
+    } else {
+        s.cur_pos = win.target;
+        s.cur_mode = win.mode;
+        s.cur_holding = win.holding;
+    }
+    return true;
 }

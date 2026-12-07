@@ -1973,6 +1973,25 @@ function storageReply(sock, status, body) {
     ]));
 }
 
+// The file in an upload and its type. The game sends it as the one file of a form (Content-Type multipart/form-data,
+// the file's own type in its part's headers); a plain body is taken as it is.
+function uploadPart(head, body) {
+    const type = (/\r\ncontent-type:\s*([^\r]*)/i.exec(head) || [])[1] || '';
+    const boundary = (/^multipart\/form-data;.*boundary="?([^";]+)"?/i.exec(type) || [])[1];
+    if (!boundary)
+        return { type, data: body };
+    const open = body.indexOf('--' + boundary);
+    const start = open < 0 ? -1 : body.indexOf('\r\n\r\n', open);
+    if (start < 0)
+        return { type: '', data: Buffer.alloc(0) };
+    const partHead = body.subarray(open, start).toString('latin1');
+    const close = body.indexOf('\r\n--' + boundary, start + 4);
+    return {
+        type: (/\r\ncontent-type:\s*([^\r]*)/i.exec(partHead) || [])[1] || '',
+        data: body.subarray(start + 4, close < 0 ? body.length : close),
+    };
+}
+
 const storage = net.createServer((sock) => {
     let buf = Buffer.alloc(0);
     sock.setTimeout(15000, () => sock.destroy());
@@ -1998,9 +2017,9 @@ const storage = net.createServer((sock) => {
         } else if (method === 'POST' && /^\/upload_server\/stats\.ashx$/i.test(p)) {
             // the game sends its campaign results and matchmaking quality here too: only a multiplayer game is kept.
             // Always DONE: the game would only send it again.
-            const type = (/\r\ncontent-type:\s*([^\r]*)/i.exec(head) || [])[1] || '';
-            if (/x-halo3-multi/i.test(type)) {
-                const why = routeGameResult(buf.subarray(end + 4, end + 4 + length), plainIp(sock.remoteAddress));
+            const part = uploadPart(head, buf.subarray(end + 4, end + 4 + length));
+            if (/x-halo3-multi/i.test(part.type)) {
+                const why = routeGameResult(part.data, plainIp(sock.remoteAddress));
                 if (why)
                     log('game result not kept:', why);
             }

@@ -77,7 +77,7 @@ static void bot_assess_threat(long now_tick, const s_bot_brain &brain, const rea
             out->kind = veh_type_flies(v->type) ? _threat_air : (heavy ? _threat_heavy : _threat_light);
             // (A vehicle's guns carry a long way: all they can do out to 45 world units, less beyond.)
             float range = dist < 45.0f ? 1.0f : (dist < 85.0f ? 1.0f - (dist - 45.0f) / 40.0f * 0.6f : 0.4f);
-            if (role == _veh_seat_driver && veh_type_driver_armed(v->type)) {
+            if (role == _veh_seat_driver && veh_is_driver_armed(*v)) {
                 danger = (heavy ? 3.6f : 2.6f) * range;
             } else if (role == _veh_seat_gunner) {
                 danger = 2.8f * range;
@@ -89,7 +89,7 @@ static void bot_assess_threat(long now_tick, const s_bot_brain &brain, const rea
                 danger *= 0.8f;
             }
             // (A gun pointing the other way is a good deal less to worry about, and a chance to move.)
-            if (facing < 0.0f && (role == _veh_seat_gunner || (role == _veh_seat_driver && veh_type_driver_armed(v->type))))
+            if (facing < 0.0f && (role == _veh_seat_gunner || (role == _veh_seat_driver && veh_is_driver_armed(*v))))
                 danger *= 0.6f;
             armour = heavy ? 0.12f : 0.6f;
             // (Something that takes a vehicle apart: a rocket, a laser, a missile.)

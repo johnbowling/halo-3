@@ -731,6 +731,9 @@ bool c_gui_screen_pregame_lobby::handle_dialog_result(const c_dialog_result_mess
     return handled;
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" long port_squad_session_human_peer_count(void);
+#endif
 bool c_gui_screen_pregame_lobby::handle_back_out(e_controller_index controller_index)
 {
     long dialog_name = -1;
@@ -738,7 +741,12 @@ bool c_gui_screen_pregame_lobby::handle_back_out(e_controller_index controller_i
         dialog_name = g_controller_globals.controllers[controller_index].is_signed_in_to_machine()
             ? _pregame_lobby_string_back_out_lobby_local_players_with_profile
             : _pregame_lobby_string_back_out_lobby_local_players_no_profile;
+#if !defined(_XBOX) || defined(__clang__)
+    // Bots aren't a party to warn about leaving (issue #10): only other real players are.
+    } else if (port_squad_session_human_peer_count() > 1) {
+#else
     } else if (network_squad_session_get_peer_count() > 1) {
+#endif
         dialog_name = _pregame_lobby_string_back_out_lobby_remote_players;
     } else {
         user_interface_leave_squad(true);

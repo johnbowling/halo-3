@@ -40,9 +40,17 @@ e_life_cycle_state_transition_type c_life_cycle_state_handler_joining::update_fo
 }
 // @address 0x3e33d0 ?update@c_life_cycle_state_handler_leaving@@UAAXXZ
 // The update slot of this class's vtable (0x44498 + 4; its get_state_string 0x3a1750 is the leaving handler's).
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" void port_bots_host_leaving(void *network_session);
+#endif
 void c_life_cycle_state_handler_leaving::update()
 {
     c_network_session *session = m_manager->m_active_squad_session;
+#if !defined(_XBOX) || defined(__clang__)
+    // This game's bots leave with it; the session can't be handed to a bot (mp_bots.cpp, issue #10).
+    if (!session->disconnected() && !session->leaving_session())
+        port_bots_host_leaving(session);
+#endif
     if (m_leaving_41) {
         if (session->disconnected()) m_flags |= 1;
         else if (!session->leaving_session()) {

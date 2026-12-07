@@ -28,6 +28,7 @@ enum {
     _plan_push,
     _plan_investigate,
     _plan_relocate,
+    _plan_control, // rotate to contest / grab a power weapon, powerup (OS/Camo), or strong equipment pad
 };
 
 // ---- What the side knows ----
@@ -340,6 +341,12 @@ struct s_plan_ctx {
     bool lost_target_now;     // the enemy it was fighting went out of sight this tick
     bool action_heard;        // gunfire to go and look at
     real_point3d action_pos;
+    long primary_def;         // held primary weapon def (for power-pad control decisions)
+    long other_def;           // held secondary weapon def
+    float held_value;
+    float other_value;
+    bool has_equipment;
+    bool game_obj_first;      // game type weights objectives over kills
 };
 
 static bool plan_task_allows(const s_plan_ctx &c, const real_point3d &where)
@@ -351,7 +358,7 @@ static bool plan_task_allows(const s_plan_ctx &c, const real_point3d &where)
     return !c.task_roam || game_post_allows(*c.task, where);
 }
 
-static const char *const k_plan_names[] = { "none", "hunt", "support", "push", "investigate", "relocate" };
+static const char *const k_plan_names[] = { "none", "hunt", "support", "push", "investigate", "relocate", "control" };
 
 static void plan_end(s_bot_brain &brain, const s_plan_ctx &c, int why)
 {
@@ -369,6 +376,7 @@ static void plan_end(s_bot_brain &brain, const s_plan_ctx &c, int why)
     brain.plan_player = -1;
     brain.plan_mate = -1;
     brain.plan_node = -1;
+    brain.control_pad_idx = -1;
     brain.plan_think_tick = c.now_tick + ((why == 31 || why == 33) ? 30 : 10);
 }
 
@@ -383,7 +391,8 @@ static void plan_start(s_bot_brain &brain, const s_plan_ctx &c, int kind, int pl
     brain.plan_kind = kind;
     brain.plan_player = player;
     brain.plan_mate = mate;
-    brain.plan_pos = (node >= 0) ? g_nav.nodes[node].pos : pos;
+    brain.control_pad_idx = (kind == _plan_control) ? (short)player : (short)-1;
+    brain.plan_pos = (node >= 0 && kind != _plan_control) ? g_nav.nodes[node].pos : pos;
     brain.plan_pos_tick = pos_tick;
     brain.plan_node = node;
     brain.plan_since = c.now_tick;
@@ -451,12 +460,68 @@ static bool bot_plan_tick(s_bot_brain &brain, const s_plan_ctx &c, real_point3d 
         case _plan_relocate:
             off = (age > 450);
             break;
+        case _plan_control: {
+            int pi = brain.plan_player;
+            if (pi < 0 || pi >= g_pad_count || !g_pads[pi].valid || age > 750) {
+                off = true;
+            } else {
+                const s_bot_power_pad &pad = g_pads[pi];
+                if (pad.kind == _bot_pad_weapon && (pad.def_index == c.primary_def || pad.def_index == c.other_def))
+                    off = true;
+                else if (pad.kind == _bot_pad_equip && c.has_equipment)
+                    off = true;
+                else if (slot >= 0 && pad.side[slot].known_empty && pad.side[slot].next_spawn_tick - now > 390)
+                    off = true; // observed empty and > 13s until respawn
+            }
+            break;
+        }
         }
         if (off) {
             plan_end(brain, c, off_why ? off_why : 3);
-        } else if (vec_dist_2d(c.my_pos, brain.plan_pos) < 2.5f && fabsf(c.my_pos.z - brain.plan_pos.z) < 2.0f) {
+        } else if (vec_dist_2d(c.my_pos, brain.plan_pos) < 2.2f && fabsf(c.my_pos.z - brain.plan_pos.z) < 1.8f) {
             // Got there.
-            if (brain.plan_kind == _plan_hunt && brain.plan_stage == 0 && brain.plan_player == (int)(brain.recent_target_player_index & 0xFFFF)) {
+            if (brain.plan_kind == _plan_control) {
+                // At the power pad: fairly check live presence right here so we never end early before picking it up
+                // and never loop back onto an already-empty pad.
+                int pi = brain.plan_player;
+                bool present = (pi >= 0 && pi < g_pad_count) ? bot_pad_item_present(g_pads[pi]) : false;
+                if (!present && pi >= 0 && pi < g_pad_count && slot >= 0 && !g_pads[pi].side[slot].known_empty) {
+                    s_bot_pad_side_mem &mem = g_pads[pi].side[slot];
+                    long interval = (mem.learned_interval > 0) ? mem.learned_interval : g_pads[pi].nominal_interval;
+                    bool fresh_take = (mem.last_seen_present > 0 && now - mem.last_seen_present <= 180);
+                    mem.known_empty = true;
+                    mem.empty_since_tick = now;
+                    mem.next_spawn_tick = now + (fresh_take ? interval : (interval * 65L) / 100L);
+                }
+                if (present) {
+                    // Item is sitting right here: keep _plan_control active for up to 2.5s so weapon swap + Action grab completes!
+                    if (brain.plan_stage == 0) {
+                        brain.plan_stage = 1;
+                        brain.plan_progress_tick = now;
+                    } else if (now - brain.plan_progress_tick > 75) {
+                        brain.plan_failed_kind = _plan_control;
+                        brain.plan_failed_pos = brain.plan_pos;
+                        brain.plan_failed_until = now + 450;
+                        plan_end(brain, c, 2);
+                    }
+                } else {
+                    bool waiting_spawn = (pi >= 0 && pi < g_pad_count && slot >= 0 &&
+                        g_pads[pi].side[slot].known_empty &&
+                        g_pads[pi].side[slot].next_spawn_tick - now <= 300 &&
+                        g_pads[pi].side[slot].next_spawn_tick >= now - 60);
+                    if (waiting_spawn && age < 600) {
+                        if (brain.plan_node >= 0 && brain.plan_node < g_nav.count) {
+                            brain.hold_node = brain.plan_node;
+                            brain.hold_until_tick = now + 45;
+                            brain.hold_spot = g_nav.nodes[brain.plan_node].pos;
+                        }
+                        brain.plan_progress_tick = now;
+                    } else {
+                        plan_end(brain, c, 1);
+                        brain.plan_think_tick = now + 45;
+                    }
+                }
+            } else if (brain.plan_kind == _plan_hunt && brain.plan_stage == 0 && brain.plan_player == (int)(brain.recent_target_player_index & 0xFFFF)) {
                 // Nobody here: on the way he was going, once.
                 float vx = brain.last_known_enemy_vel.i, vy = brain.last_known_enemy_vel.j;
                 float vl = sqrtf(vx * vx + vy * vy);
@@ -611,6 +676,19 @@ static bool bot_plan_tick(s_bot_brain &brain, const s_plan_ctx &c, real_point3d 
             float d = vec_dist(c.my_pos, c.action_pos);
             consider(_plan_investigate, 1.5f - d * 0.02f, -1, -1,
                 brain.plan_kind == _plan_investigate ? brain.plan_pos : c.action_pos, now);
+        }
+        // Rotate to contest / time a power weapon, powerup (Overshield / Active Camo), or strong equipment pad!
+        {
+            float pad_score = 0.0f;
+            real_point3d pad_pos = c.my_pos;
+            int pad_node = -1;
+            int pad_idx = bot_control_best_pad(c.abs, c.side, c.my_pos, now, c.primary_def, c.other_def,
+                c.held_value, c.other_value, c.has_equipment, c.game_obj_first, &pad_score, &pad_pos, &pad_node);
+            if (pad_idx >= 0) {
+                consider(_plan_control, pad_score, pad_idx, -1, pad_pos, now);
+                if (best_kind == _plan_control && best_player == pad_idx)
+                    best_node = pad_node;
+            }
         }
         // Away from a vehicle it cannot hurt.
         if (brain.big_vehicle != NONE && now - brain.big_tick <= 240 && brain.big_danger >= 2.0f &&
