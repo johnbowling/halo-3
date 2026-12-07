@@ -584,6 +584,7 @@ static struct {
     int heartbeat_started;
     int bot_telemetry_unsupported; // 1 after server returned 404 for /xlive/v1/bots/telemetry
     int bot_recording_unsupported; // 1 after server returned 404 for /xlive/v1/bots/recordings
+    char last_notice_id[64];       // last server maintenance/announcement notice shown as an in-game toast
 } g_live;
 
 static void live_log(const char *msg)
@@ -1892,6 +1893,43 @@ static void refresh_relay_if_due(void)
         port_live_post(relay_ticket_job, &generation, sizeof(generation));
 }
 
+// Shows a server-pushed announcement/maintenance toast once per unique notice id (carried on POST /xlive/v1/players).
+static void handle_server_notice(const char *resp)
+{
+    const char *notice = json_find_key(resp, "notice");
+    if (notice == 0 || *skip_ws(notice) != '{')
+        return;
+    char id[64], title[GUIDE_LABEL], text[GUIDE_LABEL * 2], hint[GUIDE_LABEL];
+    const char *id_val = json_find_key(notice, "id");
+    const char *text_val = json_find_key(notice, "text");
+    if (id_val == 0 || text_val == 0 || !json_read_string(id_val, id, sizeof(id)) || id[0] == 0 ||
+        !json_read_string(text_val, text, sizeof(text)) || text[0] == 0)
+        return;
+    const char *title_val = json_find_key(notice, "title");
+    if (title_val == 0 || !json_read_string(title_val, title, sizeof(title)) || title[0] == 0) {
+        sbuf tb;
+        sb_init(&tb, title, sizeof(title));
+        sb_str(&tb, "Server Notice");
+    }
+    const char *hint_val = json_find_key(notice, "hint");
+    if (hint_val == 0 || !json_read_string(hint_val, hint, sizeof(hint)))
+        hint[0] = 0;
+
+    int is_new = 0;
+    live_host_lock();
+    if (str_len(id) != str_len(g_live.last_notice_id) ||
+        __builtin_memcmp(id, g_live.last_notice_id, str_len(id)) != 0)
+    {
+        sbuf ib;
+        sb_init(&ib, g_live.last_notice_id, sizeof(g_live.last_notice_id));
+        sb_str(&ib, id);
+        is_new = 1;
+    }
+    live_host_unlock();
+    if (is_new)
+        guide_toast_post(GUIDE_TOAST_NOTICE, title, text, "", hint);
+}
+
 static int register_player_for(u64 xuid, const char *gamertag, const char *token, int new_instance)
 {
     u8 xnaddr[PORT_LAN_XNADDR_SIZE];
@@ -1926,8 +1964,10 @@ static int register_player_for(u64 xuid, const char *gamertag, const char *token
         sb_str(&b, ",\"newInstance\":true");
     sb_str(&b, "}");
 
-    char resp[512];
+    char resp[1024];
     int status = live_http_request_auth("POST", "/xlive/v1/players", body, token, resp, sizeof(resp));
+    if (status >= 200 && status < 300 && token != 0 && token[0] != 0)
+        handle_server_notice(resp);
     return (status >= 200 && status < 300) ? 0 : -1;
 }
 

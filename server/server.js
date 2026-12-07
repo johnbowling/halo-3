@@ -510,6 +510,43 @@ function routeAccounts(req, body) {
     return [201, { xuid: account.xuid, gamertag: account.gamertag, token }];
 }
 
+const NOTICE_FILE = path.join(DATA_DIR, 'notice.json');
+let noticeCache = { mtimeMs: -1, size: -1, data: null };
+
+// Active server-wide announcement/maintenance notice (from DATA_DIR/notice.json, managed via deploy/notice.js).
+// Returns { id, title, text, hint, expiresAt } while active, or null when missing/cleared/expired.
+function activeNotice() {
+    let st;
+    try {
+        st = fs.statSync(NOTICE_FILE);
+    } catch {
+        noticeCache = { mtimeMs: -1, size: -1, data: null };
+        return null;
+    }
+    if (st.mtimeMs !== noticeCache.mtimeMs || st.size !== noticeCache.size) {
+        let parsed = null;
+        try {
+            const raw = JSON.parse(fs.readFileSync(NOTICE_FILE, 'utf8'));
+            if (raw && typeof raw === 'object') {
+                const id = String(raw.id || '').trim().slice(0, 63);
+                const text = String(raw.text || '').trim().slice(0, 127);
+                const title = String(raw.title || 'Server Notice').trim().slice(0, 63) || 'Server Notice';
+                const hint = String(raw.hint || '').trim().slice(0, 63);
+                const expiresAt = Number(raw.expiresAt || 0);
+                if (id && text)
+                    parsed = { id, title, text, hint, expiresAt: Number.isFinite(expiresAt) ? expiresAt : 0 };
+            }
+        } catch { /* ignore malformed notice.json */ }
+        noticeCache = { mtimeMs: st.mtimeMs, size: st.size, data: parsed };
+    }
+    const n = noticeCache.data;
+    if (!n)
+        return null;
+    if (n.expiresAt > 0 && now() >= n.expiresAt)
+        return null;
+    return { id: n.id, title: n.title, text: n.text, ...(n.hint ? { hint: n.hint } : {}), ...(n.expiresAt > 0 ? { expiresAt: n.expiresAt } : {}) };
+}
+
 function routePlayers(req, body) {
     const xuid = upper(body.xuid || '');
     const machineId = upper(body.machineId || '');
@@ -537,7 +574,8 @@ function routePlayers(req, body) {
         xuid, gamertag, machineId, mac: upper(body.macAddress || ''), lastSeen: now(),
         sponsor: guest === 0 ? null : sponsorOf(xuid), ip: plainIp(req.clientIp),
     });
-    return [200, {}];
+    const notice = guest === 0 ? activeNotice() : null;
+    return [200, notice ? { notice } : {}];
 }
 
 function relayTicket(xuid) {
@@ -984,17 +1022,43 @@ function rateMatch(session, xuid) {
             players.push({ xuid: x, mu, sigma, weight: rec.skill.weight, team: rec.skill.team,
                 place: rec.skill.score === null ? 0 : rec.skill.score, left: !rec.skill.finished });
         }
-    const bySide = new Map();
+    // Quitting is a loss, as the game warns when a player goes to leave: the sides are the teams (each player its own
+    // in free-for-all), placed by where their players who stayed finished; a side that everyone left comes below all
+    // of them. Quitters still count towards their team's strength, so the players who stayed are rated for the match
+    // as it was played. A quitter whose teammates stayed is then rated again, with their team placed below every
+    // other: the match as a loss for them, whichever team won.
+    const byTeam = new Map();
     for (const pl of players) {
-        const key = pl.team + '/' + pl.place;
-        if (!bySide.has(key))
-            bySide.set(key, { place: pl.place, players: [] });
-        bySide.get(key).players.push(pl);
+        if (!byTeam.has(pl.team))
+            byTeam.set(pl.team, []);
+        byTeam.get(pl.team).push(pl);
     }
-    const sides = [...bySide.values()];
-    if (sides.length < 2 || !players.some((pl) => !pl.left))
+    if (byTeam.size < 2 || !players.some((pl) => !pl.left))
         return;
-    rateSides(sides, session.skillSettings || SKILL_DEFAULTS);
+    const placeOf = new Map(), stayed = players.filter((pl) => !pl.left).map((pl) => pl.place);
+    const bottom = Math.min(...stayed) - 1;
+    for (const [team, members] of byTeam) {
+        const finished = members.filter((pl) => !pl.left);
+        placeOf.set(team, finished.length ? Math.max(...finished.map((pl) => pl.place)) : bottom);
+    }
+    const settings = session.skillSettings || SKILL_DEFAULTS;
+    const rateTeams = (place) => {
+        const copies = new Map(players.map((pl) => [pl, { mu: pl.mu, sigma: pl.sigma, weight: pl.weight }]));
+        rateSides([...byTeam].map(([team, members]) => ({ place: place(team), players: members.map((pl) => copies.get(pl)) })),
+            settings);
+        return copies;
+    };
+    const rated = rateTeams((team) => placeOf.get(team));
+    for (const pl of players)
+        [pl.newMu, pl.newSigma] = [rated.get(pl).newMu, rated.get(pl).newSigma];
+    for (const [team, members] of byTeam) {
+        if (!members.some((pl) => pl.left) || placeOf.get(team) === bottom)
+            continue; // no quitter here, or everyone on it left (already placed last)
+        const lost = rateTeams((t) => t === team ? bottom : placeOf.get(t));
+        for (const pl of members)
+            if (pl.left)
+                [pl.newMu, pl.newSigma] = [lost.get(pl).newMu, lost.get(pl).newSigma];
+    }
     let changed = false;
     for (const pl of players) {
         let theirs = stats.get(pl.xuid);
@@ -1889,12 +1953,15 @@ async function handleApi(req, res, raw) {
 
     if (m === 'GET' && p.startsWith('/web/'))
         return routeWeb(p, url);
-    if (m === 'GET' && p === '/status')
+    if (m === 'GET' && p === '/status') {
+        const notice = activeNotice();
         return [200, {
             playersOnline: [...players.values()].filter((x) => online(x.xuid)).length,
             sessions: sessions.size, relayConsoles: relayByMac.size, accounts: accounts.size,
             dataThisMonthMB: Math.round(usage.bytes / 10485.76) / 100, monthlyLimitMB: MONTHLY_BYTES / 1048576,
+            ...(notice ? { notice } : {}),
         }];
+    }
     if (m === 'POST' && p === '/xlive/v1/accounts') {
         if (version > PROTOCOL_VERSION)
             throw new HttpError(426, 'upgrade', 'This server is older than your game.');
