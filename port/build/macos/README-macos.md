@@ -57,8 +57,10 @@ also reopen the picker with `open -a "/Applications/Halo 3.app" --args --setup`.
 New profiles start at 30 FPS with retail render resolution, draw distance, texture filtering, and shadow quality.
 Display preferences are available in the game and in the app's `halo3.ini`.
 
-Set `HALO3_PIPELINE_KEYS` to warm known pipelines for the matching shader pack. The app is signed locally
-by default. Set `SIGN_IDENTITY` to sign with an installed identity.
+Set `HALO3_PIPELINE_KEYS` to warm known pipelines for the matching shader pack. Local builds use ad hoc signing.
+For public distribution, set `SIGN_IDENTITY` to a Developer ID Application identity. The packager enables
+Hardened Runtime for executables and adds secure timestamps. Submit and staple the resulting disk image through
+Apple's notarization service. [Apple's notarization instructions](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
 
 ## Offline couch play
 
