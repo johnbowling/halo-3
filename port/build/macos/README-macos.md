@@ -42,8 +42,8 @@ port/build/macos/package.sh --x86_64 "$HOME/Applications/Halo 3 Intel.app"
 port/build/macos/package.sh --arm64 "$HOME/Applications/Halo 3 ARM64.app"
 ```
 
-The packager builds the matching asset tools with Odin when needed. Set `TOOLS_DIR` to use existing
-tools for the requested architecture or universal tools.
+Set `TOOLS_DIR` to use existing tools for the requested architecture or universal tools.
+The packager builds missing or incompatible asset tools with Odin for macOS 14.4.
 
 Open the app and select your extracted retail disc folder. The launcher prepares the game data and shaders
 on first launch and saves them under `~/Library/Application Support/Halo 3 macOS`. New profiles start at

@@ -4,6 +4,7 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
+minimum_macos=14.4
 architecture=$(uname -m)
 case ${1:-} in
   --arm64|--x86_64) architecture=${1#--}; shift ;;
@@ -22,23 +23,43 @@ if [ -e "$destination" ] || [ -L "$destination" ]; then
     echo "package.sh: destination already exists: $destination" >&2
     exit 1
 fi
+
+supports_minimum_macos() {
+    vtool -arch "$architecture" -show-build "$1" | awk -v target="$minimum_macos" '
+        $1 == "cmd" { command = $2; platform = "" }
+        $1 == "platform" { platform = $2 }
+        command == "LC_BUILD_VERSION" && platform == "MACOS" && $1 == "minos" { version = $2 }
+        command == "LC_VERSION_MIN_MACOSX" && $1 == "version" { version = $2 }
+        END {
+            if (version == "") exit 1
+            split(version, minimum, ".")
+            split(target, advertised, ".")
+            for (i = 1; i <= 3; i++) {
+                if (minimum[i] + 0 < advertised[i] + 0) exit 0
+                if (minimum[i] + 0 > advertised[i] + 0) exit 1
+            }
+        }'
+}
+
+tool_is_compatible() {
+    [ -x "$1" ] && lipo -verify_arch "$architecture" "$1" 2>/dev/null &&
+        supports_minimum_macos "$1" 2>/dev/null
+}
+
 output=${OUT_DIR:-$repo/build-pc/macos}
 tools=${TOOLS_DIR:-$output/tools-$architecture}
 if [ -z "${TOOLS_DIR:-}" ] &&
-   lipo -verify_arch "$architecture" "$output/tools/xex2pe" 2>/dev/null &&
-   lipo -verify_arch "$architecture" "$output/tools/shaderpack" 2>/dev/null; then
+   tool_is_compatible "$output/tools/xex2pe" && tool_is_compatible "$output/tools/shaderpack"; then
     tools=$output/tools
 fi
 game=$output/$game_name
 moltenvk=$output/lib/libMoltenVK.dylib
-lipo -verify_arch "$architecture" "$game"
-lipo -verify_arch "$architecture" "$moltenvk"
-mkdir -p "$tools"
-for tool in xex2pe shaderpack; do
-    if [ ! -x "$tools/$tool" ]; then
-        odin build "$repo/port/tools/$tool" -target:"$odin_target" -out:"$tools/$tool" -o:speed
+for binary in "$game" "$moltenvk"; do
+    lipo -verify_arch "$architecture" "$binary"
+    if ! supports_minimum_macos "$binary"; then
+        echo "package.sh: $binary must support macOS $minimum_macos on $architecture" >&2
+        exit 1
     fi
-    lipo -verify_arch "$architecture" "$tools/$tool"
 done
 
 mkdir -p "$(dirname "$destination")"
@@ -49,8 +70,20 @@ contents=$app/Contents
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources/Tools"
 cp "$game" "$contents/MacOS/halo3-game"
 cp "$moltenvk" "$contents/Frameworks/libMoltenVK.dylib"
-cp "$tools/xex2pe" "$tools/shaderpack" "$contents/Resources/Tools/"
-clang -arch "$architecture" -mmacosx-version-min=14.4 -O2 -fobjc-arc -framework AppKit \
+for tool in xex2pe shaderpack; do
+    bundled_tool=$contents/Resources/Tools/$tool
+    if tool_is_compatible "$tools/$tool"; then
+        cp "$tools/$tool" "$bundled_tool"
+    else
+        odin build "$repo/port/tools/$tool" -target:"$odin_target" \
+            -minimum-os-version:"$minimum_macos.0" -out:"$bundled_tool" -o:speed
+        if ! tool_is_compatible "$bundled_tool"; then
+            echo "package.sh: rebuilt $tool must support macOS $minimum_macos on $architecture" >&2
+            exit 1
+        fi
+    fi
+done
+clang -arch "$architecture" -mmacosx-version-min="$minimum_macos" -O2 -fobjc-arc -framework AppKit \
       "$here/launcher.m" -o "$contents/MacOS/Halo3Launcher"
 
 cp "$here/Info.plist" "$contents/Info.plist"
@@ -59,7 +92,7 @@ plist=/usr/libexec/PlistBuddy
 "$plist" -c 'Add :CFBundlePackageType string APPL' "$contents/Info.plist"
 "$plist" -c 'Add :CFBundleShortVersionString string 0.1.0' "$contents/Info.plist"
 "$plist" -c 'Add :CFBundleVersion string 1' "$contents/Info.plist"
-"$plist" -c 'Add :LSMinimumSystemVersion string 14.4' "$contents/Info.plist"
+"$plist" -c "Add :LSMinimumSystemVersion string $minimum_macos" "$contents/Info.plist"
 "$plist" -c 'Add :NSHighResolutionCapable bool true' "$contents/Info.plist"
 if [ -n "${HALO3_PIPELINE_KEYS:-}" ]; then
     keys_name=$(basename "$HALO3_PIPELINE_KEYS")
