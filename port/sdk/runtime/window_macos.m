@@ -784,6 +784,25 @@ void port_macos_main_loop(void)
 
 int port_window_system(void) { return PORT_WINDOW_SYSTEM_METAL; }
 
+void port_macos_show_renderer_error(const char *what, const char *why)
+{
+    void (^show_error)(void) = ^{
+        @autoreleasepool {
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.alertStyle = NSAlertStyleCritical;
+            alert.messageText = @"Halo 3 could not start the renderer";
+            alert.informativeText = [NSString stringWithFormat:@"%s: %s", what, why];
+            [alert addButtonWithTitle:@"Quit"];
+            [NSApp activateIgnoringOtherApps:YES];
+            [alert runModal];
+        }
+    };
+    if ([NSThread isMainThread])
+        show_error();
+    else
+        dispatch_sync(dispatch_get_main_queue(), show_error);
+}
+
 static void window_open_main(const char *title, unsigned int width, unsigned int height)
 {
     [NSApplication sharedApplication];

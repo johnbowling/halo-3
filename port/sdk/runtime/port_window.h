@@ -47,6 +47,10 @@ int port_window_key_code(__UINTPTR_TYPE__ host_key, __INTPTR_TYPE__ host_flags);
 int port_window_is_focused(void);
 void port_window_close(void);
 
+#ifdef __APPLE__
+void port_macos_show_renderer_error(const char *what, const char *why);
+#endif
+
 #ifdef __linux__
 /* Native Wayland clipboard access through the active window's wl_data_device. Set returns 1 on success, <= 0 if
  * unavailable. Get returns 1 with UTF-8 text, 0 when the Wayland clipboard is empty/incompatible, or -1 if inactive. */

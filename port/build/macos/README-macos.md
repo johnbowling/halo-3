@@ -56,6 +56,10 @@ ODST Disc 2 here. Click **Set Up and Play** to prepare the game data and shaders
 To change discs, add maps, or check for updates, choose **Halo 3 → Game Setup** in the menu bar or hold Option
 while launching the app.
 
+When an update changes the bundled shader preparation tools, the launcher regenerates its shader pack using the
+saved disc files. An explicit `HALO3_SHADER_PACK` is a read-only input. If you use one, supply a pack that covers
+the maps you want to play, including any ODST maps you add.
+
 New profiles start at 30 FPS with retail render resolution, draw distance, texture filtering, and shadow quality.
 Display preferences are available in the game and in the app's `halo3.ini`.
 
