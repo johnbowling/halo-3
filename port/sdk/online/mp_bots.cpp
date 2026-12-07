@@ -6611,6 +6611,31 @@ extern "C" bool port_session_has_virtual_bots(const void *network_session)
     return count_virtual_bot_peers(membership) > 0;
 }
 
+// Leaving a lobby the host filled with bots (issue #10): the leave hands the session to another peer, and a bot
+// can't take it, so the host sat in the lobby trying each bot in turn. The bots go first; then the session passes
+// to a real player if there is one, or simply closes.
+extern "C" void port_bots_host_leaving(void *network_session)
+{
+    c_network_session *session = (c_network_session *)network_session;
+    if (session && port_session_has_virtual_bots(session))
+        remove_all_virtual_bot_peers(session);
+}
+
+extern "C" long port_squad_session_human_peer_count(void)
+{
+    long peer_count = 0;
+    unsigned long peer_valid_mask = 0;
+    const s_network_session_peer *peers = 0;
+    if (!network_squad_session_get_membership(0, 0, 0, 0, &peer_count, &peer_valid_mask, &peers, 0, 0, 0) || !peers)
+        return peer_count;
+    long humans = 0;
+    for (long p = 0; p < 16; p++) {
+        if ((peer_valid_mask & (1ul << p)) && !port_is_virtual_bot_address(&peers[p].secure_address))
+            humans++;
+    }
+    return humans;
+}
+
 // ---- A change of host with bots in the session ----
 //
 // A bot is a peer with no machine behind it: the host's game plays it. Before a matchmaking game the host looks
