@@ -6048,7 +6048,7 @@ void desired_swapchain_extent(uint32_t *out_w, uint32_t *out_h, unsigned long *o
     *out_h = sh != 0u ? sh : 1u;
 }
 
-void create_swapchain()
+gpu_result create_swapchain(bool allow_offscreen = true)
 {
     g_swapchain_revision = port_config_revision();
     const uint32_t fifo = swapchain_fifo();
@@ -6060,8 +6060,10 @@ void create_swapchain()
         device_log_text("swapchain creation failed: ");
         port_write_error(gpu_result_string(result));
         port_write_error("\n");
-        g_window = 0;
+        if (allow_offscreen)
+            g_window = 0;
     }
+    return result;
 }
 
 // ---- the persistent pipeline cache ----
@@ -6213,15 +6215,35 @@ const char *xe_rectangle_pack_error(s_shader_pack *pack, const s_gpu_caps &caps,
     return 0;
 }
 
+bool desktop_window_required()
+{
+#ifdef __APPLE__
+    const char *app = getenv("HALO3_MAC_APP");
+    const char *window = getenv("HALO3_WINDOW");
+    const char *headless = getenv("HALO3_HEADLESS");
+    return app && strcmp(app, "1") == 0 && window && strcmp(window, "1") == 0 &&
+           (!headless || strcmp(headless, "1") != 0);
+#else
+    return false;
+#endif
+}
+
 int fail(const char *what, const char *why)
 {
     log_text("");
     port_write_error(what);
     port_write_error(": ");
     port_write_error(why);
-    port_write_error("; staying on the null device\n");
+    const bool desktop = desktop_window_required();
+    port_write_error(desktop ? "\n" : "; staying on the null device\n");
     port_vulkan_device_shutdown();
     __atomic_store_n(&g_started, -1, __ATOMIC_RELEASE);
+#ifdef __APPLE__
+    if (desktop) {
+        port_macos_show_renderer_error(what, why);
+        port_exit(1);
+    }
+#endif
     return 0;
 }
 
@@ -6479,7 +6501,7 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
     const uint32_t kind_count = gpu_backend_candidates(gpu_renderer_requested(), kinds);
     if (kind_count == 0) {
         g_log_name = "renderer";
-        return fail("HALO3_RENDERER", "no renderer can start (see above)");
+        return fail("HALO3_RENDERER", "no renderer is available");
     }
     g_log_name = gpu_backend_name(kinds[0]);
     const char *window = getenv("HALO3_WINDOW");
@@ -6492,8 +6514,11 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
         else
             log_text("HALO3_RES is not WxH; using the back buffer size\n");
     }
+    const bool desktop = desktop_window_required();
     g_window = window != 0 && window[0] == '1' && window[1] == '\0';
     if (g_window && !port_window_open("Halo 3", g_window_width, g_window_height)) {
+        if (desktop)
+            return fail("Game window", "macOS could not open the game window");
         log_text("no window (see above); rendering offscreen\n");
         g_window = 0;
     }
@@ -6775,10 +6800,14 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
         const gpu_result surface = gpu_surface_create(g_gpu, (uint32_t)port_window_system(), port_window_native_display(),
                                                       (uintptr_t)port_window_native_window());
         if (surface != k_gpu_ok) {
+            if (desktop)
+                return fail("Window surface", gpu_result_string(surface));
             log_text("window surface creation failed; rendering offscreen\n");
             g_window = 0;
         } else {
-            create_swapchain();
+            const gpu_result swapchain = create_swapchain(!desktop);
+            if (desktop && swapchain != k_gpu_ok)
+                return fail("Display buffers", gpu_result_string(swapchain));
         }
     }
 

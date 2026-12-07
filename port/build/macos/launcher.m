@@ -138,12 +138,14 @@ static void add_map_stamps(NSMutableArray<NSString *> *stamps, NSString *root, B
     }
 }
 
-static NSString *dlc_stamp(NSString *root)
+static NSString *shader_preparation_stamp(NSString *disc, NSString *dlc)
 {
     NSMutableArray<NSString *> *stamps = [NSMutableArray array];
-    add_map_stamps(stamps, root, YES);
+    add_map_stamps(stamps, dlc, YES);
     [stamps sortUsingSelector:@selector(compare:)];
-    return [stamps componentsJoinedByString:@"\n"];
+    NSString *tools = [NSBundle.mainBundle objectForInfoDictionaryKey:@"Halo3ShaderToolsID"];
+    // Bump the recipe version when the arguments that affect the generated pack change.
+    return [NSString stringWithFormat:@"1\n%@\n%@\n%@", tools, disc, [stamps componentsJoinedByString:@"\n"]];
 }
 
 static BOOL publish_directory(NSString *staged, NSString *destination)
@@ -441,19 +443,21 @@ static NSString *prepare_assets(NSString *tools, NSString *source, NSString *dat
         ok = stage_dlc(dlc, staged_dlc, odst, [tools stringByAppendingPathComponent:@"extract-odst-dlc"], log, setup);
     }
     if (ok)
-        [setup showProgress:@"Preparing game data and shaders…"];
+        [setup showProgress:pack ? @"Preparing game data and shaders…" : @"Preparing game data…"];
     NSString *image = [staging stringByAppendingPathComponent:@"default.pe"];
     NSString *shaders = [staging stringByAppendingPathComponent:@"shaders.pack"];
     NSString *jobs = [@(NSProcessInfo.processInfo.activeProcessorCount) stringValue];
     ok = ok && run_tool([tools stringByAppendingPathComponent:@"xex2pe"],
-                        @[[disc stringByAppendingPathComponent:@"default.xex"], image], log, setup) &&
-         run_tool([tools stringByAppendingPathComponent:@"shaderpack"],
-                  @[@"--xenos", @"--xenos-abi", @(XE_ABI_VERSION_BINDLESS).stringValue, @"--rect-tess",
-                    @"--all", @"--progress", @"--maps-dir", [disc stringByAppendingPathComponent:@"maps"],
-                    @"--dlc-dir", odst ? staged_dlc : dlc,
-                    @"--executable", image, @"--out", shaders, @"-j", jobs], log, setup) &&
-         [files createDirectoryAtPath:pack.stringByDeletingLastPathComponent
-           withIntermediateDirectories:YES attributes:nil error:nil];
+                        @[[disc stringByAppendingPathComponent:@"default.xex"], image], log, setup);
+    if (ok && pack) {
+        ok = run_tool([tools stringByAppendingPathComponent:@"shaderpack"],
+                      @[@"--xenos", @"--xenos-abi", @(XE_ABI_VERSION_BINDLESS).stringValue, @"--rect-tess",
+                        @"--all", @"--progress", @"--maps-dir", [disc stringByAppendingPathComponent:@"maps"],
+                        @"--dlc-dir", odst ? staged_dlc : dlc,
+                        @"--executable", image, @"--out", shaders, @"-j", jobs], log, setup) &&
+             [files createDirectoryAtPath:pack.stringByDeletingLastPathComponent
+               withIntermediateDirectories:YES attributes:nil error:nil];
+    }
 
     const BOOL publishing = ok;
     if (ok && importing) {
@@ -467,9 +471,13 @@ static NSString *prepare_assets(NSString *tools, NSString *source, NSString *dat
                                [dlc stringByAppendingPathComponent:@"odst_mythic"]);
     ok = ok && rename(image.fileSystemRepresentation,
                       [data stringByAppendingPathComponent:@"default.pe"].fileSystemRepresentation) == 0 &&
-         rename(shaders.fileSystemRepresentation, pack.fileSystemRepresentation) == 0 &&
-         [disc writeToFile:selection atomically:YES encoding:NSUTF8StringEncoding error:nil] &&
-         [dlc_stamp(dlc) writeToFile:stamp_path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+         (!pack || rename(shaders.fileSystemRepresentation, pack.fileSystemRepresentation) == 0) &&
+         [disc writeToFile:selection atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    if (ok) {
+        // Disc or DLC changes made with an override invalidate any previous managed pack.
+        NSString *stamp = pack ? shader_preparation_stamp(disc, dlc) : @"";
+        ok = [stamp writeToFile:stamp_path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
     if (publishing && !ok)
         [log writeData:[@"Could not finish installing the prepared disc files.\n" dataUsingEncoding:NSUTF8StringEncoding]];
     [log closeFile];
@@ -515,13 +523,16 @@ int main(int argc, char **argv)
         NSString *saved = [NSString stringWithContentsOfFile:selection encoding:NSUTF8StringEncoding error:nil];
         NSString *disc = environment(@"HALO3_DISC") ?: saved;
         NSString *external_pack = environment(@"HALO3_SHADER_PACK");
-        NSString *pack = external_pack ?: [data stringByAppendingPathComponent:@"shaders/halo3_shaders_macos.pack"];
+        if (external_pack.length == 0)
+            external_pack = nil;
+        if (external_pack && !regular_file(external_pack))
+            return show_error([NSString stringWithFormat:@"The shader pack could not be found at %@.", external_pack]);
+        NSString *managed_pack = [data stringByAppendingPathComponent:@"shaders/halo3_shaders_macos.pack"];
         NSString *tools = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Tools"];
         NSString *staging = [data stringByAppendingPathComponent:@".halo3-setup"];
         NSString *dlc = environment(@"HALO3_DLC") ?: [data stringByAppendingPathComponent:@"dlc"];
         NSString *odst = environment(@"HALO3_ODST_DISC");
-        NSString *stamp_path = [data stringByAppendingPathComponent:@"dlc-shader-stamp"];
-        NSString *cached_stamp = [NSString stringWithContentsOfFile:stamp_path encoding:NSUTF8StringEncoding error:nil] ?: @"";
+        NSString *stamp_path = [data stringByAppendingPathComponent:@"shader-preparation"];
         BOOL interactive = (NSEvent.modifierFlags & NSEventModifierFlagOption) != 0 ||
                            [arguments containsObject:@"--game-setup"];
         BOOL reselect = [arguments containsObject:@"--setup"];
@@ -543,12 +554,12 @@ int main(int argc, char **argv)
         while (YES) {
             BOOL extracted = disc_valid(disc);
             BOOL usable = extracted || disc_image(disc);
-            BOOL matching = [saved isEqualToString:disc] || external_pack.length > 0;
-            BOOL pack_ready = external_pack ? regular_file(pack) : cached_pack_valid(pack);
-            BOOL ready = !reselect && !odst && extracted && matching && pack_ready &&
-                         (external_pack || [cached_stamp isEqualToString:dlc_stamp(dlc)]) &&
+            NSString *cached_stamp = [NSString stringWithContentsOfFile:stamp_path encoding:NSUTF8StringEncoding error:nil];
+            BOOL ready = !reselect && !odst && extracted && [saved isEqualToString:disc] &&
                          ![files fileExistsAtPath:staging] &&
-                         cached_image_valid([data stringByAppendingPathComponent:@"default.pe"]);
+                         cached_image_valid([data stringByAppendingPathComponent:@"default.pe"]) &&
+                         (external_pack || (cached_pack_valid(managed_pack) &&
+                          [cached_stamp isEqualToString:shader_preparation_stamp(disc, dlc)]));
             interactive = interactive || !usable;
             if (!interactive && ready)
                 break;
@@ -560,7 +571,7 @@ int main(int argc, char **argv)
                 switch ([setup nextAction]) {
                     case SetupActionChooseDisc: {
                         NSString *chosen = choose_disc();
-                        if (chosen && ![disc isEqualToString:chosen]) {
+                        if (chosen) {
                             disc = chosen;
                             reselect = YES;
                         }
@@ -589,7 +600,8 @@ int main(int argc, char **argv)
                     break;
             }
             [setup beginPreparation];
-            NSString *prepared = prepare_assets(tools, disc, data, pack, selection, staging, dlc, odst, stamp_path, setup);
+            NSString *prepared = prepare_assets(tools, disc, data, external_pack ? nil : managed_pack,
+                                                selection, staging, dlc, odst, stamp_path, setup);
             [setup endPreparation];
             if (prepared) {
                 disc = prepared;
@@ -618,8 +630,9 @@ int main(int argc, char **argv)
 
         setenv("HALO3_DISC", disc.fileSystemRepresentation, 1);
         setenv("HALO3_DATA", data.fileSystemRepresentation, 1);
-        setenv("HALO3_SHADER_PACK", pack.fileSystemRepresentation, 1);
+        setenv("HALO3_SHADER_PACK", (external_pack ?: managed_pack).fileSystemRepresentation, 1);
         setenv("HALO3_CONFIG", config.fileSystemRepresentation, 1);
+        setenv("HALO3_MAC_APP", "1", 1);
         setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1", 0);
         NSString *bin_dir = NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent;
         NSString *game = [bin_dir stringByAppendingPathComponent:@"halo3-game"];

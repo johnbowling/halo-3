@@ -95,6 +95,9 @@ for tool in xiso xex2pe shaderpack; do
         fi
     fi
 done
+# Use the tools' contents before package signing adds its own signatures.
+shader_tools_id=$(/usr/bin/shasum -a 256 "$contents/Resources/Tools/shaderpack" "$contents/Resources/Tools/xex2pe" |
+    awk '{print $1}' | /usr/bin/shasum -a 256 | awk '{print $1}')
 clang -arch "$architecture" -mmacosx-version-min="$minimum_macos" -O2 \
       "$repo/port/tools/extract-odst-dlc/extract_odst_dlc.c" -o "$contents/Resources/Tools/extract-odst-dlc"
 clang -arch "$architecture" -mmacosx-version-min="$minimum_macos" -O2 -fobjc-arc -framework AppKit \
@@ -128,6 +131,7 @@ plist=/usr/libexec/PlistBuddy
 "$plist" -c "Add :CFBundleShortVersionString string $version" "$contents/Info.plist"
 "$plist" -c "Add :CFBundleVersion string $version" "$contents/Info.plist"
 "$plist" -c "Add :Halo3Architecture string $architecture" "$contents/Info.plist"
+"$plist" -c "Add :Halo3ShaderToolsID string $shader_tools_id" "$contents/Info.plist"
 "$plist" -c "Add :Halo3UpdateRepository string $update_repo" "$contents/Info.plist"
 "$plist" -c "Add :LSMinimumSystemVersion string $minimum_macos" "$contents/Info.plist"
 "$plist" -c 'Add :NSHighResolutionCapable bool true' "$contents/Info.plist"
