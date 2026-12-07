@@ -773,6 +773,147 @@ async function main() {
     assert.ok(quitMu[a.xuid] > 3 && quitMu[c.xuid] < 3 && quitMu[b.xuid] <= quitMu[c.xuid],
         JSON.stringify(quitMu));
 
+    // File Share: a uploads a game type and a screenshot to its share (the game's own compressed BLF files), b looks
+    // through a's share and downloads them, nobody but a can change it, and what isn't a sound file is turned down
+    {
+        for (const who of [a, b])
+            assert.strictEqual((await call('POST', '/xlive/v1/players', { xuid: who.xuid, gamertag: who.name,
+                machineId: who.machineId, macAddress: who.macHex, hostAddress: '127.0.0.1', port: 3074 }, who.token))[0], 200);
+        const gameApi = (request) => new Promise((resolve) => {
+            const s = net.connect(STORAGE, '127.0.0.1', () => s.write(request));
+            let data = Buffer.alloc(0);
+            s.on('data', (d) => (data = Buffer.concat([data, d])));
+            s.on('end', () => {
+                const split = data.indexOf('\r\n\r\n');
+                resolve({ status: +data.toString('latin1', 9, 12), body: data.subarray(split + 4) });
+            });
+        });
+        const get = (url, extra = '') => gameApi(`GET ${url} HTTP/1.0\r\n${extra}\r\n`);
+        const lx = (who) => who.xuid.toLowerCase();
+        const catalog = async (who, owner) => (await get(`/gameapi/FilesGetCatalog.ashx?userId=${lx(who)}&shareId=${lx(owner)}` +
+            '&locale=en')).body.toString('utf8');
+        const chunk = (type, payload, major = 1) => {
+            const h = Buffer.alloc(12);
+            h.writeUInt32LE(type.split('').reduce((v, ch) => v * 256 + ch.charCodeAt(0), 0), 0);
+            h.writeUInt32LE(12 + payload.length, 4);
+            h.writeInt16LE(major, 8);
+            h.writeInt16LE(1, 10);
+            return Buffer.concat([h, payload]);
+        };
+        // a content file as the game uploads it: _blf, chdr (s_saved_game_item_metadata_packed), content, _eof
+        const shareFile = ({ fileType, fullSize, name, description, content, bom = -2 }) => {
+            const start = Buffer.alloc(0x24);
+            start.writeInt16LE(bom, 0);
+            const m = Buffer.alloc(0xf8);
+            m.writeBigUInt64LE(0x1234567890ABCDEFn, 0);
+            m.write(name, 0x08, 'utf16le');
+            m.write(description, 0x28, 'utf8');
+            m.write(a.name, 0xa8, 'latin1');
+            m.writeInt32LE(fileType, 0xb8);
+            m[0xbc] = 1;
+            m.writeBigInt64LE(BigInt('0x' + a.xuid), 0xc0);
+            m.writeBigUInt64LE(BigInt(fullSize), 0xc8);
+            m.writeBigInt64LE(1796601600n, 0xd0);
+            for (const [off, v] of [[0xdc, -1], [0xe0, 30], [0xe4, 2], [0xe8, -1]])
+                m.writeInt32LE(v, off);
+            const body = Buffer.concat([chunk('_blf', start), chunk('chdr', Buffer.concat([Buffer.alloc(4), m]), 9), content]);
+            const eof = chunk('_eof', Buffer.alloc(5));
+            eof.writeUInt32LE(body.length + 17, 12);
+            return Buffer.concat([body, eof]);
+        };
+        const newUpload = async (who, owner, slot, fileType, file, fullSize) => get('/gameapi/FilesNewUpload.ashx?' +
+            `userId=${lx(who)}&shareId=${lx(owner)}&slot=${slot}&uniqueId=1234567890abcdef&fileType=${fileType}` +
+            `&uncompressedSize=${fullSize}&compressedSize=${file.length}`);
+        const upload = (who, serverId, slot, file) => {
+            const pre = Buffer.from('--BUNGIEr0x0rz\r\nContent-Disposition: form-data; name="upload"; ' +
+                'filename="00000000000000aa.blf"\r\nContent-Type: application/x-halo3sharedfile\r\n\r\n');
+            const post = Buffer.from('\r\n--BUNGIEr0x0rz--\r\n');
+            return gameApi(Buffer.concat([Buffer.from('POST /gameapi/FilesUpload.ashx HTTP/1.0\r\nContent-type: multipart/' +
+                `form-data; boundary=BUNGIEr0x0rz\r\nContent-Length: ${pre.length + file.length + post.length}\r\n` +
+                `serverId: "${serverId}"\r\nuserID: "${lx(who)}"\r\nshareID: "${lx(who)}"\r\nslot: "${slot}"\r\n\r\n`),
+                pre, file, post]));
+        };
+        const slayer = { fileType: 2, fullSize: 1400, name: 'Swords', description: 'Swords only',
+            content: chunk('mpvr', Buffer.alloc(956 - 12)) };
+        const jpeg = require('crypto').randomBytes(9000);
+        const scnd = chunk('scnd', jpeg);
+        const cmpHead = Buffer.alloc(5);
+        cmpHead.writeUInt32LE(scnd.length, 1);
+        const shot = { fileType: 13, fullSize: 9500, name: 'Pit view', description: '',
+            content: chunk('_cmp', Buffer.concat([cmpHead, zlib.deflateSync(scnd)])) };
+
+        let cat = await catalog(a, a);
+        assert.ok(cat.startsWith('QuotaBytes: 26214400\r\nQuotaSlots: 6\r\nSlotCount: 6\r\nVisibleSlots: 6\r\n' +
+            'SubscriptionHash: 0\r\nMessage: \r\nStartSlot: 0\r\n  Guid: \r\n  State: Empty\r\nEndSlot\r\n'), cat);
+        assert.strictEqual((await get(`/gameapi/FilesGetCatalog.ashx?userId=0009000000000077&shareId=${lx(a)}`)).status,
+            404, 'only players signed in here');
+        const film = shareFile({ ...slayer, fileType: 11 });
+        assert.strictEqual((await newUpload(a, a, 0, 11, film, 1400)).status, 400, 'no films');
+        let r = await newUpload(b, a, 0, 2, shareFile(slayer), 1400);
+        assert.strictEqual(r.status, 400, "only the owner uploads to a share");
+
+        // a file in the 360's byte order is turned down and frees its slot
+        const swapped = shareFile({ ...slayer, bom: 0x0201 });
+        r = await newUpload(a, a, 0, 2, swapped, 1400);
+        assert.ok(r.status === 200 && /^[0-9A-F]{16}$/.test(r.body.toString()), r.body.toString());
+        assert.strictEqual((await upload(a, r.body.toString(), 0, swapped)).status, 400);
+        assert.ok((await catalog(a, a)).includes('StartSlot: 0\r\n  Guid: \r\n  State: Empty'), 'slot freed');
+
+        const files = [];
+        for (const [slot, spec] of [[0, slayer], [3, shot]]) {
+            const file = shareFile(spec);
+            r = await newUpload(a, a, slot, spec.fileType, file, spec.fullSize);
+            const serverId = r.body.toString();
+            assert.ok(/^[0-9A-F]{16}$/.test(serverId), serverId);
+            assert.ok((await catalog(a, a)).includes(`StartSlot: ${slot}\r\n  Guid: ${serverId}\r\n  State: Partial\r\n` +
+                `  SizeBytes: ${spec.fullSize}\r\n`));
+            assert.strictEqual((await get(`/gameapi/FilesGetUploadProgress.ashx?userId=${lx(a)}&shareId=${lx(a)}` +
+                `&slot=${slot}&serverId=${serverId}`)).body.toString(), '0', 'uploads always resume from the start');
+            r = await upload(a, serverId, slot, file);
+            assert.strictEqual(r.status, 200);
+            files.push({ slot, serverId, file });
+        }
+        cat = await catalog(b, a);
+        assert.ok(cat.includes(`StartSlot: 0\r\n  Guid: ${files[0].serverId}\r\n  State: Ready\r\n  Name: Swords\r\n` +
+            `  Description: Swords only\r\n  Author: Alpha One\r\n  AuthorXuid: ${BigInt('0x' + a.xuid)}\r\n` +
+            '  AuthorXuidIsOnline: 1\r\n  SizeBytes: 1400\r\n  FileType: GameVariantSlayer\r\n' +
+            '  SecondsPast19700101: 1796601600\r\n  LengthSeconds: 0\r\n  CampaignID: -1\r\n  MapID: 30\r\n' +
+            '  GameEngineType: 2\r\n  CampaignDifficulty: -1\r\n  GameID: 0\r\nEndSlot\r\n'), cat);
+        assert.ok(cat.includes('  FileType: Screenshot\r\n'), cat);
+
+        // b downloads both: staged, then fetched whole (the screenshot viewer sends no headers), then resumed part way
+        for (const f of files) {
+            r = await get(`/gameapi/FilesStageForDownload.ashx?userId=${lx(b)}&shareId=${lx(a)}&slot=${f.slot}` +
+                `&serverId=${f.serverId}&startPosition=0&fromAutoQueue=0&preview=0`);
+            const staged = r.body.toString();
+            const url = /^Size: (\d+)\r\nFullSize: (\d+)\r\nInitialUrl: (\S+)\r\n$/.exec(staged);
+            assert.ok(url && +url[1] === f.file.length, staged);
+            r = await get(url[3]);
+            assert.ok(r.status === 200 && r.body.equals(f.file), 'the stored bytes come back as uploaded');
+        }
+        const headers = (start) => `serverId: "${files[1].serverId}"\r\nuserID: "${lx(b)}"\r\nshareID: "${lx(a)}"\r\n` +
+            `slot: "3"\r\nstartPosition: "${start}"\r\n`;
+        r = await get('/gameapi/FilesResumeDownload.ashx', headers(4096));
+        assert.ok(r.status === 200 && r.body.equals(files[1].file.subarray(4096)), 'a resumed download sends the rest');
+
+        // a description can't add lines of its own to the catalogue
+        const sneaky = shareFile({ ...slayer, description: 'x\r\nSlotCount: 99' });
+        r = await newUpload(a, a, 1, 2, sneaky, 1400);
+        assert.strictEqual((await upload(a, r.body.toString(), 1, sneaky)).status, 200);
+        cat = await catalog(b, a);
+        assert.ok(cat.includes('  Description: x  SlotCount: 99\r\n') && !cat.includes('\r\nSlotCount: 99'), cat);
+
+        // only the owner deletes
+        await get(`/gameapi/FilesDelete.ashx?userId=${lx(b)}&shareId=${lx(a)}&slot=0&serverId=${files[0].serverId}`);
+        assert.ok((await catalog(a, a)).includes(`  Guid: ${files[0].serverId}\r\n  State: Ready`));
+        r = await get(`/gameapi/FilesDelete.ashx?userId=${lx(a)}&shareId=${lx(a)}&slot=0&serverId=${files[0].serverId}`);
+        assert.strictEqual(r.status, 200);
+        assert.ok((await catalog(a, a)).includes('StartSlot: 0\r\n  Guid: \r\n  State: Empty'));
+        r = await get(`/gameapi/FilesStageForDownload.ashx?userId=${lx(b)}&shareId=${lx(a)}&slot=0` +
+            `&serverId=${files[0].serverId}&startPosition=0&fromAutoQueue=0&preview=0`);
+        assert.strictEqual(r.status, 400, 'a deleted file is gone');
+    }
+
     // opt-in community bot telemetry (Tier 1 summaries + Tier 2 gzipped BREC recordings)
     [st] = await call('POST', '/xlive/v1/bots/telemetry', { version: 1, mapId: 380, engine: 2, durationSec: 300 });
     assert.strictEqual(st, 401, 'bot telemetry requires auth');
