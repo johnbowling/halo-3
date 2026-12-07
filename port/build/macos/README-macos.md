@@ -73,6 +73,20 @@ The ARM64 kernel maps Xbox memory in a 4 GiB arena above the low address range r
 memory and its read-only alias keep their Xbox offsets. Tag and resource pointers still occupy 32 bits, including
 pointers to static resources embedded in the executable.
 
+### Installable Apple silicon app
+
+After building the ARM64 executable and placing MoltenVK in its `lib` directory, run
+`port/build/macos/package.sh "$HOME/Applications/Halo 3 ARM64.app"`. The packager builds the ARM64 asset tools
+with Odin when needed. Set `TOOLS_DIR` to use an existing directory with `xex2pe` and `shaderpack`.
+
+Open the app and select the extracted retail disc folder. The app prepares game data and shaders on the first
+launch and stores them under `~/Library/Application Support/Halo 3 macOS`. New profiles start at 30 FPS with
+the game's retail render resolution, draw distance, texture filtering and shadow quality. Display preferences
+are available in the game and in the app's `halo3.ini`.
+
+An optional `HALO3_PIPELINE_KEYS` file lets the renderer warm known pipelines for the matching shader pack.
+The app is signed locally by default. Set `SIGN_IDENTITY` to sign with an installed identity.
+
 ## Performance (Apple M3, 10-core GPU, Rosetta 2)
 Measured with `HALO3_FRAME_STATS=300` and `HALO3_GPU_PASS_TRACE=300`: the main menu holds the 30 FPS cap; the first
 campaign level runs at about 16-20 FPS with the GPU taking 35-50 ms a frame (up to ~115 ms in heavy scenes). The GPU is the limit,

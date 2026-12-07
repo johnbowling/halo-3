@@ -52,6 +52,7 @@ static struct {
     NSView *view;
     CAMetalLayer *layer;
     id delegate;
+    id display_activity;
     IOPMAssertionID assertion;
     int assertion_held;
     unsigned int width, height; // client size in pixels (published)
@@ -722,6 +723,10 @@ int port_window_system(void) { return PORT_WINDOW_SYSTEM_METAL; }
 
 static void sleep_inhibit_begin(void)
 {
+    if (g_w.display_activity == nil)
+        g_w.display_activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
+                              reason:@"Pacing the Halo 3 game window"];
     if (g_w.assertion_held)
         return;
     if (IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep, kIOPMAssertionLevelOn,
@@ -731,6 +736,10 @@ static void sleep_inhibit_begin(void)
 
 static void sleep_inhibit_end(void)
 {
+    if (g_w.display_activity != nil) {
+        [[NSProcessInfo processInfo] endActivity:g_w.display_activity];
+        g_w.display_activity = nil;
+    }
     if (!g_w.assertion_held)
         return;
     IOPMAssertionRelease(g_w.assertion);
