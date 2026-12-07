@@ -510,6 +510,43 @@ function routeAccounts(req, body) {
     return [201, { xuid: account.xuid, gamertag: account.gamertag, token }];
 }
 
+const NOTICE_FILE = path.join(DATA_DIR, 'notice.json');
+let noticeCache = { mtimeMs: -1, size: -1, data: null };
+
+// Active server-wide announcement/maintenance notice (from DATA_DIR/notice.json, managed via deploy/notice.js).
+// Returns { id, title, text, hint, expiresAt } while active, or null when missing/cleared/expired.
+function activeNotice() {
+    let st;
+    try {
+        st = fs.statSync(NOTICE_FILE);
+    } catch {
+        noticeCache = { mtimeMs: -1, size: -1, data: null };
+        return null;
+    }
+    if (st.mtimeMs !== noticeCache.mtimeMs || st.size !== noticeCache.size) {
+        let parsed = null;
+        try {
+            const raw = JSON.parse(fs.readFileSync(NOTICE_FILE, 'utf8'));
+            if (raw && typeof raw === 'object') {
+                const id = String(raw.id || '').trim().slice(0, 63);
+                const text = String(raw.text || '').trim().slice(0, 127);
+                const title = String(raw.title || 'Server Notice').trim().slice(0, 63) || 'Server Notice';
+                const hint = String(raw.hint || '').trim().slice(0, 63);
+                const expiresAt = Number(raw.expiresAt || 0);
+                if (id && text)
+                    parsed = { id, title, text, hint, expiresAt: Number.isFinite(expiresAt) ? expiresAt : 0 };
+            }
+        } catch { /* ignore malformed notice.json */ }
+        noticeCache = { mtimeMs: st.mtimeMs, size: st.size, data: parsed };
+    }
+    const n = noticeCache.data;
+    if (!n)
+        return null;
+    if (n.expiresAt > 0 && now() >= n.expiresAt)
+        return null;
+    return { id: n.id, title: n.title, text: n.text, ...(n.hint ? { hint: n.hint } : {}), ...(n.expiresAt > 0 ? { expiresAt: n.expiresAt } : {}) };
+}
+
 function routePlayers(req, body) {
     const xuid = upper(body.xuid || '');
     const machineId = upper(body.machineId || '');
@@ -537,7 +574,8 @@ function routePlayers(req, body) {
         xuid, gamertag, machineId, mac: upper(body.macAddress || ''), lastSeen: now(),
         sponsor: guest === 0 ? null : sponsorOf(xuid), ip: plainIp(req.clientIp),
     });
-    return [200, {}];
+    const notice = guest === 0 ? activeNotice() : null;
+    return [200, notice ? { notice } : {}];
 }
 
 function relayTicket(xuid) {
@@ -1915,12 +1953,15 @@ async function handleApi(req, res, raw) {
 
     if (m === 'GET' && p.startsWith('/web/'))
         return routeWeb(p, url);
-    if (m === 'GET' && p === '/status')
+    if (m === 'GET' && p === '/status') {
+        const notice = activeNotice();
         return [200, {
             playersOnline: [...players.values()].filter((x) => online(x.xuid)).length,
             sessions: sessions.size, relayConsoles: relayByMac.size, accounts: accounts.size,
             dataThisMonthMB: Math.round(usage.bytes / 10485.76) / 100, monthlyLimitMB: MONTHLY_BYTES / 1048576,
+            ...(notice ? { notice } : {}),
         }];
+    }
     if (m === 'POST' && p === '/xlive/v1/accounts') {
         if (version > PROTOCOL_VERSION)
             throw new HttpError(426, 'upgrade', 'This server is older than your game.');

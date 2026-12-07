@@ -939,6 +939,46 @@ async function main() {
             'widened search with avg skill target puts closer skill band first and still returns bot-backfilled lower-skill lobby');
     }
 
+    // in-game server maintenance/announcement notice piggybacked on POST /xlive/v1/players & GET /status
+    {
+        const noticeFile = path.join(dir, 'data', 'notice.json');
+        let [s0, hb] = await call('POST', '/xlive/v1/players', {
+            xuid: a.xuid, gamertag: a.name, machineId: a.machineId, macAddress: a.macHex,
+            hostAddress: '127.0.0.1', port: 3074,
+        }, a.token);
+        assert.strictEqual(s0, 200);
+        assert.strictEqual(hb.notice, undefined, 'no notice when notice.json is absent');
+
+        fs.writeFileSync(noticeFile, JSON.stringify({
+            id: 'maint-1', title: 'Server Maintenance', text: 'Restarting in 5 minutes',
+            hint: 'Back online in ~10s', expiresAt: Date.now() + 60000,
+        }));
+        [s0, hb] = await call('POST', '/xlive/v1/players', {
+            xuid: a.xuid, gamertag: a.name, machineId: a.machineId, macAddress: a.macHex,
+            hostAddress: '127.0.0.1', port: 3074,
+        }, a.token);
+        assert.strictEqual(s0, 200);
+        assert.strictEqual(hb.notice.id, 'maint-1');
+        assert.strictEqual(hb.notice.title, 'Server Maintenance');
+        assert.strictEqual(hb.notice.text, 'Restarting in 5 minutes');
+        assert.strictEqual(hb.notice.hint, 'Back online in ~10s');
+        const [st0, statusBody] = await call('GET', '/status');
+        assert.strictEqual(st0, 200);
+        assert.strictEqual(statusBody.notice.id, 'maint-1');
+
+        // expired notice is ignored cleanly
+        fs.writeFileSync(noticeFile, JSON.stringify({
+            id: 'maint-old', title: 'Old', text: 'Expired', expiresAt: Date.now() - 1000,
+        }));
+        [s0, hb] = await call('POST', '/xlive/v1/players', {
+            xuid: a.xuid, gamertag: a.name, machineId: a.machineId, macAddress: a.macHex,
+            hostAddress: '127.0.0.1', port: 3074,
+        }, a.token);
+        assert.strictEqual(s0, 200);
+        assert.strictEqual(hb.notice, undefined, 'expired notice is not returned');
+        fs.unlinkSync(noticeFile);
+    }
+
     console.log('smoke test passed');
 }
 
