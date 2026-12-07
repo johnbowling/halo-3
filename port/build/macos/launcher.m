@@ -159,7 +159,7 @@ int main(int argc, char **argv)
         setenv("HALO3_CONFIG", config.fileSystemRepresentation, 1);
         setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1", 0);
         NSString *bin_dir = NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent;
-        NSString *game = [bin_dir stringByAppendingPathComponent:@"halo3-arm64"];
+        NSString *game = [bin_dir stringByAppendingPathComponent:@"halo3-game"];
         argv[0] = (char *)game.fileSystemRepresentation;
         execv(argv[0], argv);
         return show_error([NSString stringWithUTF8String:strerror(errno)]);

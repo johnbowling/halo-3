@@ -32,6 +32,27 @@ when building and put an architecture-compatible `libfreetype.6.dylib` in `build
 Halo 3 Online HTTPS uses the macOS trust store. Set `HALO3_TLS_CA_FILE` when connecting to a server that requires a
 custom CA certificate.
 
+## Launch from Finder
+
+Build the game for the desired architecture and place a matching MoltenVK in its `lib` directory.
+Then package the app for that architecture.
+
+```sh
+port/build/macos/package.sh --x86_64 "$HOME/Applications/Halo 3 Intel.app"
+port/build/macos/package.sh --arm64 "$HOME/Applications/Halo 3 ARM64.app"
+```
+
+The packager builds the matching asset tools with Odin when needed. Set `TOOLS_DIR` to use existing
+tools for the requested architecture or universal tools.
+
+Open the app and select your extracted retail disc folder. The launcher prepares the game data and shaders
+on first launch and saves them under `~/Library/Application Support/Halo 3 macOS`. New profiles start at
+30 FPS with retail render resolution, draw distance, texture filtering, and shadow quality. Display preferences
+are available in the game and in the app's `halo3.ini`.
+
+Set `HALO3_PIPELINE_KEYS` to warm known pipelines for the matching shader pack. The app is signed locally
+by default. Set `SIGN_IDENTITY` to sign with an installed identity.
+
 ## Offline couch play
 
 Set `HALO3_LIVE_SERVER=''` and `HALO3_LAN=0` for offline play. Use the same `HALO3_DATA` path for setup and launch
@@ -72,20 +93,6 @@ gameplay in Sierra 117 and an offline Valhalla match.
 The ARM64 kernel maps Xbox memory in a 4 GiB arena above the low address range reserved by macOS. The physical
 memory and its read-only alias keep their Xbox offsets. Tag and resource pointers still occupy 32 bits, including
 pointers to static resources embedded in the executable.
-
-### Installable Apple silicon app
-
-After building the ARM64 executable and placing MoltenVK in its `lib` directory, run
-`port/build/macos/package.sh "$HOME/Applications/Halo 3 ARM64.app"`. The packager builds the ARM64 asset tools
-with Odin when needed. Set `TOOLS_DIR` to use an existing directory with `xex2pe` and `shaderpack`.
-
-Open the app and select the extracted retail disc folder. The app prepares game data and shaders on the first
-launch and stores them under `~/Library/Application Support/Halo 3 macOS`. New profiles start at 30 FPS with
-the game's retail render resolution, draw distance, texture filtering and shadow quality. Display preferences
-are available in the game and in the app's `halo3.ini`.
-
-An optional `HALO3_PIPELINE_KEYS` file lets the renderer warm known pipelines for the matching shader pack.
-The app is signed locally by default. Set `SIGN_IDENTITY` to sign with an installed identity.
 
 ## Performance (Apple M3, 10-core GPU, Rosetta 2)
 Measured with `HALO3_FRAME_STATS=300` and `HALO3_GPU_PASS_TRACE=300`: the main menu holds the 30 FPS cap; the first
