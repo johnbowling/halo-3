@@ -705,6 +705,30 @@ static void update_display_activity(void)
     }
     return NSTerminateNow;
 }
+
+- (void)openGameSetup:(id)sender
+{
+    (void)sender;
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Quit to open Halo 3 Setup?";
+    alert.informativeText = @"Save your progress before changing your disc, adding maps, or checking for updates.";
+    [alert addButtonWithTitle:@"Quit and Open Setup"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal] != NSAlertFirstButtonReturn)
+        return;
+    NSTask *launcher = [[NSTask alloc] init];
+    launcher.executableURL = [NSBundle.mainBundle.bundleURL URLByAppendingPathComponent:@"Contents/MacOS/Halo3Launcher"];
+    launcher.arguments = @[@"--game-setup", @"--wait-for-setup"];
+    NSMutableDictionary *environment = [NSProcessInfo.processInfo.environment mutableCopy];
+    [environment removeObjectsForKeys:@[@"HALO3_DISC", @"HALO3_ODST_DISC", @"HALO3_SHADER_PACK"]];
+    launcher.environment = environment;
+    NSError *error = nil;
+    if ([launcher launchAndReturnError:&error]) {
+        [NSApp terminate:nil];
+    } else {
+        [[NSAlert alertWithError:error] runModal];
+    }
+}
 @end
 
 // =====================================================================================================================
@@ -720,6 +744,13 @@ static void build_menu(void)
     NSMenuItem *app_item = [[NSMenuItem alloc] init];
     [bar addItem:app_item];
     NSMenu *app_menu = [[NSMenu alloc] initWithTitle:name];
+    NSURL *launcher = [NSBundle.mainBundle.bundleURL URLByAppendingPathComponent:@"Contents/MacOS/Halo3Launcher"];
+    if (launcher.isFileURL && [NSFileManager.defaultManager isExecutableFileAtPath:launcher.path]) {
+        NSMenuItem *setup = [[NSMenuItem alloc] initWithTitle:@"Game Setup…" action:@selector(openGameSetup:) keyEquivalent:@""];
+        setup.target = g_app_delegate;
+        [app_menu addItem:setup];
+        [app_menu addItem:[NSMenuItem separatorItem]];
+    }
     [app_menu addItem:[[NSMenuItem alloc] initWithTitle:[@"Hide " stringByAppendingString:name]
                                                  action:@selector(hide:)
                                           keyEquivalent:@"h"]];

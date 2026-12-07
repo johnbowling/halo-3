@@ -5,6 +5,14 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
 minimum_macos=14.4
+version=${HALO3_VERSION:-0.1.0}
+version=${version#v}
+update_repo=${HALO3_UPDATE_REPO:-madebyjordan/halo-3}
+if [[ ! $version =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ||
+      ! $update_repo =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    echo "package.sh: use a numeric HALO3_VERSION (such as 1.2.3) and an owner/repo HALO3_UPDATE_REPO" >&2
+    exit 1
+fi
 architecture=$(uname -m)
 case ${1:-} in
   --arm64|--x86_64) architecture=${1#--}; shift ;;
@@ -87,9 +95,11 @@ for tool in xiso xex2pe shaderpack; do
         fi
     fi
 done
+clang -arch "$architecture" -mmacosx-version-min="$minimum_macos" -O2 \
+      "$repo/port/tools/extract-odst-dlc/extract_odst_dlc.c" -o "$contents/Resources/Tools/extract-odst-dlc"
 clang -arch "$architecture" -mmacosx-version-min="$minimum_macos" -O2 -fobjc-arc -framework AppKit \
-      -framework UniformTypeIdentifiers -I"$repo/port/shaders" \
-      "$here/launcher.m" -o "$contents/MacOS/Halo3Launcher"
+      -framework UniformTypeIdentifiers -framework Security -I"$repo/port/shaders" \
+      "$here/launcher.m" "$here/update.m" -o "$contents/MacOS/Halo3Launcher"
 
 # Use the same artwork as the Windows and Linux packages.
 icon_svg=$repo/port/packaging/halo3.svg
@@ -115,8 +125,10 @@ plist=/usr/libexec/PlistBuddy
 "$plist" -c 'Add :CFBundleExecutable string Halo3Launcher' "$contents/Info.plist"
 "$plist" -c 'Add :CFBundleIconFile string Halo3.icns' "$contents/Info.plist"
 "$plist" -c 'Add :CFBundlePackageType string APPL' "$contents/Info.plist"
-"$plist" -c 'Add :CFBundleShortVersionString string 0.1.0' "$contents/Info.plist"
-"$plist" -c 'Add :CFBundleVersion string 1' "$contents/Info.plist"
+"$plist" -c "Add :CFBundleShortVersionString string $version" "$contents/Info.plist"
+"$plist" -c "Add :CFBundleVersion string $version" "$contents/Info.plist"
+"$plist" -c "Add :Halo3Architecture string $architecture" "$contents/Info.plist"
+"$plist" -c "Add :Halo3UpdateRepository string $update_repo" "$contents/Info.plist"
 "$plist" -c "Add :LSMinimumSystemVersion string $minimum_macos" "$contents/Info.plist"
 "$plist" -c 'Add :NSHighResolutionCapable bool true' "$contents/Info.plist"
 if [ -n "${HALO3_PIPELINE_KEYS:-}" ]; then

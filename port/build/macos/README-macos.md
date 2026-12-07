@@ -39,13 +39,14 @@ After building the x86-64 executable and placing MoltenVK in its `lib` directory
 x86-64 or universal tools. The packager builds missing or incompatible asset tools with Odin for macOS 14.4.
 
 Use a `.dmg` destination with `package.sh` to make a disk image for installation. Open the image and drag Halo 3
-to Applications. To update, quit Halo 3 and replace the app in Applications. The game loads your existing saves
-from Application Support.
+to Applications. Halo 3 checks for a newer installer for your architecture on launch. You can also choose
+**Halo 3 → Game Setup → Check for Updates**. The updater verifies the installer and replaces the app in place.
+Your saves remain in Application Support. Set `HALO3_NO_UPDATE=1` to skip the automatic check.
 
 Open the app and select your retail Halo 3 ISO or extracted disc folder. The launcher prepares the game data and
 shaders under `~/Library/Application Support/Halo 3 macOS`. An ISO is extracted once, and the app uses the extracted
-files on later launches. To choose a different disc, quit Halo 3 and hold Option while opening it again. You can
-also reopen the picker with `open -a "/Applications/Halo 3.app" --args --setup`.
+files on later launches. Choose **Halo 3 → Game Setup → Choose Halo 3 Disc** to change the disc. You can also open
+Game Setup by holding Option while launching Halo 3.
 
 New profiles start at 30 FPS with retail render resolution, draw distance, texture filtering, and shadow quality.
 Display preferences are available in the game and in the app's `halo3.ini`.
@@ -58,6 +59,11 @@ For public distribution, set `SIGN_IDENTITY` to a Developer ID Application ident
 Hardened Runtime for executables and adds secure timestamps. Submit and staple the resulting disk image through
 Apple's notarization service. [Apple's notarization instructions](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
 
+For release updates, package with `HALO3_VERSION` set to the numeric release tag, such as `0.17.1` for
+`v0.17.1`. Publish `Halo3-macos-arm64.dmg` and `Halo3-macos-x86_64.dmg` as assets on that GitHub release.
+The app checks the release asset's SHA-256 digest and validates the replacement bundle. Set `HALO3_UPDATE_REPO`
+at package time to use a different release repository.
+
 ## Offline couch play
 
 Set `HALO3_LIVE_SERVER=''` and `HALO3_LAN=0` for offline play. Use the same `HALO3_DATA` path for setup and launch
@@ -68,10 +74,9 @@ Connect both controllers before launch. In the local lobby, use the second contr
 profile or guest. To add bots, open **Start Menu → Settings → Network → Custom Game Bots**, choose a count and
 host an offline **Custom Games** lobby.
 
-For ODST Disc 2 maps, build the extractor with
-`clang -O2 port/tools/extract-odst-dlc/extract_odst_dlc.c -o /tmp/halo3-odst-dlc`, then run
-`/tmp/halo3-odst-dlc /path/to/odst-disc2 /path/to/dlc/odst_mythic`. Set `HALO3_DLC=/path/to/dlc` for both
-`setup.sh` and `run.sh` so setup packs the DLC shaders and the game finds the maps.
+For the 13 extra maps, choose **Halo 3 → Game Setup → Add ODST Disc 2** and select the ISO or extracted
+folder. The app imports the maps and includes them in its shader pack. Command-line builds can still set
+`HALO3_DLC=/path/to/dlc` for both `setup.sh` and `run.sh`.
 
 ## How it works
 - Game units need the MS C++ ABI and a 4-byte `long`; clang offers that only for windows-msvc triples, which cannot be
