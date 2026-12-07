@@ -2234,12 +2234,13 @@ bool shell_group(s_shell_cursor &c, s_shell_plan &p, bool constants)
                 if ((v->role == 14 && !(p.cleared_roles & (1u << 14))) ||
                     (v->role == 19 && !(p.cleared_roles & (1u << 19))))
                     return false;
+                const auto *resolve = static_cast<const D3DBaseTexture *>(pointer_from_address(a[6]));
                 bool destination = false;
                 for (unsigned i = 0; i < g_shell.count; ++i)
-                    destination |= g_shell.views[i].role == v->role && (size_t)g_shell.views[i].resolve == a[6];
-                if (!destination || !shell_frame_texture((static_cast<D3DBaseTexture *>(pointer_from_address(a[6])))->Format, p))
+                    destination |= g_shell.views[i].role == v->role && g_shell.views[i].resolve == resolve;
+                if (!destination || !shell_frame_texture(resolve->Format, p))
                     return false;
-                const DWORD page = (static_cast<D3DBaseTexture *>(pointer_from_address(a[6])))->Format.BaseAddress;
+                const DWORD page = resolve->Format.BaseAddress;
                 const unsigned family = v->role == 3 ? 0u : v->role == 14 ? 2u : v->role == 19 ? 3u : 1u;
                 for (unsigned i = 0; i < 4; ++i)
                     if (p.resolve_pages[i] && (p.resolve_pages[i] == page) != (i == family)) return false;
@@ -2326,7 +2327,7 @@ bool shell_stream(s_shell_cursor c, s_shell_plan &p, bool child)
                 const auto *v = shell_view(p.bound[4]);
                 if (child || n != 18 || roles[4] != 2 || !p.shadow_pending || a[0] != 0x14 ||
                     !a[1] || a[2] || a[3] || a[4] != p.shadow_size || a[5] != p.shadow_size ||
-                    a[6] != (size_t)v->resolve || a[8] || a[9] || a[10] || a[11])
+                    pointer_from_address(a[6]) != v->resolve || a[8] || a[9] || a[10] || a[11])
                     return false;
                 p.shadow_pending = false;
                 p.shadow_ready = true;
