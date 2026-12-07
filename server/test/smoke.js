@@ -861,15 +861,16 @@ async function main() {
 
         const files = [];
         for (const [slot, spec] of [[0, slayer], [3, shot]]) {
-            const file = shareFile(spec);
-            r = await newUpload(a, a, slot, spec.fileType, file, spec.fullSize);
+            // the game sends its upload file zero-padded to a 4 KB boundary; the server keeps the file up to its _eof
+            const file = shareFile(spec), sent = Buffer.concat([file, Buffer.alloc((4096 - file.length % 4096) % 4096)]);
+            r = await newUpload(a, a, slot, spec.fileType, sent, spec.fullSize);
             const serverId = r.body.toString();
             assert.ok(/^[0-9A-F]{16}$/.test(serverId), serverId);
             assert.ok((await catalog(a, a)).includes(`StartSlot: ${slot}\r\n  Guid: ${serverId}\r\n  State: Partial\r\n` +
                 `  SizeBytes: ${spec.fullSize}\r\n`));
             assert.strictEqual((await get(`/gameapi/FilesGetUploadProgress.ashx?userId=${lx(a)}&shareId=${lx(a)}` +
                 `&slot=${slot}&serverId=${serverId}`)).body.toString(), '0', 'uploads always resume from the start');
-            r = await upload(a, serverId, slot, file);
+            r = await upload(a, serverId, slot, sent);
             assert.strictEqual(r.status, 200);
             files.push({ slot, serverId, file });
         }

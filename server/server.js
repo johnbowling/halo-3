@@ -2697,6 +2697,22 @@ function shareMetadata(c) {
 // Check an uploaded file the way the game will read it, and return its metadata or why it was turned down: one _blf
 // in this machine's byte order first, one valid chdr of the file type said, one content chunk of that type (raw, or a
 // _cmp that inflates to exactly it), maybe an athr, and last a plain (unauthenticated) _eof.
+// The game's upload file is written through a buffered writer that flushes whole 4 KB blocks, so the BLF is followed
+// by zeros up to a 4 KB boundary (seen: 9445 bytes of file in a 12288-byte upload). Cut the file at its _eof when
+// everything after it is zero; anything else is left for checkShareFile to turn down.
+function shareTrimPadding(data) {
+    let pos = 0;
+    while (pos + 12 <= data.length) {
+        const type = data.readUInt32LE(pos), size = data.readUInt32LE(pos + 4);
+        if (size < 12 || pos + size > data.length)
+            return data;
+        pos += size;
+        if (type === BLF.eof)
+            return data.subarray(pos).every((b) => b === 0) ? data.subarray(0, pos) : data;
+    }
+    return data;
+}
+
 function checkShareFile(data, fileType, fullSize) {
     const kind = shareKind(fileType);
     let meta = null, content = 0, pos = 0, ended = false;
@@ -2831,17 +2847,17 @@ function routeGameApi(name, query, headers, body, head, ip) {
         if (!own || !found || rec.state !== 'Partial')
             return fail(400, 'no upload waiting for ' + serverId);
         const part = uploadPart(head, body);
-        const meta = part.data.length === rec.size ? checkShareFile(part.data, rec.fileType, rec.fullSize)
-            : 'not the size it said';
+        const data = part.data.length === rec.size ? shareTrimPadding(part.data) : null;
+        const meta = data ? checkShareFile(data, rec.fileType, rec.fullSize) : 'not the size it said';
         if (typeof meta === 'string') {
             deleteShareSlot(owner, slot);
             return fail(400, 'upload turned down: ' + meta);
         }
         const file = shareFilePath(owner, rec.serverId);
         fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-        fs.writeFileSync(file + '.tmp', part.data, { mode: 0o600 });
+        fs.writeFileSync(file + '.tmp', data, { mode: 0o600 });
         fs.renameSync(file + '.tmp', file);
-        Object.assign(rec, { state: 'Ready', meta, uploaded: now() });
+        Object.assign(rec, { state: 'Ready', size: data.length, meta, uploaded: now() });
         saveShares();
         log('file share:', JSON.stringify(accounts.get(user).gamertag), 'shared', SHARE_TYPE_NAMES[rec.fileType],
             JSON.stringify(meta.name), 'in slot', slot);
