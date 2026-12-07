@@ -1,0 +1,148 @@
+name: Discord Release Announcement
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to announce (leave empty for latest)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  announce:
+    name: Post Formatted Release to Discord
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Send formatted Discord embed
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+
+          webhook = (os.environ.get("DISCORD_WEBHOOK") or "").strip()
+          if not webhook:
+              print("DISCORD_RELEASE_WEBHOOK secret is not configured; skipping.")
+              sys.exit(0)
+          if webhook.endswith("/github"):
+              webhook = webhook[:-7]
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GITHUB_TOKEN"]
+          event_name = os.environ["EVENT_NAME"]
+          tag = (os.environ.get("INPUT_TAG") or "").strip()
+
+          if event_name == "release":
+              with open(os.environ["GITHUB_EVENT_PATH"], "r", encoding="utf-8") as f:
+                  rel = json.load(f).get("release") or {}
+              if rel.get("draft"):
+                  print("Draft release; skipping.")
+                  sys.exit(0)
+              tag = rel.get("tag_name") or tag
+
+          api_url = (
+              f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
+              if tag else f"https://api.github.com/repos/{repo}/releases/latest"
+          )
+          req = urllib.request.Request(
+              api_url,
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {token}",
+                  "User-Agent": "halo3-release-bot",
+              },
+          )
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              rel = json.loads(resp.read().decode("utf-8"))
+
+          tag_name = rel.get("tag_name") or tag or "release"
+          title = (rel.get("name") or f"Halo 3 PC Port {tag_name}").strip()
+          html_url = rel.get("html_url") or f"https://github.com/{repo}/releases"
+          body = (rel.get("body") or "").replace("\r\n", "\n").strip()
+
+          assets = [
+              a for a in (rel.get("assets") or [])
+              if a.get("name") and not a["name"].endswith(".sha256")
+          ]
+
+          # If the release has uploaded binaries, strip any manual "### Downloads" section from
+          # the body so we can render clickable direct download fields without duplicating text.
+          if assets:
+              body = re.sub(
+                  r"\n*###\s+Downloads\b[\s\S]*?(?=\n\*\*Full Changelog|\n##|\Z)",
+                  "\n",
+                  body,
+                  flags=re.IGNORECASE,
+              ).strip()
+
+          if not body:
+              body = f"New release **{tag_name}** is now available on GitHub."
+
+          if len(body) > 3900:
+              body = body[:3850].rstrip() + f"\n\n… [Read full release notes]({html_url})"
+
+          win_links, lin_links = [], []
+          for a in assets:
+              name = a["name"]
+              url = a["browser_download_url"]
+              mb = a.get("size", 0) / 1048576.0
+              entry = f"• [{name}]({url}) ({mb:.1f} MB)"
+              low = name.lower()
+              if low.endswith(".exe") or "windows" in low:
+                  win_links.append(entry)
+              elif low.endswith((".appimage", ".flatpak", ".tar.gz")) or "linux" in low:
+                  lin_links.append(entry)
+
+          fields = []
+          if win_links:
+              fields.append({"name": "Windows Downloads", "value": "\n".join(win_links), "inline": False})
+          if lin_links:
+              fields.append({"name": "Linux (x86_64) Downloads", "value": "\n".join(lin_links), "inline": False})
+
+          embed = {
+              "title": title,
+              "url": html_url,
+              "description": body,
+              "color": 0x4CAF50,
+              "fields": fields,
+              "footer": {"text": f"{repo} • {tag_name}"},
+          }
+          if rel.get("published_at"):
+              embed["timestamp"] = rel["published_at"]
+
+          payload = {
+              "username": "Halo 3 Releases",
+              "embeds": [embed],
+          }
+
+          post = urllib.request.Request(
+              webhook,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Content-Type": "application/json",
+                  "User-Agent": "halo3-release-bot/1.0",
+              },
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(post, timeout=20) as resp:
+                  print(f"Posted {tag_name} to Discord (HTTP {resp.status}).")
+          except urllib.error.HTTPError as e:
+              err_body = e.read().decode("utf-8", errors="replace")[:500]
+              print(f"Discord webhook failed: HTTP {e.code}: {err_body}", file=sys.stderr)
+              sys.exit(1)
+          PY
