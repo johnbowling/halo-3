@@ -10,16 +10,19 @@ const http = require('http');
 const net = require('net');
 const os = require('os');
 const path = require('path');
+const zlib = require('zlib');
 
-const API = 18080, RELAY = 13075, STORAGE = 18000;
+const API = +(process.env.SMOKE_API_PORT || 18080);
+const RELAY = +(process.env.SMOKE_RELAY_PORT || 13075);
+const STORAGE = +(process.env.SMOKE_STORAGE_PORT || 18000);
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'h3srv-'));
 const storageDir = path.join(dir, 'ts');
 fs.mkdirSync(path.join(storageDir, 'default_hoppers', '00109'), { recursive: true });
 fs.writeFileSync(path.join(storageDir, 'default_hoppers', '00109', 'game_set_006.bin'), 'GSET');
 
 const start = () => spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-    env: { ...process.env, SKILL_SETTLE_MS: '1000', API_PORT: API, RELAY_PORT: RELAY, STORAGE_PORT: STORAGE, DATA_DIR: path.join(dir, 'data'),
-        STORAGE_DIR: storageDir, PUBLIC_IP: '127.0.0.1' },
+    env: { ...process.env, SKILL_SETTLE_MS: '1000', BOT_TELEMETRY_MIN_INTERVAL_MS: '250', API_PORT: API, RELAY_PORT: RELAY,
+        STORAGE_PORT: STORAGE, DATA_DIR: path.join(dir, 'data'), STORAGE_DIR: storageDir, PUBLIC_IP: '127.0.0.1' },
     stdio: ['ignore', 'inherit', 'inherit'],
 });
 let server = start();
@@ -41,6 +44,21 @@ function call(method, p, body, token, extraHeaders = {}) {
         });
         req.on('error', reject);
         req.end(text);
+    });
+}
+
+function callRaw(method, p, buf, token, extraHeaders = {}) {
+    return new Promise((resolve, reject) => {
+        const headers = { 'X-Halo3-Protocol-Version': '1', Accept: 'application/json', 'Content-Length': buf.length, ...extraHeaders };
+        if (token)
+            headers.Authorization = 'Bearer ' + token;
+        const req = http.request({ host: '127.0.0.1', port: API, method, path: p, headers }, (res) => {
+            let data = '';
+            res.on('data', (c) => (data += c));
+            res.on('end', () => resolve([res.statusCode, data ? JSON.parse(data) : null]));
+        });
+        req.on('error', reject);
+        req.end(buf);
     });
 }
 
@@ -649,6 +667,64 @@ async function main() {
     const pi = pi0 + 0.5 * (pi1 - pi0), tau = 3 * pi0 + 0.5 * (aSkill[63] * pi1 - 3 * pi0);
     assert.ok(Math.abs(halfMu - tau / pi) < 1e-9 && Math.abs(halfSigma - Math.sqrt(1 / pi)) < 1e-9,
         JSON.stringify([halfMu, halfSigma, tau / pi, Math.sqrt(1 / pi)]));
+
+    // opt-in community bot telemetry (Tier 1 summaries + Tier 2 gzipped BREC recordings)
+    [st] = await call('POST', '/xlive/v1/bots/telemetry', { version: 1, mapId: 380, engine: 2, durationSec: 300 });
+    assert.strictEqual(st, 401, 'bot telemetry requires auth');
+    [st] = await call('POST', '/xlive/v1/bots/telemetry', { version: 1, mapId: 380, engine: 2, durationSec: 20 }, a.token);
+    assert.strictEqual(st, 400, 'rejects short match (<60s)');
+    [st, body] = await call('POST', '/xlive/v1/bots/telemetry', {
+        version: 1, mapId: 380, layoutHash: 123456, engine: 2, durationSec: 420, teamGame: true, authority: true,
+        players: 8, humans: 2, bots: 6, trueskill: { highestSkill: 50, effectiveSkill: 50 },
+        combat: { kills: 18, deaths: 9, assists: 4, distBuckets: [12, 40, 31, 10], zoomPct: 24, disengageShield: 0.28 },
+        topNodes: [{ id: 42, x: 1.5, y: -2.0, z: 0.5, visits: 11, dwell: 18, kills: 5, deaths: 1 }],
+        usedLinks: [{ from: 42, to: 43, uses: 4, jumped: 1, added: 1 }],
+        hotspots: { falls: [[3.2, -4.1, -1.0, 2]], stuck: [[0.5, 1.0, 0.2, 3]], flips: [], doubts: [[10, 11, 2]] },
+    }, a.token);
+    assert.strictEqual(st, 200, JSON.stringify(body));
+    assert.strictEqual(body.ok, true);
+    const sumFile = path.join(dir, 'data', 'bot_telemetry', 'summaries', 'm380_e2.ndjson');
+    const savedLine = JSON.parse(fs.readFileSync(sumFile, 'utf8').trim());
+    assert.strictEqual(savedLine.mapId, 380);
+    assert.ok(savedLine.playerHash && savedLine.playerHash.length === 16 && !JSON.stringify(savedLine).includes(a.xuid));
+    assert.ok(savedLine.trueskill.bestMu > 3.1 && savedLine.trueskill.highestSkill !== 50, 'server-stamped TrueSkill ignores forged client skill');
+    [st] = await call('POST', '/xlive/v1/bots/telemetry', { version: 1, mapId: 380, engine: 2, durationSec: 300 }, a.token);
+    assert.strictEqual(st, 429, 'telemetry rate limited');
+
+    // Tier 2: valid gzipped BREC recording, invalid non-BREC payload, and >1.5 MB cap
+    const brec = Buffer.alloc(64);
+    brec.writeUInt32LE(0x43455242, 0); // "BREC"
+    brec.writeUInt16LE(1, 4);          // version 1
+    brec.writeUInt16LE(44, 6);         // header_size
+    brec.writeInt32LE(380, 8);         // map_id (The Pit)
+    brec.writeUInt32LE(123456, 12);    // layout
+    brec.writeInt32LE(1, 16);          // engine (CTF)
+    brec.writeInt32LE(1700000000, 20); // started
+    brec.writeUInt16LE(0, 24);         // chunk
+    brec.writeUInt8(1, 26);            // team_game
+    brec.writeUInt8(1, 27);            // authority
+    brec.writeUInt32LE(20, 32);        // bytes
+    const gzBrec = zlib.gzipSync(brec);
+    [st, body] = await callRaw('POST', '/xlive/v1/bots/recordings', zlib.gzipSync(Buffer.from('NOPE_NOT_A_BREC_HEADER_AT_ALL_01234567890123456789')),
+        a.token, { 'Content-Type': 'application/octet-stream', 'Content-Encoding': 'gzip' });
+    assert.strictEqual(st, 400, 'rejects non-BREC gzipped payload');
+    [st, body] = await callRaw('POST', '/xlive/v1/bots/recordings', gzBrec, a.token,
+        { 'Content-Type': 'application/octet-stream', 'Content-Encoding': 'gzip', 'X-Bot-Duration': '420' });
+    assert.strictEqual(st, 200, JSON.stringify(body));
+    assert.strictEqual(body.ok, true);
+    const recDir = path.join(dir, 'data', 'bot_telemetry', 'recordings');
+    const recFiles = fs.readdirSync(recDir).filter((f) => f.endsWith('.rec.gz'));
+    assert.strictEqual(recFiles.length, 1);
+    const meta = JSON.parse(fs.readFileSync(path.join(recDir, recFiles[0].replace(/\.rec\.gz$/, '.meta.json')), 'utf8'));
+    assert.strictEqual(meta.mapId, 380);
+    assert.strictEqual(meta.engine, 1);
+    assert.strictEqual(meta.durationSec, 420);
+    assert.ok(meta.trueskill.bestMu > 3.1);
+    assert.ok(zlib.gunzipSync(fs.readFileSync(path.join(recDir, recFiles[0]))).equals(brec));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    [st] = await callRaw('POST', '/xlive/v1/bots/recordings', Buffer.alloc(1600000, 0x41), a.token,
+        { 'Content-Type': 'application/octet-stream', 'Content-Encoding': 'gzip' });
+    assert.strictEqual(st, 413, 'rejects recording over 1.5 MB');
 
     console.log('smoke test passed');
 }

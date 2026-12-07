@@ -63,6 +63,7 @@ static const char *const k_draw_distances[] = { "1", "2", "4", 0 };
 static const char *const k_anisotropies[] = { "0", "4", "8", "16", 0 };
 static const char *const k_shadow_resolutions[] = { "512", "1024", "2048", 0 };
 static const char *const k_bot_backfill_modes[] = { "normal", "delay", "off", 0 };
+static const char *const k_bot_telemetry_modes[] = { "off", "summary", "full", 0 };
 static const char *const k_kbm_presets[] = { "modern", "classic", 0 }; // port_kbm_preset's order
 static const char *const k_controller_aimings[] = { "original", "modern", 0 };
 static const char *const k_crosshair_positions[] = { "lowered", "centered", 0 };
@@ -138,6 +139,8 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "matchmaking bot backfill when gathering: normal, delay (hold slots for humans 45s), or off (humans only)" },
     { k_section_network, "custom_bots", "HALO3_CUSTOM_BOTS", k_kind_number, 1, 0, 15, 0, "0",
       "number of built-in bots to add to your Custom Games lobby when hosting (0 to 15)" },
+    { k_section_network, "bot_telemetry", "HALO3_BOT_TELEMETRY", k_kind_choice, 1, 0, 0, k_bot_telemetry_modes, "off",
+      "opt-in anonymous gameplay data sent after matches to improve Halo 3 bots: off (default), summary (~15 KB), or full (~400 KB)" },
     { k_section_network, "upnp", "HALO3_UPNP", k_kind_flag, 1, 0, 0, 0, "1",
       "ask the router (UPnP IGD or NAT-PMP) to forward the online UDP port so peers connect directly: 1 on, 0 off" },
     { k_section_paths, "maps_dir", "HALO3_DISC", k_kind_path, 0, 0, 0, 0, "",
@@ -196,7 +199,8 @@ static int exported(int setting)
            setting != PORT_SETTING_CROSSHAIR_POSITION && setting != PORT_SETTING_MIC_DEVICE &&
            (setting < PORT_SETTING_VOLUME_MASTER || setting > PORT_SETTING_VOLUME_VOICE_CHAT) &&
            setting != PORT_SETTING_COOP_4P && setting != PORT_SETTING_BOT_BACKFILL &&
-           setting != PORT_SETTING_CUSTOM_BOTS && setting != PORT_SETTING_UPNP;
+           setting != PORT_SETTING_CUSTOM_BOTS && setting != PORT_SETTING_BOT_TELEMETRY &&
+           setting != PORT_SETTING_UPNP;
 }
 
 static const char k_file_comment[] =
@@ -1628,6 +1632,19 @@ PORT_MS_ABI int port_config_custom_bots(void)
     if (n > 15)
         n = 15;
     return n;
+}
+
+PORT_MS_ABI int port_config_bot_telemetry(void)
+{
+    char value[PORT_CONFIG_VALUE];
+    config_lock();
+    current(PORT_SETTING_BOT_TELEMETRY, value);
+    config_unlock();
+    if (same(value, "full"))
+        return 2;
+    if (same(value, "summary"))
+        return 1;
+    return 0;
 }
 
 PORT_MS_ABI unsigned int port_config_mic_device(char *out, unsigned int capacity)

@@ -49,6 +49,14 @@ const PLAYER_TIMEOUT_MS = 60000; // the game heartbeats every 15 s
 const RELAY_REGISTRATION_MS = 20000; // the game re-registers every 5 s
 const TICKET_TTL_S = 3600;
 const MONTHLY_BYTES = +(process.env.MONTHLY_MB || 0) * 1024 * 1024;
+const BOT_DATA_MAX_BYTES = process.env.BOT_DATA_MAX_BYTES !== undefined
+    ? Math.max(4096, +process.env.BOT_DATA_MAX_BYTES)
+    : Math.max(0, +(process.env.BOT_DATA_MAX_MB || 2048)) * 1024 * 1024;
+const BOT_TELEMETRY_MIN_INTERVAL_MS = process.env.BOT_TELEMETRY_MIN_INTERVAL_MS !== undefined
+    ? Math.max(0, +process.env.BOT_TELEMETRY_MIN_INTERVAL_MS)
+    : 60000;
+const BOT_RECORDING_MAX_BYTES = 1572864; // 1.5 MB compressed cap per match upload
+const BOT_RECORDING_MAX_RAW_BYTES = 8 * 1024 * 1024; // 8 MB uncompressed safety cap (zip-bomb guard)
 
 function log(...args) { console.log(new Date().toISOString(), ...args); }
 
@@ -1453,6 +1461,277 @@ function careerRecord(c) {
     };
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// opt-in community bot telemetry (Tier 1 summaries + Tier 2 gzipped BREC recordings)
+
+const BOT_TELEMETRY_DIR = path.join(DATA_DIR, 'bot_telemetry');
+const BOT_SUMMARIES_DIR = path.join(BOT_TELEMETRY_DIR, 'summaries');
+const BOT_RECORDINGS_DIR = path.join(BOT_TELEMETRY_DIR, 'recordings');
+const botTelemetryLast = new Map(); // xuid -> timestamp ms
+const botRecordingLast = new Map(); // xuid -> timestamp ms
+
+function botPlayerHash(xuid) {
+    return crypto.createHmac('sha256', ticketKey).update('bot-telemetry:' + xuid).digest('hex').slice(0, 16);
+}
+
+// Authoritative server-side TrueSkill stamp derived strictly from stored server stats (never client-supplied).
+function botTrueSkillStamp(xuid) {
+    const views = stats.get(xuid) || {};
+    const g = views[1] || {};
+    const highestSkill = Math.max(0, Math.min(50, statNumber(g[7])));
+    const exp = statNumber(g[4]);
+    const rankedGames = statNumber(g[10]);
+    const socialGames = statNumber(g[13]);
+    let bestMu = null, bestSigma = null, bestScore = -Infinity, ratedPlaylists = 0;
+    for (const [vidStr, cols] of Object.entries(views)) {
+        const vid = Number(vidStr);
+        const hi = vid >>> 16;
+        if ((hi !== 0xFFFF && hi !== 0xFFFE) || !cols)
+            continue;
+        const mu = cols[MU_COLUMN], sigma = cols[SIGMA_COLUMN];
+        if (typeof mu !== 'number' || typeof sigma !== 'number' || !Number.isFinite(mu) || !Number.isFinite(sigma))
+            continue;
+        ratedPlaylists++;
+        const score = mu - 2 * sigma + (hi === 0xFFFF ? 0.001 : 0);
+        if (score > bestScore) {
+            bestScore = score;
+            bestMu = Math.round(mu * 1000) / 1000;
+            bestSigma = Math.round(sigma * 1000) / 1000;
+        }
+    }
+    const estimatedSkill = bestMu !== null ? Math.max(1, Math.min(50, Math.round(8.33 * (bestMu - 2 * bestSigma)))) : 0;
+    const effectiveSkill = Math.max(highestSkill, estimatedSkill);
+    let skillBand = 'unranked';
+    if (effectiveSkill >= 45)
+        skillBand = '45-50';
+    else if (effectiveSkill >= 35)
+        skillBand = '35-44';
+    else if (effectiveSkill >= 25)
+        skillBand = '25-34';
+    else if (effectiveSkill >= 15)
+        skillBand = '15-24';
+    else if (effectiveSkill >= 1)
+        skillBand = '1-14';
+    return { highestSkill, effectiveSkill, skillBand, bestMu, bestSigma, ratedPlaylists, rankedGames, socialGames, exp };
+}
+
+function ensureBotTelemetryDirs() {
+    fs.mkdirSync(BOT_SUMMARIES_DIR, { recursive: true });
+    fs.mkdirSync(BOT_RECORDINGS_DIR, { recursive: true });
+}
+
+function pruneBotDataBudget() {
+    if (BOT_DATA_MAX_BYTES <= 0)
+        return;
+    let total = 0;
+    const summaryFiles = [];
+    try {
+        for (const name of fs.readdirSync(BOT_SUMMARIES_DIR)) {
+            const p = path.join(BOT_SUMMARIES_DIR, name);
+            const st = fs.statSync(p);
+            if (st.isFile()) {
+                total += st.size;
+                summaryFiles.push({ path: p, size: st.size, mtimeMs: st.mtimeMs });
+            }
+        }
+    } catch { /* directory may not exist yet */ }
+
+    const recItems = [];
+    const mapCounts = new Map();
+    try {
+        for (const name of fs.readdirSync(BOT_RECORDINGS_DIR)) {
+            if (!name.endsWith('.rec.gz'))
+                continue;
+            const recPath = path.join(BOT_RECORDINGS_DIR, name);
+            const metaPath = recPath.slice(0, -7) + '.meta.json';
+            let recSt;
+            try { recSt = fs.statSync(recPath); } catch { continue; }
+            let metaSize = 0, meta = null;
+            try {
+                const mSt = fs.statSync(metaPath);
+                metaSize = mSt.size;
+                meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+            } catch { /* sidecar missing or corrupt */ }
+            const bytes = recSt.size + metaSize;
+            total += bytes;
+            const mapId = meta && Number.isInteger(meta.mapId) ? meta.mapId : -1;
+            mapCounts.set(mapId, (mapCounts.get(mapId) || 0) + 1);
+            recItems.push({
+                recPath, metaPath, bytes, mtimeMs: recSt.mtimeMs, mapId,
+                effectiveSkill: meta && meta.trueskill ? (+meta.trueskill.effectiveSkill || 0) : 0,
+                engine: meta && Number.isInteger(meta.engine) ? meta.engine : 2,
+            });
+        }
+    } catch { /* directory may not exist yet */ }
+
+    if (total <= BOT_DATA_MAX_BYTES)
+        return;
+
+    // Priority retention: protect high-TrueSkill players, objective modes (non-Slayer), and underrepresented maps.
+    for (const item of recItems) {
+        const rareMap = (mapCounts.get(item.mapId) || 0) <= 3 ? 30 : 0;
+        const objective = item.engine !== 2 ? 40 : 0; // engine 2 == Slayer
+        item.priority = item.effectiveSkill * 4 + objective + rareMap;
+    }
+    recItems.sort((a, b) => a.priority - b.priority || a.mtimeMs - b.mtimeMs);
+
+    for (const item of recItems) {
+        if (total <= BOT_DATA_MAX_BYTES)
+            break;
+        try { fs.unlinkSync(item.recPath); } catch { /* ignore */ }
+        try { fs.unlinkSync(item.metaPath); } catch { /* ignore */ }
+        total -= item.bytes;
+        const prev = mapCounts.get(item.mapId) || 1;
+        mapCounts.set(item.mapId, Math.max(0, prev - 1));
+    }
+
+    if (total > BOT_DATA_MAX_BYTES) {
+        summaryFiles.sort((a, b) => a.mtimeMs - b.mtimeMs);
+        for (const sf of summaryFiles) {
+            if (total <= BOT_DATA_MAX_BYTES)
+                break;
+            try { fs.unlinkSync(sf.path); } catch { /* ignore */ }
+            total -= sf.size;
+        }
+    }
+}
+
+function clampArray(v, maxLen) {
+    return Array.isArray(v) ? v.slice(0, maxLen) : [];
+}
+
+function routeBotTelemetry(req, body) {
+    const account = authAccount(req);
+    const now = Date.now();
+    const last = botTelemetryLast.get(account.xuid) || 0;
+    if (BOT_TELEMETRY_MIN_INTERVAL_MS > 0 && now - last < BOT_TELEMETRY_MIN_INTERVAL_MS)
+        throw new HttpError(429, 'rate_limited', 'Telemetry upload rate limited.');
+    if (!body || body.version !== 1)
+        throw new HttpError(400, 'invalid', 'Expected telemetry version 1.');
+    const mapId = Math.trunc(Number(body.mapId));
+    const engine = Math.trunc(Number(body.engine));
+    const durationSec = Math.trunc(Number(body.durationSec));
+    if (!Number.isInteger(mapId) || mapId < 0 || mapId > 1000000)
+        throw new HttpError(400, 'invalid', 'Invalid mapId.');
+    if (!Number.isInteger(engine) || engine < 0 || engine > 32)
+        throw new HttpError(400, 'invalid', 'Invalid engine.');
+    if (!Number.isInteger(durationSec) || durationSec < 60 || durationSec > 14400)
+        throw new HttpError(400, 'invalid', 'Match duration out of range (60..14400 s).');
+    const layoutHash = typeof body.layoutHash === 'string'
+        ? body.layoutHash.slice(0, 16)
+        : (Number.isFinite(Number(body.layoutHash)) ? Math.trunc(Number(body.layoutHash)) >>> 0 : 0);
+
+    const stamp = botTrueSkillStamp(account.xuid);
+    const playerHash = botPlayerHash(account.xuid);
+    const hs = body.hotspots && typeof body.hotspots === 'object' ? body.hotspots : {};
+    const record = {
+        version: 1,
+        receivedAt: new Date(now).toISOString(),
+        playerHash,
+        client: clientOf(req),
+        trueskill: stamp,
+        mapId,
+        layoutHash,
+        engine,
+        durationSec,
+        teamGame: !!body.teamGame,
+        authority: !!body.authority,
+        players: Math.max(0, Math.min(16, Math.trunc(Number(body.players) || 0))),
+        humans: Math.max(0, Math.min(16, Math.trunc(Number(body.humans) || 0))),
+        bots: Math.max(0, Math.min(16, Math.trunc(Number(body.bots) || 0))),
+        combat: body.combat && typeof body.combat === 'object' ? body.combat : {},
+        topNodes: clampArray(body.topNodes, 128),
+        usedLinks: clampArray(body.usedLinks, 256),
+        hotspots: {
+            falls: clampArray(hs.falls, 64),
+            stuck: clampArray(hs.stuck, 64),
+            flips: clampArray(hs.flips, 32),
+            doubts: clampArray(hs.doubts, 64),
+        },
+    };
+    const line = JSON.stringify(record) + '\n';
+    if (Buffer.byteLength(line) > 65536)
+        throw new HttpError(413, 'payload_too_large', 'Telemetry summary too large.');
+
+    ensureBotTelemetryDirs();
+    fs.appendFileSync(path.join(BOT_SUMMARIES_DIR, `m${mapId}_e${engine}.ndjson`), line, 'utf8');
+    botTelemetryLast.set(account.xuid, now);
+    pruneBotDataBudget();
+    return [200, { ok: true, skillBand: stamp.skillBand }];
+}
+
+function routeBotRecording(req, rawBuf) {
+    const account = authAccount(req);
+    const now = Date.now();
+    const last = botRecordingLast.get(account.xuid) || 0;
+    if (BOT_TELEMETRY_MIN_INTERVAL_MS > 0 && now - last < BOT_TELEMETRY_MIN_INTERVAL_MS)
+        throw new HttpError(429, 'rate_limited', 'Recording upload rate limited.');
+    if (!Buffer.isBuffer(rawBuf) || rawBuf.length < 44)
+        throw new HttpError(400, 'invalid', 'Recording payload too small.');
+    if (rawBuf.length > BOT_RECORDING_MAX_BYTES)
+        throw new HttpError(413, 'payload_too_large', 'Recording exceeds 1.5 MB limit.');
+
+    const enc = String(req.headers['content-encoding'] || '').trim().toLowerCase();
+    let raw, gzBuf;
+    if (enc === 'gzip') {
+        try {
+            raw = zlib.gunzipSync(rawBuf, { maxOutputLength: BOT_RECORDING_MAX_RAW_BYTES });
+        } catch {
+            throw new HttpError(400, 'invalid', 'Invalid or oversized gzip stream.');
+        }
+        gzBuf = rawBuf;
+    } else if (!enc || enc === 'identity') {
+        raw = rawBuf;
+        gzBuf = zlib.gzipSync(rawBuf);
+    } else {
+        throw new HttpError(415, 'unsupported_encoding', 'Only gzip or raw BREC recordings are accepted.');
+    }
+
+    if (raw.length < 44 || raw.readUInt32LE(0) !== 0x43455242)
+        throw new HttpError(400, 'invalid', 'Missing BREC magic header.');
+    const version = raw.readUInt16LE(4);
+    const headerSize = raw.readUInt16LE(6);
+    if (version !== 1 || headerSize < 44 || headerSize > raw.length)
+        throw new HttpError(400, 'invalid', 'Unsupported BREC version or header.');
+    const mapId = raw.readInt32LE(8);
+    const layoutHash = raw.readUInt32LE(12);
+    const engine = raw.readInt32LE(16);
+    const started = raw.readInt32LE(20);
+    const teamGame = raw.readUInt8(26) !== 0;
+    const authority = raw.readUInt8(27) !== 0;
+    if (mapId < 0 || mapId > 1000000 || engine < 0 || engine > 32)
+        throw new HttpError(400, 'invalid', 'Invalid BREC map or engine.');
+
+    const durationHeader = Math.trunc(Number(req.headers['x-bot-duration'] || 0));
+    const durationSec = Number.isFinite(durationHeader) ? Math.max(0, Math.min(14400, durationHeader)) : 0;
+    const stamp = botTrueSkillStamp(account.xuid);
+    const playerHash = botPlayerHash(account.xuid);
+    const tag = `${now}_${playerHash}_m${mapId}_e${engine}_${crypto.randomBytes(3).toString('hex')}`;
+    const meta = {
+        version: 1,
+        receivedAt: new Date(now).toISOString(),
+        playerHash,
+        client: clientOf(req),
+        trueskill: stamp,
+        mapId,
+        layoutHash,
+        engine,
+        started,
+        teamGame,
+        authority,
+        durationSec,
+        compressedBytes: gzBuf.length,
+        uncompressedBytes: raw.length,
+    };
+
+    ensureBotTelemetryDirs();
+    fs.writeFileSync(path.join(BOT_RECORDINGS_DIR, tag + '.rec.gz'), gzBuf);
+    fs.writeFileSync(path.join(BOT_RECORDINGS_DIR, tag + '.meta.json'), JSON.stringify(meta), 'utf8');
+    botRecordingLast.set(account.xuid, now);
+    pruneBotDataBudget();
+    return [200, { ok: true, bytes: gzBuf.length, skillBand: stamp.skillBand }];
+}
+
 // POST /xlive/v1/achievements {"achievements":[{"id":<n>,"earned":<unix seconds>},...]}: the signed-in player's
 // earned achievements, all of them each time. Ids are the game's (1..255); a time that can't be right (before 2007 or
 // in the future) becomes now. One earned already keeps its earliest time.
@@ -1578,6 +1857,8 @@ async function handleApi(req, res, raw) {
         return routeRelayTicket(req);
     if (m === 'POST' && p === '/xlive/v1/achievements')
         return routeAchievements(req, body);
+    if (m === 'POST' && p === '/xlive/v1/bots/telemetry')
+        return routeBotTelemetry(req, body);
     if (m === 'POST' && p === '/xlive/v1/players/ports') {
         // cross-play: which game each player of a lobby plays with ("halo3online", "other"; "unknown" for an
         // xuid with no account here, such as a bot), so a Halo 3 Online host adds no bots for another port's player
@@ -1638,20 +1919,32 @@ async function handleApi(req, res, raw) {
 }
 
 const apiHandler = (req, res) => {
+    const path0 = String(req.url || '').split('?')[0];
+    const isBotRecording = req.method === 'POST' && path0 === '/xlive/v1/bots/recordings';
+    const maxBytes = isBotRecording ? BOT_RECORDING_MAX_BYTES : 65536;
     const chunks = [];
     let size = 0;
+    let tooLarge = false;
     req.on('data', (c) => {
         size += c.length;
-        if (size > 65536)
-            req.destroy();
-        else
+        if (size > maxBytes) {
+            tooLarge = true;
+            if (!isBotRecording || size > maxBytes * 2)
+                req.destroy();
+        } else if (!tooLarge) {
             chunks.push(c);
+        }
     });
     req.on('end', async () => {
         req.clientIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
         let status, body;
         try {
-            [status, body] = await handleApi(req, res, Buffer.concat(chunks).toString('utf8'));
+            if (tooLarge)
+                throw new HttpError(413, 'payload_too_large', 'Request body exceeds limit.');
+            if (isBotRecording)
+                [status, body] = routeBotRecording(req, Buffer.concat(chunks));
+            else
+                [status, body] = await handleApi(req, res, Buffer.concat(chunks).toString('utf8'));
         } catch (e) {
             if (e instanceof HttpError) {
                 status = e.status;
@@ -1664,7 +1957,6 @@ const apiHandler = (req, res) => {
         }
         const text = JSON.stringify(body);
         const headers = { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) };
-        const path0 = String(req.url || '').split('?')[0];
         if (path0 === '/status' || path0.startsWith('/web/')) {
             // public, read-only numbers the website (halo3online.net) reads from the visitor's browser
             headers['Access-Control-Allow-Origin'] = '*';

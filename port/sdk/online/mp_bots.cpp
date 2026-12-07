@@ -154,11 +154,15 @@ extern __declspec(thread) chud_scripting_globals_tls *g_chud_scripting_globals;
 extern "C" {
 int port_config_bot_backfill(void);
 int port_config_custom_bots(void);
+PORT_MS_ABI int port_config_bot_telemetry(void);
 char *getenv(const char *name);
 void port_write_error(const char *text);
-// live.h (cross-play)
+// live.h (cross-play & opt-in community bot telemetry)
 PORT_MS_ABI int port_live_players_other_port(const unsigned long long *xuids, unsigned int count);
 PORT_MS_ABI void port_live_session_bots(const unsigned char xnkid[8], unsigned int count);
+PORT_MS_ABI void port_live_bot_telemetry_upload(const char *json, unsigned int len);
+PORT_MS_ABI void port_live_bot_recording_upload(long map_id, unsigned long layout_hash, long engine, long started,
+    int chunk_count, int duration_sec, int delete_after);
 }
 
 char *csnzprintf(char *buffer, unsigned int size, const char *format, ...);
@@ -1070,9 +1074,12 @@ static s_bot_train_link *bot_train_find_link(int from, int to)
 }
 
 static bool bot_nav_bake_enabled(void);
+static void bot_telemetry_note_given_up(int from, int to);
+static void bot_telemetry_note_flip(const real_point3d &pos);
 
 static void bot_map_note_given_up(int from, int to)
 {
+    bot_telemetry_note_given_up(from, to);
     if (!g_map_memory.active)
         return;
     // (Not about a waypoint put on the map for a big vehicle: those are not remembered, see mp_bots_terrain.inl.)
@@ -7209,6 +7216,8 @@ static void bots_shared_tick(long now_tick, s_data_array *players)
     }
 }
 
+#include "mp_bots_telemetry.inl"
+
 // ============================================================================================================
 // Play recorder: the training beyond movement
 // ============================================================================================================
@@ -7365,6 +7374,21 @@ static void rec_end(void)
             g_rec.header.map_id, g_rec.files, g_rec.bytes_written / 1024);
         bot_log(line);
     }
+    if (g_rec.files > 0) {
+        bool is_trainer = bot_trainer_enabled();
+        int duration_sec = (int)((g_rec.last_tick - g_rec.header.first_tick) / 30);
+        if (port_config_bot_telemetry() >= 2 && duration_sec >= bot_telemetry_min_seconds()) {
+            port_live_bot_recording_upload(g_rec.header.map_id, g_rec.header.layout, g_rec.header.engine,
+                g_rec.header.started, (int)g_rec.files, duration_sec, is_trainer ? 0 : 1);
+        } else if (!is_trainer) {
+            for (long i = 0; i < g_rec.files && i < 64; i++) {
+                char name[96];
+                csnzprintf(name, sizeof(name), "bot_training/m%ld_%08lx_%03d.rec", g_rec.header.map_id,
+                    (unsigned long)g_rec.header.started, (int)i);
+                port_storage_data_remove(name);
+            }
+        }
+    }
     g_rec.active = false;
 }
 
@@ -7422,7 +7446,8 @@ static long rec_held_weapon(const unit_datum *unit, int which)
 static void rec_tick(const player_action *actions, unsigned long valid_mask, bool authority)
 {
     // (Not a saved film being watched: that is not the player playing.)
-    bool playing = bot_trainer_enabled() && !game_is_ui_shell() && tls_game_globals()->options.game_playback == 0 &&
+    bool want_rec = bot_trainer_enabled() || port_config_bot_telemetry() >= 2;
+    bool playing = want_rec && !game_is_ui_shell() && tls_game_globals()->options.game_playback == 0 &&
         game_engine_running() && game_engine_in_round() &&
         game_engine_globals && player_mapping_globals;
     long now_tick = playing ? game_time_get() : 0;
@@ -7648,6 +7673,7 @@ static void rec_tick(const player_action *actions, unsigned long valid_mask, boo
 extern "C" void port_bot_record_tick(const void *actions, unsigned long valid_mask, bool authority)
 {
     rec_tick((const player_action *)actions, valid_mask, authority);
+    bot_telemetry_tick((const player_action *)actions, valid_mask, authority);
 }
 
 // The game's own aim assist, for a bot. Every player's shots are drawn a little toward an enemy the crosshair is
@@ -7770,6 +7796,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                     g_nav.fall_dy[slot] = fy / fl;
                     g_nav.fall_count++;
                     g_map_memory.dirty = true;
+                    bot_telemetry_note_fall(brain.ground_pos);
                 }
             }
             if (bot_tele_on()) {

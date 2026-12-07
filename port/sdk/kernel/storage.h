@@ -40,6 +40,7 @@ int port_storage_data_file(const char *name, char host_path[PORT_STORAGE_PATH]);
 unsigned int PORT_MS_ABI port_storage_data_read(const char *name, void *buffer, unsigned int capacity, unsigned int *size);
 unsigned int PORT_MS_ABI port_storage_data_write(const char *name, const void *data, unsigned int size);
 unsigned int PORT_MS_ABI port_storage_data_set_aside(const char *name);
+unsigned int PORT_MS_ABI port_storage_data_remove(const char *name);
 unsigned int port_storage_data_lock(const char *name);
 // Drives made at run time: a content package opened by XContentCreateEx is the drive "<root name>:" over its host
 // directory (port/sdk/kernel/content.c). Names are matched ignoring case; d, game, cache, cache0 and cache1 cannot be
