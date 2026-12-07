@@ -2696,7 +2696,7 @@ function shareMetadata(c) {
 
 // Check an uploaded file the way the game will read it, and return its metadata or why it was turned down: one _blf
 // in this machine's byte order first, one valid chdr of the file type said, one content chunk of that type (raw, or a
-// _cmp that inflates to exactly it), maybe an athr, and an _eof giving the file's length last.
+// _cmp that inflates to exactly it), maybe an athr, and last a plain (unauthenticated) _eof.
 function checkShareFile(data, fileType, fullSize) {
     const kind = shareKind(fileType);
     let meta = null, content = 0, pos = 0, ended = false;
@@ -2713,7 +2713,10 @@ function checkShareFile(data, fileType, fullSize) {
         } else if (type === BLF.blf) {
             return 'two _blf chunks';
         } else if (type === BLF.eof) {
-            if (size !== 17 || pos + size !== data.length || c.readUInt32LE(12) !== data.length)
+            // total_file_size is not checked: the game writes the length before the footer when it copies a file
+            // (saved_game_files) but leaves it 0 in the files it saves itself, and only checks it for CRC or signed
+            // files. Uploads must carry no authentication (type 0, the 17-byte footer).
+            if (size !== 17 || pos + size !== data.length || c[16] !== 0)
                 return 'a bad _eof';
         } else if (type === BLF.chdr) {
             if (meta || major !== 9 || size !== 0x108)

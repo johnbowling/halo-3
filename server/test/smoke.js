@@ -818,7 +818,7 @@ async function main() {
                 m.writeInt32LE(v, off);
             const body = Buffer.concat([chunk('_blf', start), chunk('chdr', Buffer.concat([Buffer.alloc(4), m]), 9), content]);
             const eof = chunk('_eof', Buffer.alloc(5));
-            eof.writeUInt32LE(body.length + 17, 12);
+            eof.writeUInt32LE(body.length, 12); // the game writes the length before the footer
             return Buffer.concat([body, eof]);
         };
         const newUpload = async (who, owner, slot, fileType, file, fullSize) => get('/gameapi/FilesNewUpload.ashx?' +
