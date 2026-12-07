@@ -20,6 +20,91 @@ const storageDir = path.join(dir, 'ts');
 fs.mkdirSync(path.join(storageDir, 'default_hoppers', '00109'), { recursive: true });
 fs.writeFileSync(path.join(storageDir, 'default_hoppers', '00109', 'game_set_006.bin'), 'GSET');
 
+// Build minimal BLF matchmaking_hopper_011.bin (1 ranked team hopper + 1 unranked team hopper, retail delta=10)
+// and manifest_001.bin referencing it, to verify server-side ranked skill delta widening and manifest stripping.
+function buildTestHopperBlf(rankedDelta, socialDelta) {
+    const bits = [];
+    const pushBits = (val, n) => { for (let i = n - 1; i >= 0; i--) bits.push((val >>> i) & 1); };
+    const pushStr = (s) => { for (let i = 0; i < s.length; i++) pushBits(s.charCodeAt(i), 8); pushBits(0, 8); };
+    const pushZeroBits = (n) => { for (let i = 0; i < n; i++) bits.push(0); };
+    const pushHopper = (name, id, hopperType, delta) => {
+        pushStr(name);
+        pushZeroBits(160); // game_set_hash
+        pushBits(id, 16);  // hopper_identifier
+        pushBits(1, 16);   // hopper_category
+        pushBits(hopperType, 2);
+        pushBits(1, 6);    // sort_key
+        pushBits(1, 5);    // image_index
+        pushBits(1, 16);   // xlast_index
+        pushZeroBits(64 + 64 + 32 + 17 * 4);
+        pushBits(0, 4); pushBits(3, 4); // party size 1..4
+        pushBits(0, 4);    // hopper_access_bit = -1
+        pushBits(2, 2);    // account_type_access
+        pushZeroBits(9);   // 9 booleans
+        pushBits(1, 2); pushBits(0, 2); pushBits(0, 2); pushBits(0, 1); // runtime filters
+        pushZeroBits(4);   // guests_allowed..runtime_require_hosts
+        pushBits(1, 2); pushBits(0, 2); pushBits(0, 2); pushBits(0, 2); // filters
+        pushBits(0, 7); pushBits(0, 4); // quitter
+        pushBits(10, 10); pushBits(0, 2); // rematch
+        pushZeroBits(7 + 4 + 4 + 4); // repeated opponents
+        pushBits(60, 10); pushBits(10, 10); pushBits(60, 10); // timers
+        for (let i = 0; i < 16; i++) pushBits(50, 7); // chance_of_gathering
+        pushBits(1, 2); pushBits(1, 2); // exp win/drop
+        pushZeroBits(49 * 32); // minimum_mu_per_level
+        for (let d = 0; d < 50; d++) pushBits(delta, 6); // maximum_skill_level_match_delta
+        pushZeroBits(32 * 3 + 1); // trueskill sigma/beta/tau/adjust
+        for (let w = 0; w < 16; w++) pushBits(50, 7); // draw + hillclimb + skill/quality weights
+        if (hopperType === 3) { // ranked team 4v4
+            pushBits(1, 3); pushBits(3, 3); pushBits(3, 3); // 2 teams, min 4, max 4
+            pushBits(0, 3); pushBits(3, 4); pushBits(0, 3); pushBits(0, 1);
+        } else { // unranked team 4v4
+            pushBits(1, 3); pushBits(3, 3); pushBits(3, 3);
+            pushBits(1, 1); pushBits(1, 1);
+        }
+    };
+    pushBits(1, 3); // 1 category
+    pushBits(1, 16); pushBits(0, 6); pushStr('Ranked');
+    pushBits(2, 6); // 2 hoppers
+    pushHopper('Team Slayer', 101, 3, rankedDelta);
+    pushHopper('Social Slayer', 201, 2, socialDelta);
+    const payload = Buffer.alloc(Math.ceil(bits.length / 8));
+    for (let i = 0; i < bits.length; i++)
+        if (bits[i]) payload[i >> 3] |= 1 << (7 - (i & 7));
+    const blf = Buffer.alloc(48);
+    blf.write('_blf', 0, 'latin1'); blf.writeInt32BE(48, 4); blf.writeInt16BE(1, 8); blf.writeInt16BE(2, 10);
+    blf.writeUInt16BE(0xfffe, 12);
+    const mhcf = Buffer.alloc(12 + payload.length);
+    mhcf.write('mhcf', 0, 'latin1'); mhcf.writeInt32BE(mhcf.length, 4); mhcf.writeInt16BE(11, 8); mhcf.writeInt16BE(1, 10);
+    payload.copy(mhcf, 12);
+    const eof = Buffer.alloc(17);
+    eof.write('_eof', 0, 'latin1'); eof.writeInt32BE(17, 4); eof.writeInt16BE(1, 8); eof.writeInt16BE(1, 10);
+    eof.writeInt32BE(blf.length + mhcf.length, 12); eof[16] = 0;
+    return Buffer.concat([blf, mhcf, eof]);
+}
+
+function buildTestManifestBlf(paths) {
+    const blf = Buffer.alloc(48);
+    blf.write('_blf', 0, 'latin1'); blf.writeInt32BE(48, 4); blf.writeInt16BE(1, 8); blf.writeInt16BE(2, 10);
+    blf.writeUInt16BE(0xfffe, 12);
+    const payload = Buffer.alloc(4 + paths.length * 100);
+    payload.writeInt32BE(paths.length, 0);
+    paths.forEach((p, i) => {
+        payload.write(p, 4 + i * 100, 79, 'latin1');
+        payload.fill(0xaa + i, 4 + i * 100 + 80, 4 + i * 100 + 100);
+    });
+    const onfm = Buffer.alloc(12 + payload.length);
+    onfm.write('onfm', 0, 'latin1'); onfm.writeInt32BE(onfm.length, 4); onfm.writeInt16BE(1, 8); onfm.writeInt16BE(1, 10);
+    payload.copy(onfm, 12);
+    const eof = Buffer.alloc(17);
+    eof.write('_eof', 0, 'latin1'); eof.writeInt32BE(17, 4); eof.writeInt16BE(1, 8); eof.writeInt16BE(1, 10);
+    eof.writeInt32BE(blf.length + onfm.length, 12); eof[16] = 0;
+    return Buffer.concat([blf, onfm, eof]);
+}
+
+fs.writeFileSync(path.join(storageDir, 'default_hoppers', 'matchmaking_hopper_011.bin'), buildTestHopperBlf(10, 10));
+fs.writeFileSync(path.join(storageDir, 'default_hoppers', 'manifest_001.bin'),
+    buildTestManifestBlf(['/default_hoppers/matchmaking_hopper_011.bin', '/default_hoppers/network_configuration_125.bin']));
+
 const start = () => spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
     env: { ...process.env, SKILL_SETTLE_MS: '1000', BOT_TELEMETRY_MIN_INTERVAL_MS: '250', API_PORT: API, RELAY_PORT: RELAY,
         STORAGE_PORT: STORAGE, DATA_DIR: path.join(dir, 'data'), STORAGE_DIR: storageDir, PUBLIC_IP: '127.0.0.1' },
@@ -725,6 +810,114 @@ async function main() {
     [st] = await callRaw('POST', '/xlive/v1/bots/recordings', Buffer.alloc(1600000, 0x41), a.token,
         { 'Content-Type': 'application/octet-stream', 'Content-Encoding': 'gzip' });
     assert.strictEqual(st, 413, 'rejects recording over 1.5 MB');
+
+    // high-skill matchmaking: title storage widens ranked maximum_skill_level_match_delta from 10 to 50 and strips
+    // matchmaking_hopper_011.bin from manifest_001.bin so clients do not reject the widened file against the old hash
+    {
+        const rawStorageBytes = (req) => new Promise((resolve, reject) => {
+            const s = net.connect(STORAGE, '127.0.0.1', () => s.write(req));
+            const chunks = [];
+            s.on('data', (c) => chunks.push(c));
+            s.on('end', () => {
+                const full = Buffer.concat(chunks);
+                const sep = full.indexOf('\r\n\r\n');
+                resolve({ head: full.subarray(0, sep).toString('latin1'), body: full.subarray(sep + 4) });
+            });
+            s.on('error', reject);
+        });
+        // fetch manifest first (as the game does)
+        const man = await rawStorageBytes('GET /storage/title/tracked/11855/default_hoppers/manifest_001.bin HTTP/1.0\r\n\r\n');
+        assert.ok(man.head.startsWith('HTTP/1.1 200'), man.head);
+        assert.strictEqual(man.body.subarray(48, 52).toString('latin1'), 'onfm');
+        assert.strictEqual(man.body.readInt32BE(60), 1, 'matchmaking_hopper_011.bin stripped from manifest');
+        const remainingPath = man.body.subarray(64, 144).toString('latin1').replace(/\0.*$/, '');
+        assert.strictEqual(remainingPath, '/default_hoppers/network_configuration_125.bin');
+
+        const hop = await rawStorageBytes('GET /storage/title/tracked/11855/default_hoppers/matchmaking_hopper_011.bin HTTP/1.0\r\n\r\n');
+        assert.ok(hop.head.startsWith('HTTP/1.1 200'), hop.head);
+        const expected = buildTestHopperBlf(50, 10);
+        assert.deepStrictEqual(hop.body, expected, 'ranked hopper deltas widened to 50; social hopper & all other bits untouched');
+    }
+
+    // high-skill matchmaking search: a skill 48 player searching against lower-skill and equal-skill sessions prefers
+    // in-range / closer-skill lobbies first, still receives distant-skill lobbies so widening never dead-ends, and
+    // prefers fuller lobbies within the same skill band (and works cleanly with bot-backfilled lobbies)
+    {
+        const ours = { 'X-Halo3-Client': 'halo3online/0.14.0; net=1' };
+        const mkPlayer = async (name, n) => {
+            const who = console_(name, n);
+            const [cs, made] = await call('POST', '/xlive/v1/accounts', { gamertag: name }, undefined, ours);
+            assert.strictEqual(cs, 201);
+            Object.assign(who, { xuid: made.xuid, token: made.token });
+            const [ps] = await call('POST', '/xlive/v1/players', { xuid: who.xuid, gamertag: name, machineId: who.machineId,
+                macAddress: who.macHex, hostAddress: '127.0.0.1', port: 3074, newInstance: true }, who.token, ours);
+            assert.strictEqual(ps, 200);
+            return who;
+        };
+        const steven = await mkPlayer('Steven Reed', 41);
+        const hLow = await mkPlayer('Skill12 Host', 42);
+        const hMid = await mkPlayer('Skill30 Host', 43);
+        const hHigh = await mkPlayer('Skill44 Host', 44);
+        const hHighFull = await mkPlayer('Skill43 Full', 45);
+
+        const mkLobby = async (sid, host, skill, extraPlayers = []) => {
+            const lProps = [
+                int('10000015', 160), // hopper 160
+                int('1000002B', skill), // min adjusted skill
+                int('1000002C', skill), // max skill
+                int('1000002D', skill), // avg skill
+            ];
+            let [s0] = await call('POST', `${T}/sessions`, { sessionId: sid, flags: 0x3b, hostXuid: host.xuid,
+                hostAddress: '127.0.0.1', macAddress: host.macHex, port: 3074, xnaddr: b64(36, 10), xnkey: b64(16, 11),
+                publicSlots: 8, privateSlots: 0, properties: lProps, contexts: ctxs }, host.token, ours);
+            assert.strictEqual(s0, 200);
+            [s0] = await call('POST', `${T}/sessions/${sid}/modify`, { qosEnabled: true }, host.token, ours);
+            assert.strictEqual(s0, 200);
+            if (extraPlayers.length) {
+                [s0] = await call('POST', `${T}/sessions/${sid}/join`, {
+                    players: extraPlayers.map((p) => ({ xuid: p.xuid, private: false })),
+                }, host.token, ours);
+                assert.strictEqual(s0, 200);
+            }
+        };
+        const sidLow = '5C0FFEE000000112';
+        const sidMid = '5C0FFEE000000130';
+        const sidHigh = '5C0FFEE000000144';
+        const sidHighFull = '5C0FFEE000000143';
+        await mkLobby(sidLow, hLow, 12, [a, b]); // 3 players, far skill
+        await mkLobby(sidMid, hMid, 30);         // 1 player, mid skill
+        await mkLobby(sidHigh, hHigh, 44);       // 1 player, high skill
+        await mkLobby(sidHighFull, hHighFull, 43, [c]); // 2 players, high skill (same band as 44)
+
+        // Narrow query from skill 48 (range 38..50, avg 46..50): in-range fuller lobby first, then in-range smaller
+        // lobby, then mid-skill lobby, then low-skill lobby (never drops lower-skill lobbies)
+        let [s0, res] = await call('POST', `${T}/sessions/search`, {
+            procedureIndex: 0, maxResults: 50, numUsers: 1, excludeXuid: steven.xuid,
+            properties: [int('10000015', 160), int('10000047', 38), int('10000048', 50),
+                int('10000049', 46), int('1000004A', 50)],
+            contexts: ctxs,
+        }, steven.token, ours);
+        assert.strictEqual(s0, 200);
+        assert.deepStrictEqual(res.sessions.map((x) => x.sessionId), [sidHighFull, sidHigh, sidMid, sidLow],
+            'in-range fuller -> in-range smaller -> closer out-of-range -> distant out-of-range');
+
+        // Delete both high-skill lobbies: skill 48 player searching still gets mid-skill (30) ahead of low-skill (12)
+        await call('DELETE', `${T}/sessions/${sidHigh}`, undefined, hHigh.token, ours);
+        await call('DELETE', `${T}/sessions/${sidHighFull}`, undefined, hHighFull.token, ours);
+        // Mark the low-skill lobby as bot-backfilled: Halo 3 Online high-skill player still finds it cleanly
+        [s0] = await call('POST', `${T}/sessions/${sidLow}/bots`, { count: 3 }, hLow.token, ours);
+        assert.strictEqual(s0, 200);
+
+        [s0, res] = await call('POST', `${T}/sessions/search`, {
+            procedureIndex: 0, maxResults: 50, numUsers: 1, excludeXuid: steven.xuid,
+            properties: [int('10000015', 160), int('10000047', 1), int('10000048', 50),
+                int('10000049', 38), int('1000004A', 50)],
+            contexts: ctxs,
+        }, steven.token, ours);
+        assert.strictEqual(s0, 200);
+        assert.deepStrictEqual(res.sessions.map((x) => x.sessionId), [sidMid, sidLow],
+            'widened search with avg skill target puts closer skill band first and still returns bot-backfilled lower-skill lobby');
+    }
 
     console.log('smoke test passed');
 }
