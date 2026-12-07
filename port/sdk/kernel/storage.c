@@ -2,8 +2,9 @@
 //
 // Drives the game addresses:
 //   d: / game:            the read-only title disc (HALO3_DISC, else <exe>/disc, <exe>, <exe>/../../local/h3disc,
-//                         "./local/h3disc", "." or the user's data folder, the first with "maps" inside it; halo3.ini's
-//                         maps_dir sets HALO3_DISC: port/sdk/runtime/port_config.h);
+//                         <exe>/../../../local/h3disc, "./local/h3disc", ".", <HALO3_DATA>/disc, <HALO3_DATA>,
+//                         <user_data>/disc or <user_data>, the first with "maps" inside it; halo3.ini's maps_dir sets
+//                         HALO3_DISC: port/sdk/runtime/port_config.h);
 //   cache: / cache0:      utility partition 0 (cached maps, cached_fonts, preferences.dat), mounted by
 //                         XMountUtilityDrive under <HALO3_DATA or user_data>/cache0;
 //   cache1:               utility partition 1 (autosaves, saved film snippets), mounted under .../cache1 when
@@ -145,17 +146,30 @@ static void port_resolve_disc_locked(void)
             return;
         if (port_try_disc_candidate(exe_dir))
             return;
-        // Build layout: <repo>/build-pc/<target>/halo3 -> <repo>/local/h3disc.
+        // Build layout: <repo>/build-pc/<target>/halo3 or .../probe/halo3_probe -> <repo>/local/h3disc.
         if (port_join_subpath(candidate, exe_dir, "../../local/h3disc") && port_try_disc_candidate(candidate))
+            return;
+        if (port_join_subpath(candidate, exe_dir, "../../../local/h3disc") && port_try_disc_candidate(candidate))
             return;
     }
     if (port_try_disc_candidate("local/h3disc"))
         return;
     if (port_try_disc_candidate("."))
         return;
-    // An installed game: the maps in the user's data folder (port/sdk/runtime/port_config.h)
-    if (port_host_user_data_directory(candidate, sizeof(candidate)))
-        (void)port_try_disc_candidate(candidate);
+    // An installed game: the launcher extracts the disc under <data>/disc/ (or maps/ directly in <data>).
+    const char *data_override = getenv("HALO3_DATA");
+    if (data_override != 0 && data_override[0] != 0) {
+        if (port_join_subpath(candidate, data_override, "disc") && port_try_disc_candidate(candidate))
+            return;
+        if (port_try_disc_candidate(data_override))
+            return;
+    }
+    char user_dir[PORT_STORAGE_PATH];
+    if (port_host_user_data_directory(user_dir, sizeof(user_dir))) {
+        if (port_join_subpath(candidate, user_dir, "disc") && port_try_disc_candidate(candidate))
+            return;
+        (void)port_try_disc_candidate(user_dir);
+    }
 }
 
 static int port_resolve_data_root(char base[PORT_STORAGE_PATH])
