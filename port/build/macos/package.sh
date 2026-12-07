@@ -151,7 +151,7 @@ case "$destination" in
     mv "$app" "$image_root/Halo 3.app"
     ln -s /Applications "$image_root/Applications"
     disk_image="$staging/Halo 3.dmg"
-    hdiutil create -quiet -volname "Halo 3" -format UDZO -srcfolder "$image_root" "$disk_image"
+    hdiutil create -quiet -volname "Halo 3" -fs HFS+ -format UDZO -srcfolder "$image_root" "$disk_image"
     if [ "$identity" != - ]; then
         "${sign[@]}" --identifier io.github.madebyjordan.halo3.diskimage "$disk_image"
     fi
