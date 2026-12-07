@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Retarget textual LLVM IR emitted for x86_64-pc-windows-msvc-elf (MS C++ ABI, LLP64) to Mach-O.
+"""Retarget textual LLVM IR emitted for a Microsoft target (MS C++ ABI, LLP64) to Mach-O.
 
 The game code needs the MS C++ ABI and a 4-byte `long`; clang only offers that for windows-msvc triples, whose object
-format cannot be Mach-O (the -macho suffix forces Darwin's LP64). The frontend therefore emits IR for the ELF triple and
-this script strips what Mach-O cannot express (the triple/datalayout, COMDATs) so `clang -x ir --target=x86_64-apple-macos`
-can lower it. Usage: ir2macho.py in.ll out.ll [--weak symbols.txt] [libc-map ...]
+format cannot be Mach-O (the -macho suffix forces Darwin's LP64). This script strips the guest triple, data layout, and
+COMDATs so clang can lower the IR for the corresponding Apple architecture.
+Usage: ir2macho.py in.ll out.ll [--weak symbols.txt] [libc-map ...]
 
 With a libc map ("old new" per line: port/sdk/runtime/ms_libc_linux64.map) the game's references to host libc/libm
 functions are renamed foo -> __ms_foo, the Win64 ms_abi forwarders (libc_msabi_macos.c): the Linux build does the same
@@ -21,7 +21,7 @@ ASM_ALIAS = re.compile(r'^(module asm "(?:\\09)?\.(?:globl|set) )(' + ASM_SYMBOL
 
 
 def fix_asm_alias(line: str) -> str:
-    # LLVM adds the Mach-O underscore to IR symbols. File-scope assembly still carries their ELF spellings.
+    # LLVM adds the Mach-O underscore to IR symbols. File-scope assembly still carries their guest spellings.
     def macho_symbol(name):
         return r'\22_' + name[3:] if name.startswith(r'\22') else '_' + name
 
@@ -59,8 +59,8 @@ def rename_libc(text: str, names) -> str:
     return pattern.sub(lambda m: '@' + names[m.group(1)], text)
 
 
-# The windows-msvc triple's default calling convention is Win64, so the IR leaves it implicit; the Apple triple's is
-# System V. Every game function and call gets win64cc spelled out (intrinsics and inline asm keep the default).
+# LLVM's win64cc selects the Microsoft calling convention for both x86_64 and ARM64. Make it explicit before lowering
+# for Darwin, where the default convention differs. Intrinsics and inline asm keep the default.
 LINKAGE = r'(?:(?:private|internal|available_externally|linkonce_odr|linkonce|weak_odr|weak|common|appending|extern_weak|external|dso_local|dso_preemptable|default|hidden|protected) )*'
 EXPLICIT_CC = r'(?!(?:ccc|fastcc|coldcc|win64cc|x86_\w+cc|preserve_\w+cc|swiftcc|cc \d+)\b)'
 DEFINE = re.compile(r'^(define |declare )(' + LINKAGE + r')')

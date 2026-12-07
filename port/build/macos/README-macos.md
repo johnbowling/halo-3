@@ -57,10 +57,13 @@ For ODST Disc 2 maps, build the extractor with
 
 ## Native Apple silicon
 
-The ARM64 compiler can preserve the game's Microsoft C++ ABI and 32-bit `long`. The current runtime still uses
-fixed Xbox memory windows below 4 GiB, where a standard arm64 macOS process cannot map memory. A native build needs
-relocated Xbox memory windows and pointer translation that preserves the 32-bit tag and cache formats. It also needs
-ARM64 implementations of the remaining x86-specific instructions and fiber context switching.
+Build the ARM64 game and SDK objects with `port/build/macos/build.sh --arm64-objects`. The compiler preserves the
+Microsoft C++ ABI and 32-bit `long` and writes Mach-O objects under `build-pc/macos/obj-arm64`. The full x86_64 build
+uses its own object directory. The macOS fiber implementation also supports ARM64 context switching.
+
+The ARM64 build currently stops before linking a game executable. The runtime uses fixed Xbox memory windows below
+4 GiB, where a standard ARM64 macOS process cannot map memory. The host build needs architecture-specific code for
+ARM64, including relocated Xbox memory windows and pointer translation that preserves the 32-bit tag and cache formats.
 
 ## Performance (Apple M3, 10-core GPU, Rosetta 2)
 Measured with `HALO3_FRAME_STATS=300` and `HALO3_GPU_PASS_TRACE=300`: the main menu holds the 30 FPS cap; the first

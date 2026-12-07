@@ -3,15 +3,21 @@
 # Apple silicon) -> build-pc/macos/halo3.
 #
 # The game code needs the MS C++ ABI and a 4-byte long (the decompiled Xbox code), which clang only offers for
-# windows-msvc triples, whose object format cannot be Mach-O: units compile to LLVM IR for x86_64-pc-windows-msvc-elf,
+# windows-msvc triples, whose object format cannot be Mach-O: units compile to LLVM IR for the Microsoft target.
 # ir2macho.py retargets the IR, and clang lowers it to Mach-O (compile_unit.sh). The repository must be on a
 # case-sensitive volume: the SDK include forwarders (PPCIntrinsics.h / ppcintrinsics.h) collide on a case-insensitive
 # one (hdiutil create -type SPARSEBUNDLE -fs "Case-sensitive APFS" -size 60g -volname halo3-src ...).
 #
-# usage: port/build/macos/build.sh [JOBS]      CLEAN=1 rebuilds everything
+# usage: port/build/macos/build.sh [--arm64-objects] [JOBS]
+# CLEAN=1 rebuilds the requested target. --arm64-objects builds the game and SDK objects only.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
+export PORT_MACOS_GAME_ARCH=x86_64
+if [ "${1:-}" = --arm64-objects ]; then
+  export PORT_MACOS_GAME_ARCH=arm64
+  shift
+fi
 jobs=${1:-$(sysctl -n hw.ncpu)}
 out=${OUT_DIR:-$repo/build-pc/macos}
 min=14.4
@@ -25,11 +31,12 @@ fi
 mkdir -p "$out"
 out=$(cd "$out" && pwd -P)
 obj=$out/obj
+if [ "$PORT_MACOS_GAME_ARCH" = arm64 ]; then obj=$out/obj-arm64; fi
 if [ "${CLEAN:-}" = 1 ]; then
   rm -rf "$obj"
-  rm -f "$out/halo3" "$out/halo3.tmp"
+  if [ "$PORT_MACOS_GAME_ARCH" = x86_64 ]; then rm -f "$out/halo3" "$out/halo3.tmp"; fi
 fi
-mkdir -p "$obj"/{game,rt,data,gpu,extra}
+mkdir -p "$obj"/{game,extra}
 
 stale_deps=$(python3 "$here/stale.py" "$obj")
 stale() {
@@ -69,8 +76,13 @@ for src in port/probe/extra/*.cpp; do
   if stale_game "$src" "$o"; then "$here/compile_unit.sh" "$repo" "$obj/extra" "$src"; fi
   link_objects+=("$o")
 done
+if [ "$PORT_MACOS_GAME_ARCH" = arm64 ]; then
+  echo "build.sh: ARM64 game, SDK and probe objects in $obj"
+  exit 0
+fi
 
 # 2. Host code: the runtime (C and Objective-C), data conversion and the renderer, for the native ABI.
+mkdir -p "$obj"/{rt,data,gpu}
 host_c=(-fms-extensions -fno-builtin -include "$repo/port/sdk/runtime/port_abi.h" -DHALO3_64BIT=1 -mstackrealign -Wall -Wextra -Werror -O2)
 host_cpp=(-std=gnu++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -include "$repo/port/sdk/runtime/port_abi.h" -DHALO3_64BIT=1 -mstackrealign -Iinclude -O2)
 host_jobs=()

@@ -115,7 +115,7 @@ int phys_string::vsnprintf(char *buffer, int count, const char *format, void *ar
 int phys_string::format_string_n(char *buffer, int count, const char *format, ...)
 {
     va_list arglist;
-    __va_start(&arglist, &format);
+    va_start(arglist, format);
 #pragma warning(push)
 #pragma warning(disable:4996)
     return _vsnprintf(buffer, count, format, arglist);
@@ -125,7 +125,7 @@ int phys_string::format_string_n(char *buffer, int count, const char *format, ..
 int phys_string::sprintf(char *buf, const char *format_str, ...)
 {
     va_list arglist;
-    __va_start(&arglist, &format_str);
+    va_start(arglist, format_str);
     return vsprintf(buf, format_str, arglist);
 }
 
@@ -571,7 +571,7 @@ void phys_string::printf(const char *format_str, ...)
     set_string_length(255);
   }
   va_list args;
-  __va_start(&args, &format_str);
+  va_start(args, format_str);
   for (;;) {
     int size = get_rep()->capacity + 13;
     int chars_written = _vsnprintf(data, size, format_str, args);
