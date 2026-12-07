@@ -199,7 +199,7 @@ static __forceinline long shell_xenon_exception_filter(unsigned long exception_c
 // @address 0x198338 main
 int main(void)
 {
-    physical_memory_system_malloc(0x1a790000, (void *)0xa5470000, 4);
+    physical_memory_system_malloc(0x1a790000, physical_memory_map_physical_address(0x05470000), 4);
     memset(&g_physical_memory_globals, 0, sizeof(g_physical_memory_globals));
     g_physical_memory_globals.initialized = 1;
     g_physical_memory_globals.current_stage = 0;
@@ -228,7 +228,7 @@ int main(void)
     }
     physical_memory_pop_stage(1);
     memset(&g_physical_memory_globals, 0, sizeof(g_physical_memory_globals));
-    XPhysicalFree((void *)0xa5470000);
+    XPhysicalFree(physical_memory_map_physical_address(0x05470000));
     return 0;
 }
 

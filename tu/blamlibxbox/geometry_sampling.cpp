@@ -9,6 +9,7 @@
 #include "objects/object_datum.h"
 #include "game/map_variant.h"
 #include "cseries/cseries.h"
+#include "cseries/pointer_utilities.h"
 #include <xtl.h>
 #include <xboxmath.h>
 #include <ppcintrinsics.h>
@@ -982,7 +983,7 @@ static __forceinline const unsigned short *geometry_sampling_index_buffer_read_l
         if (restricted_region_locked_for_current_thread(2))
             result = D3DIndexBuffer_Lock(buffer->get_d3d_buffer(), 0, 0, 17);
         else
-            result = (const void *)(UINT_PTR)buffer->get_d3d_buffer()->Address;
+            result = pointer_from_address(buffer->get_d3d_buffer()->Address);
     }
     return (const unsigned short *)result;
 }

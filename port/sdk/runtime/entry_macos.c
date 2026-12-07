@@ -4,6 +4,7 @@
 // its own with a large stack. The game's static constructors run before main(), in link order: this object is linked
 // first, so port_early_initialize runs ahead of them.
 #include "../input/port_input.h"
+#include "../kernel/guest_memory_macos.h"
 #include "port_config.h"
 #include "port_runtime.h"
 
@@ -44,6 +45,12 @@ void PORT_MS_ABI port_run_atexit(void)
 __attribute__((constructor(101))) static void port_early_initialize(void)
 {
     port_install_crash_handler();
+#ifdef PORT_MACOS_ARM64
+    if (!port_guest_memory_init()) {
+        port_write_error("port: cannot reserve the Xbox address space\n");
+        _exit(7);
+    }
+#endif
     port_protect_poisoned_data();
     port_config_init();
 }

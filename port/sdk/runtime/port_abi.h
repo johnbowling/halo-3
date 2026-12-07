@@ -14,4 +14,14 @@
 #define PORT_SYSV_ABI
 #endif
 
+// A processor hint for short waits on an atomic value.
+static inline void port_spin_wait_hint(void)
+{
+#if defined(__aarch64__)
+    __builtin_arm_yield();
+#else
+    __builtin_ia32_pause();
+#endif
+}
+
 #endif

@@ -19,7 +19,8 @@ case $arch in
     flags+=(-msse2 -mfpmath=sse -U_M_X64 -U_M_AMD64 -U_M_IX86 -U__x86_64__ -U__i386__
       -U_X86_ -U__SSE__ -U__SSE2__ -U__MMX__) ;;
   arm64)
-    guest=aarch64-pc-windows-msvc ;;
+    guest=aarch64-pc-windows-msvc
+    flags+=(-DPORT_MACOS_ARM64=1) ;;
   *)
     echo "compile_unit.sh: unsupported architecture: $arch" >&2
     exit 2 ;;

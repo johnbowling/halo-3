@@ -4200,7 +4200,7 @@ static struct {
 static void friends_lock(void)
 {
     while (__atomic_test_and_set(&g_friends.busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
 }
 static void friends_unlock(void) { __atomic_clear(&g_friends.busy, __ATOMIC_RELEASE); }
 
@@ -4310,7 +4310,7 @@ static int read_friends(port_live_friend *out, unsigned int capacity, unsigned i
         static port_live_friend all[LIVE_FRIENDS_MAX]; // one read at a time fills it (reading, below)
         static volatile char reading;
         while (__atomic_test_and_set(&reading, __ATOMIC_ACQUIRE))
-            __builtin_ia32_pause();
+            port_spin_wait_hint();
         unsigned int friends = 0;
         parse_friend_list(resp, "friends", PORT_LIVE_FRIEND, all, LIVE_FRIENDS_MAX, &friends);
         friends_lock();

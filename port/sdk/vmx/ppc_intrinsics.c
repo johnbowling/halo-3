@@ -16,10 +16,14 @@ void PORT_MS_ABI __emit(unsigned int opcode)
         return;
     case 0x7c2004ac: // lwsync
     case 0x7c0006ac: // eieio
+#if defined(__aarch64__)
+        __atomic_thread_fence(__ATOMIC_ACQ_REL);
+#else
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
+#endif
         return;
     case 0x7ffffb78: // or r31,r31,r31: YieldProcessor(), a low-priority hint
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
         return;
     default:
         port_write_error("port: __emit of an unknown PowerPC instruction\n");
@@ -28,7 +32,9 @@ void PORT_MS_ABI __emit(unsigned int opcode)
 }
 
 // Scalar PowerPC instructions the XDK exposes as functions.
+#if !defined(__aarch64__)
 unsigned int PORT_MS_ABI _CountLeadingZeros(long value) { return value == 0 ? 32 : (unsigned int)__builtin_clz((unsigned int)value); }
+#endif
 void PORT_MS_ABI __dcbt(int offset, const void *base) { (void)offset; (void)base; }   // cache-line touch: a hint
 void PORT_MS_ABI __dcbst(int offset, const void *base) { (void)offset; (void)base; }  // cache-line store: coherent here
 void PORT_MS_ABI __dcbf(int offset, const void *base) { (void)offset; (void)base; }   // cache-line flush: coherent here

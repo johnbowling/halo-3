@@ -141,7 +141,7 @@ void collision_model_bsp_iterator_new(collision_model_bsp_iterator *iterator, co
         memset(iterator->permutations, -1, sizeof(iterator->permutations));
         if (region_count > 0) {
             ptrdiff_t region_cursor =
-                (ptrdiff_t)((const s_model_definition *)model_address)->regions.address +
+                (ptrdiff_t)(const void *)((const s_model_definition *)model_address)->regions.address +
                 (ptrdiff_t)offsetof(s_model_region, collision_region_index);
             do {
                 const s_collision_model_region_cursor *cursor =
@@ -152,7 +152,8 @@ void collision_model_bsp_iterator_new(collision_model_bsp_iterator *iterator, co
                     (signed char)*(const unsigned char *)((size_t)region_index + region_permutation_address);
                 if (collision_region_index != -1 && permutation_index >= 0 && permutation_index < cursor->permutation_count) {
                     const s_model_region_permutation *permutation_entry =
-                        (const s_model_region_permutation *)((size_t)(permutation_index << 3) + (size_t)cursor->permutations);
+                        (const s_model_region_permutation *)((size_t)(permutation_index << 3) +
+                            (size_t)(const s_model_region_permutation *)cursor->permutations);
                     unsigned char collision_permutation = (unsigned char)permutation_entry->collision_permutation_index;
                     if (collision_permutation != 255) {
                         ((collision_model_bsp_iterator *)((ptrdiff_t)collision_region_index + iterator_address))->permutations[0] =
