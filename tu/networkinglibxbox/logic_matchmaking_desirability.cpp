@@ -491,6 +491,12 @@ e_matchmaking_desirability_result network_matchmaking_compute_session_desirabili
         if (skill_difference <= g_network_configuration.matchmaking_desirability.skill_difference_maximum)
             score += (g_network_configuration.matchmaking_desirability.skill_difference_maximum - skill_difference) *
                 g_network_configuration.matchmaking_desirability.skill_difference_desirability;
+#if !defined(_XBOX) || defined(__clang__)
+        // Across the widened 1-50 range, keep preferring closer-skill lobbies monotonically without overriding
+        // fullness or retail's strict +-2 skill bonus.
+        if (skill_difference < 50)
+            score += (50 - skill_difference) / 2;
+#endif
         float experience_difference = fabsf(gather->session_properties.average_mu - search->session_properties.average_mu);
         if (!(experience_difference > g_network_configuration.matchmaking_desirability.experience_difference_maximum))
             score += (g_network_configuration.matchmaking_desirability.experience_difference_maximum - experience_difference) *

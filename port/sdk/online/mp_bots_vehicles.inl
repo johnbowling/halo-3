@@ -1040,6 +1040,7 @@ static bool veh_on_foot(long now_tick, int abs, const real_point3d &my_pos, bool
         // Out because it went over: put it back on its wheels.
         // Out because the driver died/left: hop straight into the open driver seat if the vehicle is healthy & safe!
         if (prev_leave == _veh_leave_flipped) {
+            bot_telemetry_note_flip(my_pos);
             brain.veh_flip = prev_veh;
             brain.veh_flip_until_tick = now_tick + 240;
             brain.veh_shun_until_tick = 0;

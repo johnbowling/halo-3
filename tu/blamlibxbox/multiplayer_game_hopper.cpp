@@ -502,14 +502,28 @@ long multiplayer_game_hopper_compute_skill_level(float skill_mean, float skill_d
   return skill_level;
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" bool user_interface_matchmaking_get_cached_hopper_population(unsigned short hopper_id, long *out_population);
+#endif
+
 long multiplayer_game_hopper_compute_skill_match_delta(long index)
 {
   long skill_match_delta = 0;
   if (multiplayer_game_hoppers_get_current_hopper_configuration()) {
     const c_hopper_configuration *configuration = multiplayer_game_hoppers_get_current_hopper_configuration();
-    if (configuration->is_ranked())
+    if (configuration->is_ranked()) {
       skill_match_delta = configuration->get_maximum_skill_level_match_delta(index);
-    else
+#if !defined(_XBOX) || defined(__clang__)
+      // In low-population playlists (<= 100 reported players, matching c_matchmaking_seeker::search_begin),
+      // lift the retail +-10 ranked cap to 1-50 so high-skill players can widen cleanly even against servers
+      // serving unmodified retail hopper files.
+      long hopper_pop = -1;
+      bool have_pop = user_interface_matchmaking_get_cached_hopper_population(
+          configuration->get_hopper_identifier(), &hopper_pop);
+      if ((!have_pop || hopper_pop <= 100) && skill_match_delta < 50)
+        skill_match_delta = 50;
+#endif
+    } else
       skill_match_delta = 50;
   }
   return skill_match_delta;

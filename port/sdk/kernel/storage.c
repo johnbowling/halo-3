@@ -222,6 +222,14 @@ port_dword PORT_MS_ABI port_storage_data_set_aside(const char *name)
     return port_host_rename_file(path, aside);
 }
 
+port_dword PORT_MS_ABI port_storage_data_remove(const char *name)
+{
+    char path[PORT_STORAGE_PATH];
+    if (!port_storage_data_file(name, path))
+        return PORT_ERROR_PATH_NOT_FOUND;
+    return port_host_remove_file(path);
+}
+
 port_dword port_storage_data_lock(const char *name)
 {
     char path[PORT_STORAGE_PATH];

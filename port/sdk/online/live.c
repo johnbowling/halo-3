@@ -5,6 +5,7 @@
 #include "invite.h"
 #include "lan_host.h"
 #include "live_host.h"
+#include "../kernel/storage.h"
 #include "../xam/guide_ingame.h"
 #include "../xam/xam_profile.h"
 
@@ -581,6 +582,8 @@ static struct {
     int signin_running; // a sign-in is under way (port_live_startup)
     int signin_queued;  // a retry is queued on the worker (signin_job)
     int heartbeat_started;
+    int bot_telemetry_unsupported; // 1 after server returned 404 for /xlive/v1/bots/telemetry
+    int bot_recording_unsupported; // 1 after server returned 404 for /xlive/v1/bots/recordings
 } g_live;
 
 static void live_log(const char *msg)
@@ -1321,7 +1324,8 @@ static const char *live_release_version(void)
     return version;
 }
 
-static int live_http_request_auth(const char *method, const char *path, const char *body, const char *token,
+static int live_http_request_raw(const char *method, const char *path, const void *body, unsigned int body_len,
+    const char *content_type, const char *content_encoding, const char *extra_headers, const char *token,
     char *resp_body, unsigned int resp_cap)
 {
     if (resp_body != 0 && resp_cap > 0)
@@ -1333,8 +1337,7 @@ static int live_http_request_auth(const char *method, const char *path, const ch
         return -1;
     }
 
-    const unsigned int body_len = body != 0 ? str_len(body) : 0;
-    char head[1024];
+    char head[1280];
     sbuf h;
     sb_init(&h, head, sizeof(head));
     sb_str(&h, method);
@@ -1358,8 +1361,18 @@ static int live_http_request_auth(const char *method, const char *path, const ch
         sb_str(&h, token);
         sb_str(&h, "\r\n");
     }
+    if (extra_headers != 0 && extra_headers[0] != 0)
+        sb_str(&h, extra_headers);
     if (body != 0) {
-        sb_str(&h, "Content-Type: application/json\r\nContent-Length: ");
+        sb_str(&h, "Content-Type: ");
+        sb_str(&h, content_type != 0 ? content_type : "application/json");
+        sb_str(&h, "\r\n");
+        if (content_encoding != 0 && content_encoding[0] != 0) {
+            sb_str(&h, "Content-Encoding: ");
+            sb_str(&h, content_encoding);
+            sb_str(&h, "\r\n");
+        }
+        sb_str(&h, "Content-Length: ");
         sb_u64(&h, body_len);
         sb_str(&h, "\r\n");
     }
@@ -1383,7 +1396,7 @@ static int live_http_request_auth(const char *method, const char *path, const ch
         }
         connected = 1;
         int sent_any = 0;
-        http_exchange(conn, method, head, h.len, body, body_len, raw, LIVE_RESP_BUF_SIZE, &r, &sent_any);
+        http_exchange(conn, method, head, h.len, (const char *)body, body_len, raw, LIVE_RESP_BUF_SIZE, &r, &sent_any);
         if (r.status > 0 && r.reusable)
             idle_put(conn);
         else
@@ -1430,6 +1443,13 @@ static int live_http_request_auth(const char *method, const char *path, const ch
         lan_host_log(line);
     }
     return r.status;
+}
+
+static int live_http_request_auth(const char *method, const char *path, const char *body, const char *token,
+    char *resp_body, unsigned int resp_cap)
+{
+    const unsigned int body_len = body != 0 ? str_len(body) : 0;
+    return live_http_request_raw(method, path, body, body_len, "application/json", 0, 0, token, resp_body, resp_cap);
 }
 
 static int live_http_request(const char *method, const char *path, const char *body, char *resp_body,
@@ -2231,6 +2251,381 @@ PORT_MS_ABI void port_live_achievements_upload(unsigned int user_index, unsigned
         job.earned[i] = earned[i];
     }
     port_live_post(achievements_upload_job, &job, sizeof(job));
+}
+
+// ---- opt-in community bot telemetry (Tier 1 JSON summary + Tier 2 gzipped BREC recording) ----
+
+#define LIVE_BOT_TELEMETRY_MAX_JSON 60000u
+#define LIVE_BOT_REC_MAX_RAW (6u * 1024u * 1024u)
+#define LIVE_BOT_REC_MAX_GZ 1500000u
+#define LIVE_GZIP_BLOCK 32768u
+#define LIVE_GZIP_HASH_SIZE 4096u
+
+typedef struct {
+    u8 *dst;
+    u32 cap;
+    u32 out;
+    u32 bits;
+    u32 bit_count;
+    int overflow;
+    u16 head[LIVE_GZIP_HASH_SIZE];
+    u16 prev[LIVE_GZIP_BLOCK];
+} live_gzip_state;
+
+static u32 live_crc32(const u8 *data, u32 len)
+{
+    u32 crc = 0xFFFFFFFFu;
+    for (u32 i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+static void gz_put_bits(live_gzip_state *g, u32 value, u32 count)
+{
+    g->bits |= value << g->bit_count;
+    g->bit_count += count;
+    while (g->bit_count >= 8u) {
+        if (g->out < g->cap)
+            g->dst[g->out++] = (u8)(g->bits & 0xFFu);
+        else
+            g->overflow = 1;
+        g->bits >>= 8;
+        g->bit_count -= 8u;
+    }
+}
+
+static u32 gz_rev_bits(u32 value, u32 count)
+{
+    u32 r = 0;
+    while (count--) {
+        r = (r << 1) | (value & 1u);
+        value >>= 1;
+    }
+    return r;
+}
+
+static void gz_put_fixed_sym(live_gzip_state *g, u32 sym)
+{
+    if (sym < 144u)
+        gz_put_bits(g, gz_rev_bits(0x30u + sym, 8u), 8u);
+    else if (sym < 256u)
+        gz_put_bits(g, gz_rev_bits(0x190u + sym - 144u, 9u), 9u);
+    else if (sym < 280u)
+        gz_put_bits(g, gz_rev_bits(sym - 256u, 7u), 7u);
+    else
+        gz_put_bits(g, gz_rev_bits(0xC0u + sym - 280u, 8u), 8u);
+}
+
+static void gz_put_match(live_gzip_state *g, u32 length, u32 distance)
+{
+    static const u16 k_lens[29] = {
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+    };
+    static const u8 k_lext[29] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+    };
+    static const u16 k_dists[30] = {
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+    };
+    static const u8 k_dext[30] = {
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+    };
+    u32 lc = 0, dc = 0;
+    while (lc < 28u && length >= k_lens[lc + 1u])
+        lc++;
+    while (dc < 29u && distance >= k_dists[dc + 1u])
+        dc++;
+    gz_put_fixed_sym(g, lc + 257u);
+    if (k_lext[lc] > 0)
+        gz_put_bits(g, length - k_lens[lc], k_lext[lc]);
+    gz_put_bits(g, gz_rev_bits(dc, 5u), 5u);
+    if (k_dext[dc] > 0)
+        gz_put_bits(g, distance - k_dists[dc], k_dext[dc]);
+}
+
+static u32 gz_index_pos(live_gzip_state *g, const u8 *block, u32 pos)
+{
+    const u32 h = (((u32)block[pos] * 251u + (u32)block[pos + 1u]) * 251u + (u32)block[pos + 2u]) & (LIVE_GZIP_HASH_SIZE - 1u);
+    const u32 prev = g->head[h];
+    g->prev[pos] = (u16)prev;
+    g->head[h] = (u16)(pos + 1u);
+    return prev;
+}
+
+// Self-contained RFC 1952 gzip encoder (fixed Huffman + LZ77 in 32 KB blocks). Returns 1 on success.
+static int live_gzip_compress(const u8 *src, u32 src_len, u8 *dst, u32 dst_cap, u32 *out_len)
+{
+    if (dst_cap < 24u)
+        return 0;
+    live_gzip_state *g = (live_gzip_state *)lan_host_pages_alloc(sizeof(live_gzip_state));
+    if (g == 0)
+        return 0;
+    __builtin_memset(g, 0, sizeof(*g));
+    g->dst = dst;
+    g->cap = dst_cap;
+
+    // 10-byte RFC 1952 header
+    static const u8 k_hdr[10] = { 0x1Fu, 0x8Bu, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0xFFu };
+    __builtin_memcpy(dst, k_hdr, 10u);
+    g->out = 10u;
+
+    u32 off = 0;
+    do {
+        const u32 rem = src_len - off;
+        const u32 blk_len = rem > LIVE_GZIP_BLOCK ? LIVE_GZIP_BLOCK : rem;
+        const u32 is_final = (off + blk_len >= src_len) ? 1u : 0u;
+        const u8 *blk = src + off;
+        __builtin_memset(g->head, 0, sizeof(g->head));
+        gz_put_bits(g, 2u | is_final, 3u); // BTYPE=01 (fixed Huffman), BFINAL=is_final
+        u32 pos = 0;
+        while (pos + 3u <= blk_len && !g->overflow) {
+            u32 cand = gz_index_pos(g, blk, pos);
+            const u32 max_len = (blk_len - pos) < 258u ? (blk_len - pos) : 258u;
+            u32 best_len = 2u, best_dist = 0u;
+            u32 chain = 32u;
+            while (cand != 0u && chain-- > 0u) {
+                const u32 from = cand - 1u;
+                const u32 dist = pos - from;
+                if (dist == 0u || dist > 32768u)
+                    break;
+                u32 m = 0u;
+                while (m < max_len && blk[from + m] == blk[pos + m])
+                    m++;
+                if (m > best_len) {
+                    best_len = m;
+                    best_dist = dist;
+                    if (best_len >= 64u || best_len == max_len)
+                        break;
+                }
+                cand = g->prev[from];
+            }
+            if (best_dist != 0u) {
+                gz_put_match(g, best_len, best_dist);
+                const u32 end = pos + best_len;
+                while (++pos < end && pos + 3u <= blk_len)
+                    gz_index_pos(g, blk, pos);
+                pos = end;
+            } else {
+                gz_put_fixed_sym(g, blk[pos++]);
+            }
+        }
+        while (pos < blk_len && !g->overflow)
+            gz_put_fixed_sym(g, blk[pos++]);
+        gz_put_fixed_sym(g, 256u); // end of block
+        off += blk_len;
+    } while (off < src_len && !g->overflow);
+
+    if (g->bit_count > 0u)
+        gz_put_bits(g, 0u, 8u - g->bit_count);
+
+    int ok = 0;
+    if (!g->overflow && g->out + 8u <= g->cap) {
+        const u32 crc = live_crc32(src, src_len);
+        dst[g->out++] = (u8)(crc & 0xFFu);
+        dst[g->out++] = (u8)((crc >> 8) & 0xFFu);
+        dst[g->out++] = (u8)((crc >> 16) & 0xFFu);
+        dst[g->out++] = (u8)((crc >> 24) & 0xFFu);
+        dst[g->out++] = (u8)(src_len & 0xFFu);
+        dst[g->out++] = (u8)((src_len >> 8) & 0xFFu);
+        dst[g->out++] = (u8)((src_len >> 16) & 0xFFu);
+        dst[g->out++] = (u8)((src_len >> 24) & 0xFFu);
+        *out_len = g->out;
+        ok = 1;
+    }
+    lan_host_pages_free(g, sizeof(live_gzip_state));
+    return ok;
+}
+
+typedef struct {
+    u32 generation;
+    u32 len;
+    u32 alloc_size;
+    char *buf;
+} live_bot_telemetry_job;
+typedef char live_bot_telemetry_job_size[sizeof(live_bot_telemetry_job) <= PORT_LIVE_POST_MAX ? 1 : -1];
+
+static PORT_MS_ABI void bot_telemetry_upload_job(const void *data)
+{
+    const live_bot_telemetry_job *job = (const live_bot_telemetry_job *)data;
+    live_account account;
+    live_host_lock();
+    const int unsupported = g_live.bot_telemetry_unsupported;
+    const int current = !unsupported && g_live.users[0].generation == job->generation &&
+        snapshot_account_locked(0, &account);
+    live_host_unlock();
+    if (current && account.token[0] != 0 && job->buf != 0 && job->len > 0) {
+        char response[256];
+        const int status = live_http_request_raw("POST", "/xlive/v1/bots/telemetry", job->buf, job->len,
+            "application/json", 0, 0, account.token, response, sizeof(response));
+        if (status == 404) {
+            live_host_lock();
+            g_live.bot_telemetry_unsupported = 1;
+            live_host_unlock();
+        }
+    }
+    if (job->buf != 0 && job->alloc_size > 0)
+        lan_host_pages_free(job->buf, job->alloc_size);
+}
+
+PORT_MS_ABI void port_live_bot_telemetry_upload(const char *json, unsigned int len)
+{
+    if (json == 0 || len == 0 || len > LIVE_BOT_TELEMETRY_MAX_JSON || !port_live_enabled())
+        return;
+    live_bot_telemetry_job job;
+    live_host_lock();
+    const int ok = g_live.users[0].signed_in && !g_live.bot_telemetry_unsupported;
+    job.generation = g_live.users[0].generation;
+    live_host_unlock();
+    if (!ok)
+        return;
+    const u32 alloc_size = len + 1u;
+    char *copy = (char *)lan_host_pages_alloc(alloc_size);
+    if (copy == 0)
+        return;
+    __builtin_memcpy(copy, json, len);
+    copy[len] = 0;
+    job.len = len;
+    job.alloc_size = alloc_size;
+    job.buf = copy;
+    port_live_post(bot_telemetry_upload_job, &job, sizeof(job));
+}
+
+typedef struct {
+    u32 generation;
+    long map_id;
+    u32 layout_hash;
+    long engine;
+    long started;
+    int chunk_count;
+    int duration_sec;
+    int delete_after;
+} live_bot_recording_job;
+typedef char live_bot_recording_job_size[sizeof(live_bot_recording_job) <= PORT_LIVE_POST_MAX ? 1 : -1];
+
+static void format_rec_chunk_name(char *out, unsigned int cap, long map_id, long started, int chunk)
+{
+    static const char hex[] = "0123456789abcdef";
+    sbuf s;
+    sb_init(&s, out, cap);
+    sb_str(&s, "bot_training/m");
+    sb_i64(&s, (long long)map_id);
+    sb_char(&s, '_');
+    const u32 st = (u32)(unsigned long)started;
+    for (int shift = 28; shift >= 0; shift -= 4)
+        sb_char(&s, hex[(st >> shift) & 0xFu]);
+    sb_char(&s, '_');
+    sb_char(&s, (char)('0' + (chunk / 100) % 10));
+    sb_char(&s, (char)('0' + (chunk / 10) % 10));
+    sb_char(&s, (char)('0' + chunk % 10));
+    sb_str(&s, ".rec");
+}
+
+static PORT_MS_ABI void bot_recording_upload_job(const void *data)
+{
+    const live_bot_recording_job *job = (const live_bot_recording_job *)data;
+    live_account account;
+    live_host_lock();
+    const int unsupported = g_live.bot_recording_unsupported;
+    const int current = !unsupported && g_live.users[0].generation == job->generation &&
+        snapshot_account_locked(0, &account);
+    live_host_unlock();
+
+    if (current && account.token[0] != 0 && job->chunk_count > 0 && job->chunk_count <= 64) {
+        u8 *raw = (u8 *)lan_host_pages_alloc(LIVE_BOT_REC_MAX_RAW);
+        u8 *gz = (u8 *)lan_host_pages_alloc(LIVE_BOT_REC_MAX_GZ);
+        if (raw != 0 && gz != 0) {
+            u32 total = 0;
+            int read_ok = 1;
+            for (int i = 0; i < job->chunk_count; i++) {
+                char name[96];
+                format_rec_chunk_name(name, sizeof(name), job->map_id, job->started, i);
+                unsigned int got = 0;
+                if (total >= LIVE_BOT_REC_MAX_RAW ||
+                    port_storage_data_read(name, raw + total, LIVE_BOT_REC_MAX_RAW - total, &got) != 0)
+                {
+                    read_ok = 0;
+                    break;
+                }
+                total += got;
+            }
+            u32 gz_len = 0;
+            if (read_ok && total >= 44u && live_gzip_compress(raw, total, gz, LIVE_BOT_REC_MAX_GZ, &gz_len)) {
+                char extra[64];
+                sbuf eh;
+                sb_init(&eh, extra, sizeof(extra));
+                sb_str(&eh, "X-Bot-Duration: ");
+                sb_i64(&eh, (long long)job->duration_sec);
+                sb_str(&eh, "\r\n");
+                char response[256];
+                const int status = live_http_request_raw("POST", "/xlive/v1/bots/recordings", gz, gz_len,
+                    "application/octet-stream", "gzip", extra, account.token, response, sizeof(response));
+                if (status == 404) {
+                    live_host_lock();
+                    g_live.bot_recording_unsupported = 1;
+                    live_host_unlock();
+                }
+            }
+        }
+        if (raw != 0)
+            lan_host_pages_free(raw, LIVE_BOT_REC_MAX_RAW);
+        if (gz != 0)
+            lan_host_pages_free(gz, LIVE_BOT_REC_MAX_GZ);
+    }
+
+    if (job->delete_after) {
+        for (int i = 0; i < job->chunk_count && i < 64; i++) {
+            char name[96];
+            format_rec_chunk_name(name, sizeof(name), job->map_id, job->started, i);
+            port_storage_data_remove(name);
+        }
+    }
+}
+
+PORT_MS_ABI void port_live_bot_recording_upload(long map_id, unsigned long layout_hash, long engine, long started,
+    int chunk_count, int duration_sec, int delete_after)
+{
+    if (chunk_count <= 0 || chunk_count > 64)
+        return;
+    if (!port_live_enabled()) {
+        if (delete_after) {
+            for (int i = 0; i < chunk_count; i++) {
+                char name[96];
+                format_rec_chunk_name(name, sizeof(name), map_id, started, i);
+                port_storage_data_remove(name);
+            }
+        }
+        return;
+    }
+    live_bot_recording_job job;
+    live_host_lock();
+    const int ok = g_live.users[0].signed_in && !g_live.bot_recording_unsupported;
+    job.generation = g_live.users[0].generation;
+    live_host_unlock();
+    if (!ok) {
+        if (delete_after) {
+            for (int i = 0; i < chunk_count; i++) {
+                char name[96];
+                format_rec_chunk_name(name, sizeof(name), map_id, started, i);
+                port_storage_data_remove(name);
+            }
+        }
+        return;
+    }
+    job.map_id = map_id;
+    job.layout_hash = (u32)layout_hash;
+    job.engine = engine;
+    job.started = started;
+    job.chunk_count = chunk_count;
+    job.duration_sec = duration_sec;
+    job.delete_after = delete_after;
+    port_live_post(bot_recording_upload_job, &job, sizeof(job));
 }
 
 // ---- cross-play (other ports of the game on the same server) ----
