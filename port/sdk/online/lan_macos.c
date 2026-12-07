@@ -7,6 +7,8 @@
 #include "lan_host.h"
 #include "../runtime/port_runtime.h"
 
+#include <SystemConfiguration/SystemConfiguration.h>
+#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <ifaddrs.h>
@@ -33,6 +35,27 @@ static struct {
     int (*getifaddrs)(struct ifaddrs **);
     void (*freeifaddrs)(struct ifaddrs *);
 } g_host;
+
+int lan_host_default_gateway(unsigned int *gateway)
+{
+    CFPropertyListRef state = SCDynamicStoreCopyValue(NULL, CFSTR("State:/Network/Global/IPv4"));
+    if (state == NULL)
+        return -1;
+
+    struct in_addr address;
+    char host[INET_ADDRSTRLEN];
+    CFStringRef router = CFGetTypeID(state) == CFDictionaryGetTypeID()
+        ? CFDictionaryGetValue((CFDictionaryRef)state, kSCPropNetIPv4Router)
+        : NULL;
+    int found = router != NULL && CFGetTypeID(router) == CFStringGetTypeID() &&
+        CFStringGetCString(router, host, sizeof(host), kCFStringEncodingASCII) &&
+        inet_pton(AF_INET, host, &address) == 1;
+    CFRelease(state);
+    if (!found)
+        return -1;
+    *gateway = ntohl(address.s_addr);
+    return 0;
+}
 
 int lan_host_startup(void)
 {

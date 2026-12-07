@@ -362,8 +362,6 @@ static void handle_key_locked(NSEvent *event, unsigned int vk, int press, int au
     if (!press)
         key_bit_set(g_w.keys_held_over, vk, 0);
     const enum e_port_key key = key_of_vk(vk);
-    if (g_w.guide && press && !repeat && guide_capture(key))
-        return;
     if (g_w.guide)
         guide_key_event_locked(event, vk, !press ? GUIDE_KEY_RELEASED : repeat ? GUIDE_KEY_REPEATED : GUIDE_KEY_PRESSED);
     if (!g_w.guide || !press) {
@@ -426,7 +424,7 @@ static void handle_button_locked(NSEvent *event, enum e_port_mouse_button button
     int x, y;
     pointer_position_locked(event, &x, &y);
     if (press && g_w.guide) {
-        if (!guide_capture(PORT_KBM_MOUSE(button)) && guide_button != 0)
+        if (guide_button != 0)
             guide_ingame_pointer(GUIDE_POINTER_PRESS, guide_button, x, y, (int)g_w.width, (int)g_w.height);
         return;
     }
@@ -482,11 +480,8 @@ static void handle_scroll_locked(NSEvent *event)
         return;
     }
     const int up = notches > 0;
-    for (int i = 0; i < (up ? notches : -notches); i++) {
-        if (guide_capture(up ? PORT_KBM_WHEEL_UP : PORT_KBM_WHEEL_DOWN))
-            continue;
+    for (int i = 0; i < (up ? notches : -notches); i++)
         guide_ingame_pointer(GUIDE_POINTER_WHEEL, up ? -1 : 1, x, y, (int)g_w.width, (int)g_w.height);
-    }
 }
 
 // =====================================================================================================================

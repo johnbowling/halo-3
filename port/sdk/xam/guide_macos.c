@@ -84,4 +84,3 @@ int guide_host_thread_start(void (*entry)(void *argument), void *argument)
         free(start);
     return started;
 }
-

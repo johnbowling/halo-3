@@ -203,6 +203,7 @@ void port_host_match_case(char *path, unsigned long root_length)
 #define PORT_ERROR_PATH_NOT_FOUND 3ul
 #define PORT_ERROR_SHARING_VIOLATION 32ul
 #define PORT_ERROR_INSUFFICIENT_BUFFER 122ul
+#define PORT_ERROR_ALREADY_EXISTS 183ul
 
 static unsigned long port_file_error(int err)
 {
@@ -271,11 +272,8 @@ static void port_sync_parent(const char *path)
     }
 }
 
-unsigned long port_host_write_file_durable(const char *path, const void *data, unsigned long size)
+static unsigned long write_and_close(int fd, const void *data, unsigned long size)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
-    if (fd < 0)
-        return port_file_error(errno);
     unsigned long done = 0;
     int err = 0;
     while (done < size) {
@@ -292,12 +290,39 @@ unsigned long port_host_write_file_durable(const char *path, const void *data, u
         err = errno;
     if (close(fd) != 0 && err == 0)
         err = errno;
-    if (err != 0) {
+    return port_file_error(err);
+}
+
+unsigned long port_host_write_file_durable(const char *path, const void *data, unsigned long size)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd < 0)
+        return port_file_error(errno);
+    unsigned long error = write_and_close(fd, data, size);
+    if (error == PORT_ERROR_SUCCESS)
+        port_sync_parent(path);
+    else
         unlink(path);
-        return port_file_error(err);
+    return error;
+}
+
+unsigned long port_host_create_file_atomic(const char *path, const void *data, unsigned long size)
+{
+    char temporary[PORT_STORAGE_PATH];
+    if (snprintf(temporary, sizeof(temporary), "%s.XXXXXX", path) >= (int)sizeof(temporary))
+        return PORT_ERROR_GEN_FAILURE;
+    int fd = mkstemp(temporary);
+    if (fd < 0)
+        return port_file_error(errno);
+    unsigned long error = write_and_close(fd, data, size);
+    if (error == PORT_ERROR_SUCCESS && renamex_np(temporary, path, RENAME_EXCL) == 0) {
+        port_sync_parent(path);
+        return PORT_ERROR_SUCCESS;
     }
-    port_sync_parent(path);
-    return PORT_ERROR_SUCCESS;
+    if (error == PORT_ERROR_SUCCESS)
+        error = errno == EEXIST ? PORT_ERROR_ALREADY_EXISTS : port_file_error(errno);
+    unlink(temporary);
+    return error;
 }
 
 unsigned long port_host_write_file_atomic(const char *path, const void *data, unsigned long size)

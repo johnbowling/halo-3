@@ -1,6 +1,7 @@
 #include "hd_font.h"
 
 #ifndef _WIN32
+#if !defined(__APPLE__) || __has_include(<ft2build.h>)
 #include "port_config.h"
 #include <dlfcn.h>
 #include <stddef.h>
@@ -50,7 +51,19 @@ PORT_MS_ABI int port_hd_font_available(void)
         return font.faces[0] || font.faces[1];
     font.initialized = 1;
 
+#ifdef __APPLE__
+    static const char *const libraries[] = {
+        "@executable_path/lib/libfreetype.6.dylib",
+        "@executable_path/../Frameworks/libfreetype.6.dylib",
+        "/usr/local/opt/freetype/lib/libfreetype.6.dylib",
+        "libfreetype.6.dylib",
+    };
+    void *module = NULL;
+    for (size_t i = 0; i < sizeof(libraries) / sizeof(libraries[0]) && !module; i++)
+        module = dlopen(libraries[i], RTLD_LAZY | RTLD_LOCAL);
+#else
     void *module = dlopen("libfreetype.so.6", RTLD_LAZY | RTLD_LOCAL);
+#endif
     if (!module)
         return 0;
     font.init = dlsym(module, "FT_Init_FreeType");
@@ -161,4 +174,34 @@ PORT_MS_ABI int port_hd_font_glyph(e_port_hd_font_family family, uint32_t pixel_
     *out = (s_port_hd_glyph){ (int32_t)bitmap->width, (int32_t)bitmap->rows, slot->bitmap_left, slot->bitmap_top, adv };
     return 1;
 }
+#else
+// FreeType is optional on macOS. Without its headers, the game uses its original fonts.
+PORT_MS_ABI int port_hd_font_available(void)
+{
+    return 0;
+}
+
+PORT_MS_ABI int port_hd_font_metrics(e_port_hd_font_family family, uint32_t pixel_height,
+                                     int32_t *out_ascender, int32_t *out_descender, int32_t *out_line_height)
+{
+    (void)family;
+    (void)pixel_height;
+    (void)out_ascender;
+    (void)out_descender;
+    (void)out_line_height;
+    return 0;
+}
+
+PORT_MS_ABI int port_hd_font_glyph(e_port_hd_font_family family, uint32_t pixel_height, uint32_t codepoint,
+                                   s_port_hd_glyph *out, uint8_t *alpha_buf, uint32_t alpha_buf_size)
+{
+    (void)family;
+    (void)pixel_height;
+    (void)codepoint;
+    (void)out;
+    (void)alpha_buf;
+    (void)alpha_buf_size;
+    return 0;
+}
+#endif
 #endif

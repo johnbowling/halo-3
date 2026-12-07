@@ -32,7 +32,9 @@ todo=()
 for src in $(find tu -name '*.cpp' | sort) $(ls port/sdk/*/*.cpp | grep -vE '/sdk/d3d/(vulkan|gpu|xenos|d3d12)_[^/]*\.cpp$'); do
   stale "$src" "$obj/game/$(echo "$src" | tr / _).o" && todo+=("$src")
 done
-printf '%s\n' ${todo[@]+"${todo[@]}"} | grep . | xargs -P "$jobs" -n 1 "$here/compile_unit.sh" "$repo" "$obj/game" || true
+if [ "${#todo[@]}" -gt 0 ]; then
+  printf '%s\n' "${todo[@]}" | xargs -P "$jobs" -n 1 "$here/compile_unit.sh" "$repo" "$obj/game"
+fi
 for src in port/probe/extra/*.cpp; do
   stale "$src" "$obj/extra/$(echo "$src" | tr / _).o" && "$here/compile_unit.sh" "$repo" "$obj/extra" "$src"
 done
@@ -52,14 +54,29 @@ build_host() {
   IFS='|' read -r kind src o <<<"$1"
   [ -f "$o" ] && [ ! "$src" -nt "$o" ] && [ -z "${FORCE:-}" ] && return 0
   case $kind in
-    c)   clang --target=$tgt "${host_c[@]}" -c "$src" -o "$o" ;;
+    c)
+      local c_standard=()
+      if [ "$src" = port/sdk/runtime/hd_font.c ]; then c_standard=(-std=c23); fi # #embed
+      clang --target=$tgt "${host_c[@]}" ${c_standard[@]+"${c_standard[@]}"} -c "$src" -o "$o" ;;
     m)   clang --target=$tgt -x objective-c -fobjc-arc "${host_c[@]}" -c "$src" -o "$o" ;;
     cpp) clang++ --target=$tgt "${host_cpp[@]}" -c "$src" -o "$o" ;;
   esac || { echo "FAIL $src" >&2; return 1; }
 }
-export -f build_host; export tgt; export -n host_c host_cpp 2>/dev/null || true
-for j in "${host_jobs[@]}"; do build_host "$j" & while [ "$(jobs -r | wc -l)" -ge "$jobs" ]; do sleep 0.05; done; done
-wait
+host_pids=()
+wait_host_batch() {
+  local pid result=0
+  for pid in ${host_pids[@]+"${host_pids[@]}"}; do
+    wait "$pid" || result=1
+  done
+  host_pids=()
+  return "$result"
+}
+for j in "${host_jobs[@]}"; do
+  build_host "$j" &
+  host_pids+=("$!")
+  if [ "${#host_pids[@]}" -ge "$jobs" ]; then wait_host_batch; fi
+done
+wait_host_batch
 
 # 3. Link. The runtime entry first (its constructor runs before the game's static constructors). Poisoned data is not
 # used (0 stubs: port/probe/probe64.sh): an empty poison table.
@@ -73,7 +90,7 @@ entry=$obj/rt/port_sdk_runtime_entry_macos.c.o
 { echo "$entry"; ls "$obj"/game/*.o "$obj"/rt/*.o "$obj"/data/*.o "$obj"/gpu/*.o "$obj"/extra/*.o "$obj/no_stubs.o" | grep -vxF "$entry"; } > "$obj/objects.txt"
 frameworks=(-framework AppKit -framework Foundation -framework QuartzCore -framework Metal -framework CoreAudio -framework AudioToolbox
   -framework AVFoundation -framework CoreFoundation -framework GameController -framework CoreHaptics -framework IOKit
-  -framework Carbon)
+  -framework Carbon -framework CoreGraphics -framework SystemConfiguration)
 flags=(--target=$tgt -Wl,-pagezero_size,0x1000 -Wl,-no_pie -Wl,-no_deduplicate -Wl,-w -g)
 link() { clang "${flags[@]}" -o "$1" @"$obj/objects.txt" ${2:+"$2"} "${frameworks[@]}" -lc++ $(python3 "$here/stubs.py" --aliases | tr '\n' ' ') ${LINK_EXTRA:-} ; }
 mkdir -p "$out"

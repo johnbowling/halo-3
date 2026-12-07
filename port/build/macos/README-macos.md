@@ -11,12 +11,33 @@ Linux and Windows drivers tolerate. Untested: gamepad rumble, voice chat, the on
 1. A **case-sensitive** volume for the repo (the SDK include forwarders collide otherwise):
    `hdiutil create -size 60g -type SPARSEBUNDLE -fs "Case-sensitive APFS" -volname halo3-src halo3-src.sparsebundle`
    then attach it and clone there.
-2. `brew install odin` (asset tools only), extract your disc (`port/tools/xiso`), then
+2. Use Apple Clang 21 or later and install Odin for the asset tools (`brew install odin`).
+   To extract a retail ISO from the repo root, run
+   `odin build port/tools/xiso -out:/tmp/halo3-xiso -o:speed` and
+   `/tmp/halo3-xiso extract --progress /path/to/Halo3.iso /path/to/halo3-disc`. Then run
    `port/build/macos/setup.sh /path/to/halo3-disc` (default.pe + the ABI 6 shader pack).
 3. `port/build/macos/build.sh` -> `build-pc/macos/halo3`.
 4. MoltenVK: the game is x86_64, so it needs an **x86_64** `libMoltenVK.dylib` in `build-pc/macos/lib/`
    (Homebrew's is arm64-only; the Intel bottle's copy works).
-5. `HALO3_DISC=/path/to/halo3-disc port/build/macos/run.sh`
+5. On Apple silicon, install Rosetta if needed with `softwareupdate --install-rosetta`.
+   Run `HALO3_DISC=/path/to/halo3-disc port/build/macos/run.sh`.
+
+The build uses the original fonts by default. For optional HD text, add the FreeType include directory to `CPATH`
+when building and put an x86_64-compatible `libfreetype.6.dylib` in `build-pc/macos/lib/`.
+
+## Offline couch play
+
+Set `HALO3_LIVE_SERVER=''` and `HALO3_LAN=0` for offline play. Use the same `HALO3_DATA` path for setup and launch
+if you want saves, settings and generated shaders in a separate folder.
+
+Connect both controllers before launch. In the local lobby, use the second controller to join and select a
+profile or guest. To add bots, open **Start Menu → Settings → Network → Custom Game Bots**, choose a count and
+host an offline **Custom Games** lobby.
+
+For ODST Disc 2 maps, build the extractor with
+`clang -O2 port/tools/extract-odst-dlc/extract_odst_dlc.c -o /tmp/halo3-odst-dlc`, then run
+`/tmp/halo3-odst-dlc /path/to/odst-disc2 /path/to/dlc/odst_mythic`. Set `HALO3_DLC=/path/to/dlc` for both
+`setup.sh` and `run.sh` so setup packs the DLC shaders and the game finds the maps.
 
 ## How it works
 - Game units need the MS C++ ABI and a 4-byte `long`; clang offers that only for windows-msvc triples, which cannot be
