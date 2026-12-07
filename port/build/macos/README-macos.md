@@ -58,6 +58,9 @@ New profiles start at 30 FPS with retail render resolution, draw distance, textu
 Display preferences are available in the game and in the app's `halo3.ini`.
 
 Set `HALO3_PIPELINE_KEYS` to warm known pipelines for the matching shader pack. Local builds use ad hoc signing.
+The app includes the project's license and the bundled tools' notices. The included MoltenVK license comes
+from the 1.4.2 release. Set `MOLTENVK_LICENSE` if your copy of MoltenVK comes with different notices.
+
 For public distribution, set `SIGN_IDENTITY` to a Developer ID Application identity. The packager enables
 Hardened Runtime for executables and adds secure timestamps. Submit and staple the resulting disk image through
 Apple's notarization service. [Apple's notarization instructions](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
