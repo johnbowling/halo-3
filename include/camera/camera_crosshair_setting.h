@@ -13,8 +13,9 @@
 //
 // Halo 3's first-person weapon and arm meshes were authored assuming that downward pitch rotation: zeroing it on the
 // viewmodel pitches the gun up into the middle of the screen and lifts unfinished left forearm/elbow geometry into view
-// (especially at wider PC FOVs). Keep the authored downward viewmodel pitch in first_person_weapons.cpp when Centered
-// is active so the weapon stays cleanly framed while the camera and reticle are centered.
+// (especially at wider PC FOVs). Keep 0 deg pitch when Centered (so both the barrel and first-person firing/muzzle
+// markers remain 100% parallel to the centered aim vector) and apply a pure vertical Z drop in camera space, which
+// drops the close-up left elbow off-screen while keeping the gun aimed straight at center.
 
 #if !defined(_XBOX) || defined(__clang__)
 extern "C" int __cdecl port_config_centered_crosshair(void); // 0 lowered (Halo 3's own), 1 centered
@@ -24,22 +25,12 @@ static inline float camera_crosshair_setting_vertical_offset(float lowered_y)
     return port_config_centered_crosshair() ? 0.0f : lowered_y;
 }
 
-static inline float camera_crosshair_setting_viewmodel_vertical_offset(float observer_vertical, float lowered_y)
-{
-    return port_config_centered_crosshair() ? (lowered_y * 0.40f) : observer_vertical;
-}
-
 static inline float camera_crosshair_setting_viewmodel_z_offset(void)
 {
-    return port_config_centered_crosshair() ? -0.008f : 0.0f;
+    return port_config_centered_crosshair() ? -0.018f : 0.0f;
 }
 #else
 static inline float camera_crosshair_setting_vertical_offset(float lowered_y) { return lowered_y; }
-static inline float camera_crosshair_setting_viewmodel_vertical_offset(float observer_vertical, float lowered_y)
-{
-    (void)lowered_y;
-    return observer_vertical;
-}
 static inline float camera_crosshair_setting_viewmodel_z_offset(void) { return 0.0f; }
 #endif
 
