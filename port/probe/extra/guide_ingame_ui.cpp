@@ -2271,7 +2271,9 @@ static void diamond(const s_frame *frame, float x, float y, float radius, unsign
 static void draw_toast(s_frame *frame, const guide_toast *toast, const float *card)
 {
     const float in = (float)GUIDE_TOAST_FADE_IN_MILLISECONDS, out = (float)GUIDE_TOAST_FADE_OUT_MILLISECONDS;
-    const float elapsed = (float)toast->elapsed, total = (float)GUIDE_TOAST_MILLISECONDS;
+    const float elapsed = (float)toast->elapsed;
+    const float total = (float)(toast->kind == GUIDE_TOAST_NOTICE ? GUIDE_TOAST_NOTICE_MILLISECONDS
+                                                                  : GUIDE_TOAST_MILLISECONDS);
     float open = 1.0f;
     if (elapsed < in)
         open = ease_out(elapsed / in);
@@ -2332,7 +2334,8 @@ static void draw_toast(s_frame *frame, const guide_toast *toast, const float *ca
              k_toast_gold, _text_justification_right, false);
     }
     text_line(frame, toast->title, k_font_small, tx0, y0 + 12.0f, tx1, k_line_small + 4.0f,
-              toast->kind == GUIDE_TOAST_ACHIEVEMENT ? k_toast_gold : k_toast_invite, _text_justification_left, true);
+              (toast->kind == GUIDE_TOAST_ACHIEVEMENT || toast->kind == GUIDE_TOAST_NOTICE) ? k_toast_gold : k_toast_invite,
+              _text_justification_left, true);
     text_line(frame, toast->text, k_font_body, tx0, y0 + 33.0f, tx1 - detail_width, k_line_body + 4.0f, k_white,
               _text_justification_left, false);
     if (hint)

@@ -125,6 +125,7 @@ enum guide_toast_kind {
     GUIDE_TOAST_INVITE,      // title "Game Invite", text who invited, hint how to accept
     GUIDE_TOAST_SIGNIN,      // online gamertag when the system sign-in dialog closes
     GUIDE_TOAST_FRIEND,      // title "Friend Request", text who asked, hint where to answer (port/sdk/online/live.c)
+    GUIDE_TOAST_NOTICE,      // server announcement / maintenance warning from Live heartbeat (port/sdk/online/live.c)
 };
 
 // Room for the toasts of a whole achievement write (Halo 3 writes one user's at a time: up to 79 with ODST DLC) and
@@ -132,10 +133,13 @@ enum guide_toast_kind {
 #define GUIDE_TOAST_QUEUE 96
 #define GUIDE_TOAST_FADE_IN_MILLISECONDS 250ul
 #define GUIDE_TOAST_HOLD_MILLISECONDS 4000ul
+#define GUIDE_TOAST_NOTICE_HOLD_MILLISECONDS 8000ul
 #define GUIDE_TOAST_FADE_OUT_MILLISECONDS 450ul
 #define GUIDE_TOAST_GAP_MILLISECONDS 300ul // between one toast and the next
 #define GUIDE_TOAST_MILLISECONDS \
     (GUIDE_TOAST_FADE_IN_MILLISECONDS + GUIDE_TOAST_HOLD_MILLISECONDS + GUIDE_TOAST_FADE_OUT_MILLISECONDS)
+#define GUIDE_TOAST_NOTICE_MILLISECONDS \
+    (GUIDE_TOAST_FADE_IN_MILLISECONDS + GUIDE_TOAST_NOTICE_HOLD_MILLISECONDS + GUIDE_TOAST_FADE_OUT_MILLISECONDS)
 
 // Only 4-byte and char members: alike in both ABIs.
 typedef struct guide_toast {
