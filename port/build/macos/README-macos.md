@@ -38,10 +38,17 @@ After building the x86-64 executable and placing MoltenVK in its `lib` directory
 `port/build/macos/package.sh --x86_64 "$HOME/Applications/Halo 3 Intel.app"`. Set `TOOLS_DIR` to use existing
 x86-64 or universal tools. The packager builds missing or incompatible asset tools with Odin for macOS 14.4.
 
-Open the app and select your extracted retail disc folder. The launcher prepares the game data and shaders
-on first launch and saves them under `~/Library/Application Support/Halo 3 macOS`. New profiles start at
-30 FPS with retail render resolution, draw distance, texture filtering, and shadow quality. Display preferences
-are available in the game and in the app's `halo3.ini`.
+Use a `.dmg` destination with `package.sh` to make a disk image for installation. Open the image and drag Halo 3
+to Applications. To update, quit Halo 3 and replace the app in Applications. The game loads your existing saves
+from Application Support.
+
+Open the app and select your retail Halo 3 ISO or extracted disc folder. The launcher prepares the game data and
+shaders under `~/Library/Application Support/Halo 3 macOS`. An ISO is extracted once, and the app uses the extracted
+files on later launches. To choose a different disc, quit Halo 3 and hold Option while opening it again. You can
+also reopen the picker with `open -a "/Applications/Halo 3.app" --args --setup`.
+
+New profiles start at 30 FPS with retail render resolution, draw distance, texture filtering, and shadow quality.
+Display preferences are available in the game and in the app's `halo3.ini`.
 
 Set `HALO3_PIPELINE_KEYS` to warm known pipelines for the matching shader pack. The app is signed locally
 by default. Set `SIGN_IDENTITY` to sign with an installed identity.

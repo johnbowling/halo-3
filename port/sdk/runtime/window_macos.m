@@ -715,11 +715,11 @@ static H3AppDelegate *g_app_delegate;
 
 static void build_menu(void)
 {
+    NSString *name = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"] ?: NSProcessInfo.processInfo.processName;
     NSMenu *bar = [[NSMenu alloc] init];
     NSMenuItem *app_item = [[NSMenuItem alloc] init];
     [bar addItem:app_item];
-    NSMenu *app_menu = [[NSMenu alloc] init];
-    NSString *name = [[NSProcessInfo processInfo] processName];
+    NSMenu *app_menu = [[NSMenu alloc] initWithTitle:name];
     [app_menu addItem:[[NSMenuItem alloc] initWithTitle:[@"Hide " stringByAppendingString:name]
                                                  action:@selector(hide:)
                                           keyEquivalent:@"h"]];
