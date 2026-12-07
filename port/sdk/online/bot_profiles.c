@@ -72,18 +72,18 @@ typedef struct {
     u64 xuids[BOT_PROFILES_BATCH];
 } fetch_job;
 
-static long column_value(const port_live_stats_view *view, unsigned int row, unsigned int id, int *found)
+static int column_value(const port_live_stats_view *view, unsigned int row, unsigned int id, int *found)
 {
     const port_live_property *c = view->columns + (unsigned long)row * view->column_count;
     for (unsigned int i = 0; i < view->rows[row].column_count; i++)
         if (c[i].id == id) {
             *found = 1;
-            return (long)c[i].int_val;
+            return (int)c[i].int_val;
         }
     return 0;
 }
 
-static long column(const port_live_stats_view *view, unsigned int row, unsigned int id)
+static int column(const port_live_stats_view *view, unsigned int row, unsigned int id)
 {
     int found = 0;
     return column_value(view, row, id, &found);
