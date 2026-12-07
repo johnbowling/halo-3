@@ -109,6 +109,7 @@
 #include "objects/crate_definitions.h"
 #include "interface/chud/chud_scripting_globals_types.h"
 #include "motor/player_equipment_action_state.h"
+#include "physics/physics_constants_globals.h"
 
 // The game's own motion tracker test and radar jammer fields (see the motion tracker section below).
 bool object_velocity_exceeds_threshold(long object_index);
@@ -1392,6 +1393,14 @@ struct s_bot_brain {
     int veh_orbit;                    // which way round it circles an enemy: 1 or -1
     long veh_orbit_tick, veh_side_tick, veh_clear_tick;
     bool veh_clear;                   // nothing between the vehicle and the enemy at ground level
+    int veh_air_state;                // flying vehicles: 0 takeoff, 1 cruise, 2 strafe, 3 pullup
+    long veh_air_tick;                // flying state transition / pullup end tick
+    real_point3d veh_air_goal;        // aerial patrol point
+    long veh_air_goal_tick;           // when to pick a fresh aerial patrol point
+    long veh_sec_cd_tick;             // secondary weapon cooldown (fuel-rod / rockets)
+    long veh_human_wait_tick;         // when driver started waiting for an approaching human teammate
+    long veh_board_start_tick;        // when bot started clinging to a boarding seat
+    int veh_board_grenades;           // total grenades held when boarding began
     // Sizing up the enemy (mp_bots_threat.inl)
     float target_danger, target_value; // the one it is shooting at: what he can do to the bot, what stopping him is worth
     float target_relevance;            // and what fighting him does for winning (mp_bots_game.inl)
@@ -7778,6 +7787,13 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         brain.veh_want = NONE;
         brain.veh_in = NONE;
         brain.veh_shun = NONE;
+        brain.veh_air_state = 0;
+        brain.veh_air_tick = 0;
+        brain.veh_air_goal_tick = 0;
+        brain.veh_sec_cd_tick = 0;
+        brain.veh_human_wait_tick = 0;
+        brain.veh_board_start_tick = 0;
+        brain.veh_board_grenades = 0;
         brain.veh_flip = NONE;
         brain.veh_goal_node = -1;
         brain.plan_player = -1;
@@ -8561,6 +8577,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         vc.task = &task;
         vc.carrying = (carried != 0);
         vc.cur_shield = cur_shield;
+        vc.recently_hit = recently_hit;
         vc.action = action;
         return bot_vehicle_act(vc);
     }
