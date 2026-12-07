@@ -17,6 +17,10 @@ bool port_is_virtual_bot_xuid(unsigned __int64 xuid);
 bool port_session_has_virtual_bots(const void *network_session);
 void port_bots_session_idle(void *network_session);
 void port_bots_make_room_for_join(void *network_session, long incoming_players);
+// The host is leaving the session: its bots leave with it (a bot can't take over as host).
+void port_bots_host_leaving(void *network_session);
+// Peers in the squad session that are real machines (everyone but bots).
+long port_squad_session_human_peer_count(void);
 
 // Matchmaking backfill hooks.
 void port_bots_matchmaking_find_update(void *group_session, void *squad_session, long elapsed_ms);

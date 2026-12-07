@@ -35,6 +35,7 @@ enum {
     _veh_leave_fight = 6,       // nothing to fight with from this seat and an enemy close
     _veh_leave_no_way = 7,      // parked where nothing can be driven to
     _veh_leave_wreck = 8,       // what it is sitting on is a wreck (it boarded it and saw to that)
+    _veh_leave_bailout = 9,     // doomed/burning or plasma/spike-stuck: eject immediately
 };
 
 #define BOT_MAX_VEHICLES 24
@@ -65,19 +66,34 @@ struct s_bot_vehicle {
     int side;          // of whoever is in it; -1 empty
     long driver;       // the unit at the controls, or NONE
     int node;          // the waypoint it is nearest to
+    // Tag-driven weapon, physics, crew & hazard classification (M5)
+    bool driver_armed;          // driver seat actually fires a mounted weapon (fixes Prowler vs Ghost/Wraith)
+    bool driver_is_mortar;      // primary weapon fires a gravity-arced lobbed projectile (Wraith mortar)
+    float primary_speed;        // primary projectile initial velocity (wu/s)
+    float primary_gravity;      // primary projectile gravity acceleration (wu/s^2)
+    bool has_secondary;         // driver weapon has a secondary trigger or 2nd mounted gun (Banshee bomb, Hornet rockets)
+    unsigned char sec_input;    // trigger input index (1 -> bit 19 + secondary, 2 -> bit 31)
+    bool sec_is_explosive;      // secondary projectile has detonation splash
+    float sec_speed;            // secondary projectile initial velocity (wu/s)
+    float sec_gravity;          // secondary projectile gravity acceleration (wu/s^2)
+    bool has_boost;             // unit_definition::flags bit 28
+    bool doomed;                // burning / about to explode (hanging_on_to_life or body_vitality <= 14%)
+    bool has_stuck_grenade;     // live explosive projectile attached/parented to this vehicle
+    bool has_gunner_seat;       // has a dedicated non-driver gunner seat (Warthog, Prowler, Wraith)
+    bool has_open_crew_seat;    // at least one unoccupied gunner or passenger seat
 };
 
 static s_bot_vehicle g_vehicles[BOT_MAX_VEHICLES];
 static int g_vehicle_count;
 static long g_vehicle_tick = -100000;
 
-// Flying is not taught yet: bots leave the Banshee and the Hornet alone.
-static const bool k_bot_vehicles_fly = false;
+// Flying vehicles enabled (Banshee alien_fighter & Hornet vtol).
+static const bool k_bot_vehicles_fly = true;
 
 static bool veh_type_slides(int type)
 {
-    // The stick moves these relative to where the camera looks, as on foot (Scorpion, Ghost, Wraith). The others
-    // (Warthog, Mongoose, Chopper) go forward or back and turn toward where the camera looks.
+    // The stick moves these relative to where the camera looks, as on foot (Scorpion, Ghost, Wraith, Prowler).
+    // The others (Warthog, Mongoose, Chopper) go forward or back and turn toward where the camera looks.
     return type == _vehicle_type_human_tank || type == _vehicle_type_alien_scout || type == _vehicle_type_mantis;
 }
 
@@ -86,16 +102,103 @@ static bool veh_type_flies(int type)
     return type == _vehicle_type_alien_fighter || type == _vehicle_type_vtol;
 }
 
-static bool veh_type_driver_armed(int type)
+static bool veh_is_driver_armed(const s_bot_vehicle &v)
 {
-    return type == _vehicle_type_human_tank || type == _vehicle_type_alien_scout || type == _vehicle_type_mantis ||
-        type == _vehicle_type_chopper || veh_type_flies(type);
+    return v.driver_armed;
 }
 
 // Guns fixed to the hull: they point where the vehicle points, which follows the camera with a delay.
 static bool veh_type_hull_guns(int type)
 {
     return type == _vehicle_type_alien_scout || type == _vehicle_type_chopper || type == _vehicle_type_alien_fighter;
+}
+
+static float veh_world_gravity()
+{
+    float g = g_physics_constants ? global_gravity_get() : 4.17126f;
+    return (g > 0.2f && g < 30.0f) ? g : 4.17126f;
+}
+
+static void veh_inspect_barrel_proj(const weapon_definition *wd, int bi, float grav,
+    float *out_speed, float *out_grav, bool *out_expl, bool *out_damaging)
+{
+    *out_speed = 0.0f;
+    *out_grav = 0.0f;
+    *out_expl = false;
+    *out_damaging = false;
+    if (!wd || bi < 0 || bi >= wd->barrel_count || !wd->barrels)
+        return;
+    const s_weapon_barrel_definition &b = wd->barrels[bi];
+    const projectile_definition *pd = (b.projectile_index != NONE)
+        ? (const projectile_definition *)tag_get(0, b.projectile_index) : 0;
+    if (pd) {
+        if (pd->initial_velocity > 0.5f && pd->initial_velocity < 100000.0f)
+            *out_speed = pd->initial_velocity;
+        if (pd->air_gravity_scale > 0.0f && pd->air_gravity_scale < 25.0f)
+            *out_grav = pd->air_gravity_scale * grav;
+        const long refs[3] = { pd->collision_damage.index, pd->detonation_damage.index, pd->impact_damage.index };
+        for (int ri = 0; ri < 3; ri++) {
+            if (refs[ri] == NONE)
+                continue;
+            const s_damage_effect_definition *de = (const s_damage_effect_definition *)tag_get(0, refs[ri]);
+            if (!de)
+                continue;
+            if (de->damage.damage_upper_bound.lower >= 1.0f)
+                *out_damaging = true;
+            if (ri == 1 && de->radius.upper >= 0.8f && de->radius.upper < 30.0f &&
+                de->damage.damage_upper_bound.lower >= 30.0f)
+            {
+                *out_expl = true;
+            }
+        }
+        if (*out_speed > 1.0f)
+            *out_damaging = true;
+    }
+    if (b.damage_effect_index != NONE) {
+        const s_damage_effect_definition *de = (const s_damage_effect_definition *)tag_get(0, b.damage_effect_index);
+        if (de && de->damage.damage_upper_bound.lower >= 1.0f) {
+            *out_damaging = true;
+            if (de->radius.upper >= 0.8f && de->radius.upper < 30.0f &&
+                de->damage.damage_upper_bound.lower >= 30.0f)
+            {
+                *out_expl = true;
+            }
+        }
+    }
+}
+
+// Low-arc gravity-compensated ballistic pitch solver (Wraith mortar, Banshee fuel-rod bomb).
+// Returns false if the target is cleanly out of ballistic reach.
+static bool veh_solve_ballistic_pitch(const real_point3d &from, const real_point3d &to,
+    float v0, float g, float *out_pitch, float *out_flight)
+{
+    float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
+    float hd = sqrtf(dx * dx + dy * dy);
+    if (hd < 0.8f || v0 < 2.0f || g < 0.2f) {
+        float p = clampf(atan2f(dz, hd > 0.1f ? hd : 0.1f), -1.15f, 1.15f);
+        if (out_pitch) *out_pitch = p;
+        if (out_flight) *out_flight = (v0 > 1.0f) ? (sqrtf(hd * hd + dz * dz) / v0) : 0.0f;
+        return true;
+    }
+    float v2 = v0 * v0;
+    float disc = v2 * v2 - g * (g * hd * hd + 2.0f * dz * v2);
+    if (disc >= 0.0f) {
+        float tan_th = (v2 - sqrtf(disc)) / (g * hd);
+        float p = clampf(atanf(tan_th), -1.10f, 1.15f);
+        float cp = cosf(p);
+        if (out_pitch) *out_pitch = p;
+        if (out_flight) *out_flight = (cp > 0.12f) ? (hd / (v0 * cp)) : (hd / v0);
+        return true;
+    }
+    // Just beyond flat max range: allow a high-arc lob if close to maximum reach.
+    float max_range = v2 / g;
+    if (hd <= max_range * 1.12f) {
+        float p = 0.72f;
+        if (out_pitch) *out_pitch = p;
+        if (out_flight) *out_flight = hd / (v0 * 0.75f);
+        return true;
+    }
+    return false;
 }
 
 static const s_bot_vehicle *veh_find(long index)
@@ -526,11 +629,15 @@ static void veh_scan(long now_tick)
         // (Bounding sizes: Mongoose 0.8, Banshee 1.4, Warthog 1.5, Wraith 1.9.)
         // Width: 1 narrow (Mongoose, Ghost), 2 wide (Warthog), 3 very wide (Wraith, Scorpion).
         v.cls = (v.radius >= 1.7f || v.type == _vehicle_type_human_tank) ? 3 : (v.radius >= 1.3f ? 2 : 1);
+        const vehicle_definition *vd = (const vehicle_definition *)tag_get(0, u->object.definition_index);
+        const unit_definition *ud = (const unit_definition *)vd;
+        v.has_boost = (ud && ((ud->flags >> 28) & 1) != 0);
+        v.doomed = ((u->object.damage_flags & (1UL << 14)) != 0) ||
+            (u->object.maximum_body_vitality > 0.0f && u->object.body_vitality <= 0.14f);
         v.drive = 1;
         if (v.type == _vehicle_type_human_tank || v.type == _vehicle_type_mantis) {
             v.drive = 3;
         } else if (v.type == _vehicle_type_alien_scout) {
-            const vehicle_definition *vd = (const vehicle_definition *)tag_get(0, u->object.definition_index);
             const vehicle_type_alien_scout_handling *h =
                 vd ? (const vehicle_type_alien_scout_handling *)vd->alien_scout.address : 0;
             v.drive = (h && h->control_type == 4) ? 2 : 3;
@@ -538,6 +645,8 @@ static void veh_scan(long now_tick)
         v.side = -1;
         v.driver = NONE;
         v.node = -1;
+        bool driver_seat_is_gunner = false;
+        bool has_root_gunner_seat = false;
         unit_seat_source src[BOT_MAX_SEATS];
         short n = 0;
         unit_get_all_seats_internal(handle, src, &n, BOT_MAX_SEATS, 0);
@@ -551,6 +660,13 @@ static void veh_scan(long now_tick)
             s.role = (unsigned char)((def->flags & (1ul << 11)) ? _veh_seat_boarding
                 : (def->flags & (1ul << 2)) ? _veh_seat_driver
                 : (def->flags & (1ul << 3)) ? _veh_seat_gunner : _veh_seat_passenger);
+            if (s.role == _veh_seat_driver && (def->flags & (1ul << 3)) != 0)
+                driver_seat_is_gunner = true;
+            if (s.role == _veh_seat_gunner) {
+                v.has_gunner_seat = true;
+                if (s.unit_index == handle)
+                    has_root_gunner_seat = true;
+            }
             s.occupant = unit_seat_get_occupant(s.unit_index, s.seat_index);
             s.occupant_side = -1;
             if (s.occupant != NONE) {
@@ -563,10 +679,65 @@ static void veh_scan(long now_tick)
                     v.side = s.occupant_side;
                 if (s.role == _veh_seat_driver)
                     v.driver = s.occupant;
+            } else if (s.role == _veh_seat_gunner || s.role == _veh_seat_passenger) {
+                v.has_open_crew_seat = true;
             }
         }
         if (v.seat_count == 0)
             continue;
+        // Tag-driven driver weapon inspection using the engine's own active-primary lookup (walks integrated
+        // driver turrets flagged with unit_definition bit 27 like Wraith mortar & Scorpion cannon, ignores
+        // passenger-manned turrets like Warthog & Prowler, and filters out non-damaging car horns!).
+        long wep_owner = NONE;
+        long drv_wep_0 = unit_get_active_primary_weapon(handle, &wep_owner);
+        if (drv_wep_0 != NONE && (driver_seat_is_gunner || wep_owner != handle || !has_root_gunner_seat)) {
+            const object_datum *wo = (const object_datum *)object_try_and_get_unsafe_and_verify_type(drv_wep_0, _object_mask_weapon);
+            const weapon_definition *wd = wo ? (const weapon_definition *)tag_get(0, wo->definition_index) : 0;
+            if (wd && wd->barrel_count > 0 && wd->barrels) {
+                float grav = veh_world_gravity();
+                int p_barrel = 0;
+                if (wd->trigger_count > 0 && wd->triggers && wd->triggers[0].primary_barrel >= 0 &&
+                    wd->triggers[0].primary_barrel < wd->barrel_count)
+                {
+                    p_barrel = wd->triggers[0].primary_barrel;
+                }
+                bool p_expl = false, p_dmg = false;
+                veh_inspect_barrel_proj(wd, p_barrel, grav, &v.primary_speed, &v.primary_gravity, &p_expl, &p_dmg);
+                if (p_dmg) {
+                    v.driver_armed = true;
+                    if (v.primary_gravity > grav * 0.25f && v.primary_speed > 2.0f && v.primary_speed < 48.0f)
+                        v.driver_is_mortar = true;
+                    // Secondary trigger on the primary vehicle weapon (Hornet rockets input=1, Banshee fuel-rod input=2).
+                    for (long ti = 0; ti < wd->trigger_count && wd->triggers && !v.has_secondary; ti++) {
+                        const s_weapon_trigger_definition &tr = wd->triggers[ti];
+                        if ((tr.input == 1 || tr.input == 2) && tr.primary_barrel >= 0 && tr.primary_barrel < wd->barrel_count) {
+                            bool s_dmg = false;
+                            veh_inspect_barrel_proj(wd, tr.primary_barrel, grav, &v.sec_speed, &v.sec_gravity, &v.sec_is_explosive, &s_dmg);
+                            if (s_dmg) {
+                                v.has_secondary = true;
+                                v.sec_input = (unsigned char)tr.input;
+                            }
+                        }
+                    }
+                    // Or a second mounted damaging weapon on the weapon owner (coax / secondary launcher).
+                    const unit_datum *owner_u = (wep_owner != NONE)
+                        ? (const unit_datum *)object_try_and_get_unsafe_and_verify_type(wep_owner, _object_mask_unit) : u;
+                    long drv_wep_1 = owner_u ? owner_u->unit.weapon_object_indices[1] : NONE;
+                    if (!v.has_secondary && drv_wep_1 != NONE && drv_wep_1 != drv_wep_0) {
+                        const object_datum *wo2 = (const object_datum *)object_try_and_get_unsafe_and_verify_type(drv_wep_1, _object_mask_weapon);
+                        const weapon_definition *wd2 = wo2 ? (const weapon_definition *)tag_get(0, wo2->definition_index) : 0;
+                        if (wd2 && wd2->barrel_count > 0 && wd2->barrels) {
+                            bool s_dmg = false;
+                            veh_inspect_barrel_proj(wd2, 0, grav, &v.sec_speed, &v.sec_gravity, &v.sec_is_explosive, &s_dmg);
+                            if (s_dmg) {
+                                v.has_secondary = true;
+                                v.sec_input = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for (int b = 0; b < before_count; b++) {
             if (before[b].index == handle && before[b].node >= 0 && before[b].node < g_nav.count &&
                 vec_dist_sq(before[b].pos, v.pos) < 0.25f)
@@ -589,14 +760,39 @@ static void veh_scan(long now_tick)
                 for (int q = 0; q < v.seat_count; q++)
                     roles[q] = (char)('0' + v.seats[q].role);
                 roles[v.seat_count] = 0;
-                char line[200];
-                csnzprintf(line, sizeof(line), "botsim V def=%ld type=%d r=%d cls=%d drive=%d seats=%s x=%d y=%d z=%d\n",
+                char line[240];
+                csnzprintf(line, sizeof(line),
+                    "botsim V def=%ld type=%d r=%d cls=%d drive=%d seats=%s da=%d mo=%d sc=%d si=%d bs=%d x=%d y=%d z=%d\n",
                     u->object.definition_index & 0xFFFF, v.type, (int)(v.radius * 100.0f), v.cls, v.drive, roles,
-                    (int)(v.pos.x * 100.0f), (int)(v.pos.y * 100.0f), (int)(v.pos.z * 100.0f));
+                    v.driver_armed ? 1 : 0, v.driver_is_mortar ? 1 : 0, v.has_secondary ? 1 : 0, (int)v.sec_input,
+                    v.has_boost ? 1 : 0, (int)(v.pos.x * 100.0f), (int)(v.pos.y * 100.0f), (int)(v.pos.z * 100.0f));
                 bot_tele_out(line);
             }
         }
         g_vehicle_count++;
+    }
+    // Check for live explosive projectiles stuck/parented to any scanned vehicle (Plasma/Spike grenade bailout).
+    if (g_vehicle_count > 0) {
+        for (long i = 0; i < limit; i++) {
+            const s_object_header *hdr = (const s_object_header *)((const unsigned char *)objs->data + i * objs->size);
+            if (!hdr || hdr->identifier == 0 || !hdr->datum || hdr->object_type != _object_type_projectile)
+                continue;
+            const object_datum *po = (const object_datum *)hdr->datum;
+            if (po->parent_object_index == NONE)
+                continue;
+            const projectile_definition *pd = (const projectile_definition *)tag_get(0, po->definition_index);
+            if (!pd || pd->detonation_damage.index == NONE)
+                continue;
+            const s_damage_effect_definition *de = (const s_damage_effect_definition *)tag_get(0, pd->detonation_damage.index);
+            if (!de || de->radius.upper < 1.2f || de->damage.damage_upper_bound.lower < 40.0f)
+                continue;
+            long phandle = ((long)(unsigned short)hdr->identifier << 16) | (i & 0xFFFF);
+            long root_parent = object_get_ultimate_parent(phandle);
+            for (int vi = 0; vi < g_vehicle_count; vi++) {
+                if (g_vehicles[vi].index == po->parent_object_index || g_vehicles[vi].index == root_parent)
+                    g_vehicles[vi].has_stuck_grenade = true;
+            }
+        }
     }
 }
 
@@ -604,15 +800,16 @@ static void veh_scan(long now_tick)
 // What a seat is worth walking for, in world units of walk (about 4.5 a unit of worth).
 static float veh_driver_worth(const s_bot_vehicle &v)
 {
+    if (veh_type_flies(v.type))
+        return k_bot_vehicles_fly ? 7.5f : 0.0f;
+    if (!v.driver_armed)
+        return (v.has_gunner_seat || v.cls >= 2) ? 4.5f : 3.0f; // Warthog, Prowler, Mongoose
     switch (v.type) {
     case _vehicle_type_human_tank: return 9.0f;
     case _vehicle_type_alien_scout:
-    case _vehicle_type_mantis: return (v.cls >= 2) ? 8.0f : 6.5f; // Wraith, Ghost
+    case _vehicle_type_mantis: return (v.cls >= 2) ? 8.2f : 6.8f; // Wraith, Ghost
     case _vehicle_type_chopper: return 6.5f;
-    case _vehicle_type_human_jeep: return (v.cls >= 2) ? 4.5f : 3.0f; // Warthog, Mongoose
-    case _vehicle_type_alien_fighter:
-    case _vehicle_type_vtol: return k_bot_vehicles_fly ? 7.0f : 0.0f;
-    default: return 0.0f;
+    default: return 6.0f;
     }
 }
 
@@ -726,8 +923,8 @@ static bool veh_choose(long now_tick, int abs, const real_point3d &my_pos, bool 
         const s_bot_vehicle &v = g_vehicles[i];
         if (v.index == brain.veh_shun && now_tick < brain.veh_shun_until_tick)
             continue;
-        if (v.radius > 4.5f || v.speed > 2.0f || v.flipped || veh_is_wedged(v, now_tick))
-            continue; // (too big to be anyone's to drive, on the move, on its roof, stuck where it is)
+        if (v.radius > 4.5f || v.speed > 2.0f || v.flipped || v.doomed || v.has_stuck_grenade || veh_is_wedged(v, now_tick))
+            continue; // (too big, on the move, flipped, burning/stuck-grenade, or wedged)
         if (v.side != -1 && v.side != side)
             continue;
         float d = vec_dist(my_pos, v.pos);
@@ -745,12 +942,12 @@ static bool veh_choose(long now_tick, int abs, const real_point3d &my_pos, bool 
                 continue;
             float worth = 0.0f;
             if (s.role == _veh_seat_driver) {
-                // (Nobody drives with a flag or a bomb in their hands.)
-                if (carrying || !veh_node_drivable(v.node, v.cls))
+                // (Nobody drives with a flag or a bomb in their hands; flying craft do not need ground road links.)
+                if (carrying || (!veh_type_flies(v.type) && !veh_node_drivable(v.node, v.cls)))
                     continue;
-                // Something that is only a ride (no gun for whoever drives it): for a long way to go, and not for
-                // someone whose job is to stay where they are.
-                if (!veh_type_driver_armed(v.type) && (posted || trip < (v.cls >= 2 ? 20.0f : 30.0f) || d > trip * 0.4f))
+                // Something that is only a ride (no gun for whoever drives it — Warthog, Prowler, Mongoose):
+                // for a long way to go, and not for someone whose job is to stay where they are.
+                if (!veh_is_driver_armed(v) && (posted || trip < (v.cls >= 2 ? 20.0f : 30.0f) || d > trip * 0.4f))
                     continue;
                 worth = veh_driver_worth(v);
                 if (worth > 0.0f && trip > 40.0f)
@@ -758,7 +955,7 @@ static bool veh_choose(long now_tick, int abs, const real_point3d &my_pos, bool 
             } else if (s.role == _veh_seat_gunner) {
                 if (carrying || posted || !veh_driver_coming(abs, v))
                     continue;
-                worth = (v.type == _vehicle_type_human_jeep) ? 6.0f : 3.5f;
+                worth = (!veh_is_driver_armed(v)) ? 6.0f : 3.5f; // Warthog & Prowler turrets before Wraith mini-turret
             } else if (carrying) {
                 // With the flag: a lift home, when home is a long way off, the driver is already sitting there and
                 // the vehicle is right here.
@@ -768,7 +965,7 @@ static bool veh_choose(long now_tick, int abs, const real_point3d &my_pos, bool 
             } else {
                 if (posted || !veh_driver_coming(abs, v))
                     continue;
-                worth = (trip > 40.0f) ? 3.0f : 0.0f;
+                worth = (v.type == _vehicle_type_vtol) ? 4.5f : ((trip > 40.0f) ? 3.0f : 0.0f);
             }
             if (worth <= 0.0f || veh_seat_spoken_for(abs, s.unit_index, s.seat_index))
                 continue;
@@ -836,17 +1033,52 @@ static bool veh_on_foot(long now_tick, int abs, const real_point3d &my_pos, bool
     s_bot_brain &brain = g_brains[abs];
     if (brain.veh_in != NONE) {
         tele_event(now_tick, abs, "vout", brain.veh_leave, now_tick - brain.veh_in_tick);
-        // Out because it went over: put it back on its wheels. Out for anything else: on foot for a while.
-        if (brain.veh_leave == _veh_leave_flipped) {
-            brain.veh_flip = brain.veh_in;
+        long prev_veh = brain.veh_in;
+        int prev_leave = brain.veh_leave;
+        brain.veh_in = NONE;
+        brain.veh_leave = 0;
+        // Out because it went over: put it back on its wheels.
+        // Out because the driver died/left: hop straight into the open driver seat if the vehicle is healthy & safe!
+        if (prev_leave == _veh_leave_flipped) {
+            brain.veh_flip = prev_veh;
             brain.veh_flip_until_tick = now_tick + 240;
             brain.veh_shun_until_tick = 0;
             brain.veh_think_tick = now_tick;
+        } else if (prev_leave == _veh_leave_no_driver && !carrying && !enemy_near) {
+            const s_bot_vehicle *sv = veh_find(prev_veh);
+            const s_bot_seat *drv = 0;
+            if (sv && !sv->flipped && !sv->doomed && !sv->has_stuck_grenade && sv->speed < 3.0f &&
+                !veh_is_wedged(*sv, now_tick) && (sv->driver_armed || !posted) &&
+                (veh_type_flies(sv->type) || veh_node_drivable(sv->node, sv->cls)))
+            {
+                for (int k = 0; k < sv->seat_count; k++) {
+                    if (sv->seats[k].role == _veh_seat_driver && sv->seats[k].occupant == NONE &&
+                        !veh_seat_spoken_for(abs, sv->seats[k].unit_index, sv->seats[k].seat_index))
+                    {
+                        drv = &sv->seats[k];
+                        break;
+                    }
+                }
+            }
+            if (sv && drv) {
+                brain.veh_shun = NONE;
+                brain.veh_shun_until_tick = 0;
+                brain.veh_want = sv->index;
+                brain.veh_seat_unit = drv->unit_index;
+                brain.veh_seat = drv->seat_index;
+                brain.veh_role = _veh_seat_driver;
+                brain.veh_want_tick = now_tick;
+                brain.veh_door_tick = 0;
+                brain.veh_near = vec_dist(my_pos, sv->pos);
+                brain.veh_near_tick = now_tick;
+                brain.veh_think_tick = now_tick;
+                tele_event(now_tick, abs, "vswap", sv->type, 0);
+            } else {
+                brain.veh_think_tick = now_tick + 120 + (long)(bot_rand() % 90u);
+            }
         } else {
             brain.veh_think_tick = now_tick + 150 + (long)(bot_rand() % 150u);
         }
-        brain.veh_in = NONE;
-        brain.veh_leave = 0;
     }
     if (brain.veh_flip != NONE) {
         const s_bot_vehicle *fv = veh_find(brain.veh_flip);
@@ -873,7 +1105,8 @@ static bool veh_on_foot(long now_tick, int abs, const real_point3d &my_pos, bool
     if (brain.veh_want != NONE) {
         v = veh_find(brain.veh_want);
         s = v ? veh_seat_of(*v, brain.veh_seat_unit, brain.veh_seat) : 0;
-        bool ok = (v && s && s->occupant == NONE && !v->flipped && v->speed < 3.0f && (v->side == -1 || v->side == side) &&
+        bool ok = (v && s && s->occupant == NONE && !v->flipped && !v->doomed && !v->has_stuck_grenade &&
+            v->speed < 3.0f && (v->side == -1 || v->side == side) &&
             !(carrying && s->role != _veh_seat_passenger));
         if (ok && s->role != _veh_seat_driver && !veh_driver_coming(abs, *v))
             ok = false;
@@ -921,7 +1154,7 @@ static bool veh_on_foot(long now_tick, int abs, const real_point3d &my_pos, bool
     task->key = (int)s->seat_index;
     task->radius = 1.0f;
     // Nearly there, and it is something to fight from: getting in comes before the fight.
-    if (vec_dist(my_pos, stand) < 7.0f && (s->role == _veh_seat_gunner || veh_type_driver_armed(v->type)))
+    if (vec_dist(my_pos, stand) < 7.0f && (s->role == _veh_seat_gunner || veh_is_driver_armed(*v)))
         task->weight = 2;
     *look = mark;
     // Standing at the door and not let in: leave this one alone for a while.
@@ -961,12 +1194,558 @@ struct s_veh_ctx {
     const s_bot_task *task;
     bool carrying;
     float cur_shield;
+    bool recently_hit;
     player_action *action;
 };
 
 static float veh_yaw_to(const real_point3d &from, const real_point3d &to)
 {
     return atan2f(to.y - from.y, to.x - from.x);
+}
+
+// ---- Map-agnostic aerial bounds (derived from g_nav, zero hardcoded map coords) ----
+struct s_veh_air_bounds {
+    long scenario;
+    int nav_count;
+    float min_x, max_x, min_y, max_y;
+    float center_x, center_y, avg_z;
+    bool valid;
+};
+static s_veh_air_bounds g_veh_air_bounds;
+
+static const s_veh_air_bounds &veh_get_air_bounds()
+{
+    long scen = g_veh_links_scenario;
+    if (g_veh_air_bounds.valid && g_veh_air_bounds.scenario == scen && g_veh_air_bounds.nav_count == g_nav.count)
+        return g_veh_air_bounds;
+    g_veh_air_bounds.scenario = scen;
+    g_veh_air_bounds.nav_count = g_nav.count;
+    g_veh_air_bounds.valid = false;
+    if (g_nav.count <= 0)
+        return g_veh_air_bounds;
+    float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f;
+    double sx = 0.0, sy = 0.0, sz = 0.0;
+    for (int i = 0; i < g_nav.count; i++) {
+        const real_point3d &p = g_nav.nodes[i].pos;
+        if (p.x < min_x) min_x = p.x;
+        if (p.x > max_x) max_x = p.x;
+        if (p.y < min_y) min_y = p.y;
+        if (p.y > max_y) max_y = p.y;
+        sx += p.x;
+        sy += p.y;
+        sz += p.z;
+    }
+    g_veh_air_bounds.min_x = min_x;
+    g_veh_air_bounds.max_x = max_x;
+    g_veh_air_bounds.min_y = min_y;
+    g_veh_air_bounds.max_y = max_y;
+    g_veh_air_bounds.center_x = (float)(sx / (double)g_nav.count);
+    g_veh_air_bounds.center_y = (float)(sy / (double)g_nav.count);
+    g_veh_air_bounds.avg_z = (float)(sz / (double)g_nav.count);
+    g_veh_air_bounds.valid = true;
+    return g_veh_air_bounds;
+}
+
+static bool veh_air_in_bounds(const real_point3d &p, float margin)
+{
+    const s_veh_air_bounds &b = veh_get_air_bounds();
+    if (!b.valid)
+        return !bot_out_of_bounds(p, true);
+    if (p.x < b.min_x - margin || p.x > b.max_x + margin ||
+        p.y < b.min_y - margin || p.y > b.max_y + margin)
+    {
+        return false;
+    }
+    return !bot_out_of_bounds(p, true);
+}
+
+static float veh_air_ground_agl(const real_point3d &pos, float *out_ground_z = 0)
+{
+    real_point3d from = { pos.x, pos.y, pos.z + 0.5f };
+    real_vector3d down = { 0.0f, 0.0f, -45.0f };
+    float t = 1.0f;
+    if (bot_ray_static(from, down, &t, 0)) {
+        float gz = from.z - 45.0f * t;
+        if (out_ground_z) *out_ground_z = gz;
+        return pos.z - gz;
+    }
+    const s_veh_air_bounds &b = veh_get_air_bounds();
+    float gz = b.valid ? b.avg_z : (pos.z - 12.0f);
+    if (out_ground_z) *out_ground_z = gz;
+    return pos.z - gz;
+}
+
+static bool veh_pick_air_goal(const s_bot_vehicle &v, const s_veh_ctx &c, float hover_agl, real_point3d *out)
+{
+    const s_veh_air_bounds &b = veh_get_air_bounds();
+    if (g_nav.count <= 0)
+        return false;
+    // Prefer objective, last-known enemy, or fair enemy area when inside map bounds; otherwise pick an open map node.
+    real_point3d anchor = { b.center_x, b.center_y, b.avg_z };
+    bool have_anchor = false;
+    if (c.task->kind == _bot_task_hunt || c.task->kind == _bot_task_guard || c.task->kind == _bot_task_take ||
+        c.task->kind == _bot_task_stand)
+    {
+        anchor = c.task->pos;
+        have_anchor = true;
+    } else if (c.brain->has_last_known_enemy && c.now_tick - c.brain->target_lost_tick < 240) {
+        anchor = c.brain->last_known_enemy_pos;
+        have_anchor = true;
+    } else if (c.has_enemy_area) {
+        anchor = c.enemy_area_pos;
+        have_anchor = true;
+    }
+    int best = -1;
+    float best_score = -1e30f;
+    for (int tries = 0; tries < 28; tries++) {
+        int cand = (int)(bot_rand() % (unsigned int)g_nav.count);
+        const real_point3d &p = g_nav.nodes[cand].pos;
+        float d = vec_dist_2d(v.pos, p);
+        if (d < 22.0f)
+            continue;
+        real_point3d sky = { p.x, p.y, p.z + hover_agl };
+        if (!veh_air_in_bounds(sky, 2.0f))
+            continue;
+        // Prefer open sky (no low roof right over the waypoint).
+        real_point3d up_from = { p.x, p.y, p.z + 1.5f };
+        real_vector3d up_ray = { 0.0f, 0.0f, hover_agl + 3.0f };
+        if (bot_ray_static(up_from, up_ray, 0))
+            continue;
+        float score = bot_rand_float() * 8.0f - fabsf(d - 42.0f) * 0.08f;
+        if (have_anchor)
+            score -= vec_dist_2d(anchor, p) * 0.14f;
+        if (score > best_score) {
+            best_score = score;
+            best = cand;
+        }
+    }
+    if (best >= 0) {
+        *out = g_nav.nodes[best].pos;
+        out->z += hover_agl;
+        return true;
+    }
+    // Fallback: orbit map center at cruising altitude.
+    out->x = b.center_x + (bot_rand_signed() * 14.0f);
+    out->y = b.center_y + (bot_rand_signed() * 14.0f);
+    out->z = b.avg_z + hover_agl;
+    return true;
+}
+
+// Check if a bot or approaching human teammate wants an open seat on this multi-seat vehicle.
+// Immediately cancelled under fire or close threat so drivers never sit like ducks.
+static bool veh_should_wait_for_crew(const s_bot_vehicle &v, const s_veh_ctx &c, long root)
+{
+    s_bot_brain &brain = *c.brain;
+    if (!v.has_open_crew_seat || v.doomed || v.has_stuck_grenade)
+        return false;
+    if (c.recently_hit || c.cur_shield < 0.65f || (c.enemy_unit && c.enemy_dist < 24.0f)) {
+        brain.veh_human_wait_tick = 0;
+        return false;
+    }
+    const int my_side = g_obj_players[c.abs].side;
+    // 1. Bot teammates already walking to this vehicle (first 10s after boarding).
+    if (!c.enemy_unit && c.now_tick - brain.veh_in_tick < 300) {
+        for (int b = 0; b < 16; b++) {
+            if (b == c.abs || !g_obj_players[b].present || !g_obj_players[b].alive ||
+                g_obj_players[b].side != my_side || !g_obj_players[b].bot)
+            {
+                continue;
+            }
+            if (g_brains[b].veh_want == root && vec_dist_2d(g_obj_players[b].pos, v.pos) < 16.0f)
+                return true;
+        }
+    }
+    // 2. Human teammates approaching or facing the vehicle within 14 wu (wait up to 4.5s).
+    bool human_approaching = false;
+    for (int p = 0; p < 16; p++) {
+        const s_obj_player &o = g_obj_players[p];
+        if (p == c.abs || !o.present || !o.alive || o.side != my_side || o.bot)
+            continue;
+        bool aboard = false;
+        for (int k = 0; k < v.seat_count; k++)
+            aboard = aboard || (v.seats[k].occupant == o.unit);
+        if (aboard)
+            continue;
+        float d2 = vec_dist_2d(o.pos, v.pos);
+        if (d2 > 14.0f || fabsf(o.pos.z - v.pos.z) > 4.0f)
+            continue;
+        const unit_datum *hu = (const unit_datum *)object_try_and_get_unsafe_and_verify_type(o.unit, _object_mask_unit);
+        if (!hu)
+            continue;
+        float tx = v.pos.x - o.pos.x, ty = v.pos.y - o.pos.y;
+        float tl = sqrtf(tx * tx + ty * ty);
+        if (tl < 0.1f) {
+            human_approaching = true;
+            break;
+        }
+        tx /= tl; ty /= tl;
+        float hspd = sqrtf(hu->object.linear_velocity.i * hu->object.linear_velocity.i +
+                           hu->object.linear_velocity.j * hu->object.linear_velocity.j);
+        float vel_dot = (hspd > 0.4f)
+            ? ((hu->object.linear_velocity.i * tx + hu->object.linear_velocity.j * ty) / hspd) : 0.0f;
+        float fl = sqrtf(hu->unit.facing_vector.i * hu->unit.facing_vector.i +
+                         hu->unit.facing_vector.j * hu->unit.facing_vector.j);
+        float face_dot = (fl > 0.2f)
+            ? ((hu->unit.facing_vector.i * tx + hu->unit.facing_vector.j * ty) / fl) : 0.0f;
+        if (vel_dot > 0.35f || (d2 < 8.5f && face_dot > 0.55f)) {
+            human_approaching = true;
+            break;
+        }
+    }
+    if (human_approaching) {
+        if (brain.veh_human_wait_tick == 0)
+            brain.veh_human_wait_tick = c.now_tick;
+        if (c.now_tick - brain.veh_human_wait_tick < 135)
+            return true;
+    } else if (brain.veh_human_wait_tick != 0 && c.now_tick - brain.veh_human_wait_tick > 180) {
+        brain.veh_human_wait_tick = 0;
+    }
+    return false;
+}
+
+// ---- Banshee (_vehicle_type_alien_fighter) 3D Flight Controller ----
+static void veh_fly_banshee(const s_bot_vehicle &v, const s_veh_ctx &c, long root,
+    bool aiming, float enemy_yaw, float enemy_pitch, float hull_yaw,
+    float *move_fwd, float *move_left, unsigned long *flags,
+    float *want_yaw, float *want_pitch, float *turn_gain, int *branch, int *leave)
+{
+    s_bot_brain &brain = *c.brain;
+    const long now_tick = c.now_tick;
+    const real_point3d &vpos = v.pos;
+    const s_veh_air_bounds &ab = veh_get_air_bounds();
+
+    float ground_z = vpos.z - 10.0f;
+    float agl = veh_air_ground_agl(vpos, &ground_z);
+    float fly_yaw = (v.speed > 1.5f) ? atan2f(v.vel.j, v.vel.i) : hull_yaw;
+
+    // Obstacle feelers (forward, left-30deg, right-30deg, ceiling).
+    real_point3d nose = { vpos.x, vpos.y, vpos.z + 0.6f };
+    float look_d = clampf(16.0f + v.speed * 0.9f, 16.0f, 30.0f);
+    real_vector3d ray_f = { cosf(fly_yaw) * look_d, sinf(fly_yaw) * look_d, clampf(v.vel.k * 0.6f, -6.0f, 4.0f) };
+    real_vector3d ray_l = { cosf(fly_yaw + 0.48f) * 20.0f, sinf(fly_yaw + 0.48f) * 20.0f, 1.5f };
+    real_vector3d ray_r = { cosf(fly_yaw - 0.48f) * 20.0f, sinf(fly_yaw - 0.48f) * 20.0f, 1.5f };
+    real_vector3d ray_up = { 0.0f, 0.0f, 10.0f };
+    float tf = 1.0f, tl = 1.0f, tr = 1.0f, tup = 1.0f;
+    bool hit_f = bot_ray_static(nose, ray_f, &tf, 0);
+    bool hit_l = bot_ray_static(nose, ray_l, &tl, 0);
+    bool hit_r = bot_ray_static(nose, ray_r, &tr, 0);
+    bool hit_up = bot_ray_static(nose, ray_up, &tup, 0);
+    float clear_f = hit_f ? (tf * look_d) : look_d;
+    float ceil_clear = hit_up ? (tup * 10.0f) : 10.0f;
+
+    real_point3d ahead_pt = { vpos.x + cosf(fly_yaw) * 18.0f, vpos.y + sinf(fly_yaw) * 18.0f, vpos.z };
+    real_point3d above_pt = { vpos.x, vpos.y, vpos.z + 3.5f };
+    real_point3d below_pt = { vpos.x, vpos.y, vpos.z - 4.0f };
+    bool soft_ceil_hit = bot_out_of_bounds(above_pt, true) && !bot_out_of_bounds(below_pt, true);
+    bool oob_now = !veh_air_in_bounds(vpos, 6.0f) && !soft_ceil_hit;
+    bool oob_ahead = !veh_air_in_bounds(ahead_pt, 4.0f) && !soft_ceil_hit;
+
+    // State machine: 0 takeoff, 1 cruise, 2 strafe, 3 pullup.
+    if (now_tick - brain.veh_in_tick < 40 && agl < 7.5f) {
+        brain.veh_air_state = 0;
+    } else if (brain.veh_air_state == 0 && (agl >= 7.0f || now_tick - brain.veh_in_tick >= 60)) {
+        brain.veh_air_state = 1;
+        brain.veh_air_tick = now_tick;
+    }
+
+    if (brain.veh_air_state == 3 && now_tick >= brain.veh_air_tick && agl > 6.0f) {
+        brain.veh_air_state = 1;
+        brain.veh_air_tick = now_tick;
+    }
+
+    if (brain.veh_air_state == 1 && aiming && !oob_ahead && !oob_now &&
+        c.enemy_dist > 12.0f && c.enemy_dist < 82.0f && agl > 4.5f &&
+        fabsf(angle_diff(hull_yaw, enemy_yaw)) < 1.90f && enemy_pitch > -1.00f)
+    {
+        brain.veh_air_state = 2;
+        brain.veh_air_tick = now_tick + 140; // max ~4.6s attack pass
+    }
+
+    if (brain.veh_air_state == 2) {
+        if (!aiming || c.enemy_dist < 13.0f || agl < 4.5f || clear_f < 13.0f ||
+            oob_ahead || oob_now || now_tick >= brain.veh_air_tick || enemy_pitch < -1.05f)
+        {
+            brain.veh_air_state = 3;
+            brain.veh_air_tick = now_tick + 55; // ~1.8s climb-out & bank
+            if ((bot_rand() & 1) == 0)
+                brain.veh_orbit = -brain.veh_orbit;
+        }
+    }
+
+    *turn_gain = 1.75f;
+    *move_fwd = 1.0f;
+    *move_left = 0.0f;
+
+    if (brain.veh_air_state == 0) {
+        // Takeoff: climb smoothly out of spawn pad toward map center.
+        *want_yaw = ab.valid ? atan2f(ab.center_y - vpos.y, ab.center_x - vpos.x) : hull_yaw;
+        *want_pitch = (ceil_clear > 5.0f) ? 0.40f : 0.08f;
+        *move_fwd = 1.0f;
+        *branch = 21;
+    } else if (brain.veh_air_state == 2 && aiming) {
+        // Dive-strafe attack pass: slow slightly for accuracy, line up nose on enemy.
+        *want_yaw = enemy_yaw;
+        *want_pitch = clampf(enemy_pitch, -0.85f, 0.45f);
+        *move_fwd = (c.enemy_dist < 30.0f) ? 0.15f : 0.60f;
+        *turn_gain = 1.60f;
+        *branch = 24;
+    } else if (brain.veh_air_state == 3) {
+        // Pull-up & break-away: climb, bank laterally, boost or barrel-roll if hurt!
+        *want_yaw = wrap_yaw(hull_yaw + 1.05f * (float)brain.veh_orbit);
+        *want_pitch = (ceil_clear > 5.0f && agl < 16.0f) ? 0.40f : 0.04f;
+        *move_fwd = 1.0f;
+        if (v.has_boost && clear_f > 18.0f && !oob_ahead && (c.cur_shield < 0.45f || c.recently_hit || agl > 6.5f))
+            *flags |= (1UL << 11);
+        // Evasive barrel-roll trick when taking heavy damage with altitude to spare.
+        if (c.recently_hit && c.cur_shield < 0.55f && agl > 8.5f && clear_f > 18.0f && ((now_tick % 45) == 0)) {
+            *flags &= ~(1UL << 11);
+            *flags |= (1UL << 1);
+            *move_left = (float)brain.veh_orbit;
+        }
+        *branch = 21;
+    } else {
+        // Cruise / aerial hunt across map at ~9.5 wu AGL; bank onto spotted enemies immediately!
+        if (aiming && !oob_now && !oob_ahead) {
+            *want_yaw = enemy_yaw;
+            *want_pitch = clampf((ground_z + 9.5f - vpos.z) * 0.07f, -0.30f, 0.36f);
+            *move_fwd = 0.85f;
+            *branch = 24;
+        } else {
+            if (now_tick >= brain.veh_air_goal_tick || vec_dist_2d(vpos, brain.veh_air_goal) < 16.0f ||
+                !veh_air_in_bounds(brain.veh_air_goal, 2.0f))
+            {
+                if (veh_pick_air_goal(v, c, 9.5f, &brain.veh_air_goal))
+                    brain.veh_air_goal_tick = now_tick + 180;
+                else
+                    brain.veh_air_goal_tick = now_tick + 60;
+            }
+            *want_yaw = veh_yaw_to(vpos, brain.veh_air_goal);
+            float want_z = ground_z + 9.5f;
+            if (brain.veh_air_goal.z > want_z && brain.veh_air_goal.z < ground_z + 16.0f)
+                want_z = brain.veh_air_goal.z;
+            *want_pitch = clampf((want_z - vpos.z) * 0.08f, -0.34f, 0.38f);
+            *move_fwd = 1.0f;
+            if (v.has_boost && clear_f > 22.0f && !oob_ahead && fabsf(angle_diff(hull_yaw, *want_yaw)) < 0.25f &&
+                agl > 7.5f && ((now_tick % 90) < 30))
+            {
+                *flags |= (1UL << 11);
+            }
+            *branch = 21;
+        }
+    }
+
+    // ---- Emergency 3D safety overrides (terrain floor, ceiling/soft-ceiling, walls, map boundaries) ----
+    if (oob_now || oob_ahead) {
+        if (ab.valid)
+            *want_yaw = atan2f(ab.center_y - vpos.y, ab.center_x - vpos.x);
+        else
+            *want_yaw = wrap_yaw(hull_yaw + 2.4f);
+        *want_pitch = clampf(*want_pitch, -0.40f, 0.22f);
+        *flags &= ~(1UL << 11);
+        *turn_gain = 2.2f;
+    }
+    if (clear_f < 13.0f) {
+        float dodge_sign = (!hit_l && hit_r) ? 1.0f : (hit_l && !hit_r) ? -1.0f : (tl > tr ? 1.0f : -1.0f);
+        *want_yaw = wrap_yaw(hull_yaw + dodge_sign * 1.25f);
+        if (ceil_clear > 5.0f && !soft_ceil_hit)
+            *want_pitch = (*want_pitch < 0.35f) ? 0.35f : *want_pitch;
+        *flags &= ~(1UL << 11);
+        *turn_gain = 2.2f;
+    }
+    if (agl < 4.5f && v.speed > 3.5f) {
+        *want_pitch = (*want_pitch < 0.45f) ? 0.45f : *want_pitch;
+        *flags &= ~(1UL << 11);
+    }
+    if (soft_ceil_hit || ceil_clear < 4.5f || agl > 16.5f) {
+        float dive = soft_ceil_hit ? -0.48f : -0.34f;
+        if (*want_pitch > dive)
+            *want_pitch = dive;
+        *flags &= ~(1UL << 11);
+    }
+
+    // 3D air stuck check (e.g. wedged under a base overhang or cliff).
+    if (vec_dist(vpos, brain.veh_stuck_pos) > 2.2f) {
+        brain.veh_stuck_pos = vpos;
+        brain.veh_stuck_tick = now_tick;
+    } else if (now_tick - brain.veh_stuck_tick > 75) {
+        brain.veh_stuck_tick = now_tick;
+        brain.veh_stuck_count++;
+        tele_event(now_tick, (int)c.abs, "vstuck", brain.veh_stuck_count, v.type);
+        if (brain.veh_stuck_count >= 4) {
+            *leave = _veh_leave_stuck;
+            veh_mark_wedged(root, vpos, now_tick);
+        } else {
+            brain.veh_reverse_until_tick = now_tick + 30;
+            brain.veh_orbit = -brain.veh_orbit;
+        }
+    }
+    if (now_tick < brain.veh_reverse_until_tick) {
+        *move_fwd = -1.0f;
+        *want_yaw = wrap_yaw(hull_yaw + 1.6f * (float)brain.veh_orbit);
+        *want_pitch = 0.25f;
+        *flags &= ~(1UL << 11);
+    }
+}
+
+// ---- Hornet (_vehicle_type_vtol) 3D Hover & Combat Controller ----
+// Engine note (tu/objectslibxbox/vehicle_type_vtol.cpp:88-105): for player-controlled Hornets, vertical throttle
+// comes from camera pitch vs lift_dead_angle / drop_dead_angle; move.x / move.y translate horizontally relative to yaw.
+static void veh_fly_hornet(const s_bot_vehicle &v, const s_veh_ctx &c, long root,
+    bool aiming, float enemy_yaw, float enemy_pitch, float hull_yaw,
+    float *move_fwd, float *move_left, unsigned long *flags, short *extra_short,
+    float *want_yaw, float *want_pitch, float *turn_gain, int *branch, int *leave)
+{
+    s_bot_brain &brain = *c.brain;
+    const long now_tick = c.now_tick;
+    const real_point3d &vpos = v.pos;
+    const s_veh_air_bounds &ab = veh_get_air_bounds();
+
+    float ground_z = vpos.z - 8.0f;
+    float agl = veh_air_ground_agl(vpos, &ground_z);
+
+    // Wait calmly on takeoff pad if a friendly human/bot is running up to hop on the side skids.
+    if (agl < 4.0f && veh_should_wait_for_crew(v, c, root)) {
+        *move_fwd = 0.0f;
+        *move_left = 0.0f;
+        *want_yaw = hull_yaw;
+        *want_pitch = 0.0f;
+        *branch = 21;
+        return;
+    }
+
+    // Obstacle feelers (forward, left, right, ceiling).
+    real_point3d body = { vpos.x, vpos.y, vpos.z + 0.5f };
+    float look_d = 14.0f;
+    real_vector3d ray_f = { cosf(brain.yaw) * look_d, sinf(brain.yaw) * look_d, 0.0f };
+    real_vector3d ray_l = { cosf(brain.yaw + 1.5708f) * 8.0f, sinf(brain.yaw + 1.5708f) * 8.0f, 0.0f };
+    real_vector3d ray_r = { cosf(brain.yaw - 1.5708f) * 8.0f, sinf(brain.yaw - 1.5708f) * 8.0f, 0.0f };
+    real_vector3d ray_up = { 0.0f, 0.0f, 8.0f };
+    float tf = 1.0f, tup = 1.0f;
+    bool hit_f = bot_ray_static(body, ray_f, &tf, 0);
+    bool hit_l = bot_ray_static(body, ray_l, 0);
+    bool hit_r = bot_ray_static(body, ray_r, 0);
+    bool hit_up = bot_ray_static(body, ray_up, &tup, 0);
+    float clear_f = hit_f ? (tf * look_d) : look_d;
+    float ceil_clear = hit_up ? (tup * 8.0f) : 8.0f;
+
+    real_point3d ahead_pt = { vpos.x + cosf(brain.yaw) * 12.0f, vpos.y + sinf(brain.yaw) * 12.0f, vpos.z };
+    real_point3d above_pt = { vpos.x, vpos.y, vpos.z + 3.5f };
+    real_point3d below_pt = { vpos.x, vpos.y, vpos.z - 4.0f };
+    bool soft_ceil_hit = bot_out_of_bounds(above_pt, true) && !bot_out_of_bounds(below_pt, true);
+    bool oob_now = !veh_air_in_bounds(vpos, 5.0f) && !soft_ceil_hit;
+    bool oob_ahead = !veh_air_in_bounds(ahead_pt, 3.0f) && !soft_ceil_hit;
+
+    if (now_tick >= brain.veh_orbit_tick) {
+        brain.veh_orbit_tick = now_tick + 75 + (long)(bot_rand() % 75u);
+        if ((bot_rand() & 3) == 0)
+            brain.veh_orbit = -brain.veh_orbit;
+    }
+
+    // Pop-up altitude recovery: because looking down to shoot causes a player Hornet to slowly descend,
+    // briefly climb back to safe hover altitude whenever AGL dips too low.
+    if (brain.veh_air_state == 3 && (agl >= 11.5f || now_tick >= brain.veh_air_tick))
+        brain.veh_air_state = 1;
+    if (agl < 6.5f && ceil_clear > 5.0f && brain.veh_air_state != 3) {
+        brain.veh_air_state = 3;
+        brain.veh_air_tick = now_tick + 32; // ~1.1s climb pop-up
+    }
+
+    *turn_gain = 1.35f;
+    if (brain.veh_air_state == 3) {
+        // Climb-out pop-up while strafing laterally to evade fire.
+        *want_yaw = aiming ? enemy_yaw : hull_yaw;
+        *want_pitch = 0.50f;
+        *extra_short |= 1;
+        *move_left = (float)brain.veh_orbit * 0.85f;
+        *move_fwd = (aiming && c.enemy_dist < 18.0f) ? -0.5f : 0.25f;
+        *branch = aiming ? 24 : 21;
+    } else if (aiming && c.enemy_dist < 62.0f && !oob_now) {
+        // Hover-orbit combat: keep 18..34 wu standoff, strafe continuously, cannons + rockets.
+        *want_yaw = enemy_yaw;
+        *want_pitch = clampf(enemy_pitch, -0.52f, 0.48f);
+        if (agl < 9.5f) *extra_short |= 1;
+        else if (agl > 19.0f) *extra_short |= 2;
+        if ((brain.veh_orbit > 0 && hit_l) || (brain.veh_orbit < 0 && hit_r))
+            brain.veh_orbit = -brain.veh_orbit;
+        *move_left = (float)brain.veh_orbit * 0.9f;
+        if (c.enemy_dist < 18.0f)
+            *move_fwd = -0.8f;
+        else if (c.enemy_dist > 34.0f && clear_f > 7.0f && !oob_ahead)
+            *move_fwd = 0.85f;
+        else
+            *move_fwd = 0.1f;
+        *branch = 24;
+    } else {
+        // Aerial patrol / transit at 12..16 wu AGL.
+        if (now_tick >= brain.veh_air_goal_tick || vec_dist_2d(vpos, brain.veh_air_goal) < 12.0f ||
+            !veh_air_in_bounds(brain.veh_air_goal, 2.0f))
+        {
+            if (veh_pick_air_goal(v, c, 12.5f, &brain.veh_air_goal))
+                brain.veh_air_goal_tick = now_tick + 210;
+            else
+                brain.veh_air_goal_tick = now_tick + 60;
+        }
+        *want_yaw = veh_yaw_to(vpos, brain.veh_air_goal);
+        float want_agl = 12.5f;
+        if (agl < want_agl - 2.0f && ceil_clear > 4.5f) {
+            *want_pitch = 0.45f;
+            *extra_short |= 1;
+        } else if (agl > want_agl + 4.0f || ceil_clear < 4.0f) {
+            *want_pitch = -0.35f;
+            *extra_short |= 2;
+        } else {
+            *want_pitch = 0.0f;
+        }
+        float yaw_err = angle_diff(brain.yaw, *want_yaw);
+        *move_fwd = cosf(yaw_err);
+        *move_left = sinf(yaw_err);
+        if (clear_f < 7.0f) {
+            *move_fwd = -0.25f;
+            *move_left = (!hit_l ? 1.0f : -1.0f);
+        }
+        *branch = 21;
+    }
+
+    // Map bounds & ceiling safety.
+    if (oob_now || oob_ahead) {
+        if (ab.valid) {
+            float to_c = atan2f(ab.center_y - vpos.y, ab.center_x - vpos.x);
+            float rel = angle_diff(brain.yaw, to_c);
+            *want_yaw = to_c;
+            *move_fwd = cosf(rel);
+            *move_left = sinf(rel);
+        }
+    }
+    if (soft_ceil_hit || ceil_clear < 3.5f || agl > 18.0f) {
+        float dive = soft_ceil_hit ? -0.45f : -0.32f;
+        if (*want_pitch > dive)
+            *want_pitch = dive;
+        *extra_short = (short)((*extra_short & ~1) | 2);
+    }
+
+    // 3D air stuck check.
+    if (vec_dist(vpos, brain.veh_stuck_pos) > 1.8f) {
+        brain.veh_stuck_pos = vpos;
+        brain.veh_stuck_tick = now_tick;
+    } else if (now_tick - brain.veh_stuck_tick > 85) {
+        brain.veh_stuck_tick = now_tick;
+        brain.veh_stuck_count++;
+        tele_event(now_tick, (int)c.abs, "vstuck", brain.veh_stuck_count, v.type);
+        if (brain.veh_stuck_count >= 4) {
+            *leave = _veh_leave_stuck;
+            veh_mark_wedged(root, vpos, now_tick);
+        } else {
+            brain.veh_reverse_until_tick = now_tick + 30;
+            brain.veh_orbit = -brain.veh_orbit;
+        }
+    }
+    if (now_tick < brain.veh_reverse_until_tick) {
+        *move_fwd = -0.8f;
+        *move_left = (float)brain.veh_orbit * 0.7f;
+        *want_pitch = 0.42f;
+        *extra_short = 1;
+    }
+    (void)flags;
 }
 
 // Somewhere to drive to when there is nothing else to go to: a waypoint a fair way off that a vehicle can reach.
@@ -1039,6 +1818,15 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
         brain.veh_goal_tick = 0;
         brain.veh_orbit = (bot_rand() & 1) ? 1 : -1;
         brain.veh_orbit_tick = now_tick + 60;
+        brain.veh_air_state = 0;
+        brain.veh_air_tick = now_tick;
+        brain.veh_air_goal_tick = 0;
+        brain.veh_sec_cd_tick = now_tick + 20;
+        brain.veh_human_wait_tick = 0;
+        brain.veh_board_start_tick = now_tick;
+        brain.veh_board_grenades = 0;
+        for (int gi = 0; gi < 4; gi++)
+            brain.veh_board_grenades += (int)c.my_unit->unit.grenade_counts[gi];
         tele_event(now_tick, abs, "venter", type, role);
     }
     // (What the bot was doing on foot is over: it starts afresh when it gets out.)
@@ -1056,9 +1844,11 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
     brain.still_tick = now_tick;
     brain.last_pos = c.my_pos;
 
-    float move_fwd = 0.0f, move_left = 0.0f, trigger = 0.0f;
+    float move_fwd = 0.0f, move_left = 0.0f, trigger = 0.0f, secondary = 0.0f;
     unsigned long flags = 0;
     unsigned short button_flags = 0;
+    short extra_short = 0;
+    short grenade_out = c.my_unit->unit.desired_grenade_index;
     float want_yaw = brain.yaw, want_pitch = 0.0f;
     float turn_gain = 1.0f;
     int leave = 0;
@@ -1067,8 +1857,9 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
     const float hull_yaw = v ? atan2f(v->fwd.j, v->fwd.i) : brain.yaw;
     const real_point3d vpos = v ? v->pos : c.my_pos;
     const float fwd_speed = v ? (v->vel.i * v->fwd.i + v->vel.j * v->fwd.j) : 0.0f;
+    const bool driver_armed = (v && veh_is_driver_armed(*v));
     const bool can_fire = (role == _veh_seat_gunner || role == _veh_seat_passenger ||
-        (role == _veh_seat_driver && veh_type_driver_armed(type)));
+        (role == _veh_seat_driver && driver_armed));
 
     // The gun this seat fires: the vehicle's for its driver or gunner, the bot's own for someone riding.
     long gun_owner = NONE;
@@ -1080,8 +1871,10 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
             s_bot_weapon_use use;
             bot_weapon_use(g->definition_index, false, &use);
             reach = use.reach;
-            if (role != _veh_seat_passenger && reach < 40.0f)
-                reach = 40.0f; // (a vehicle's gun carries further than the hand weapons these figures are made for)
+            if (role != _veh_seat_passenger && reach < 45.0f)
+                reach = 45.0f; // (a vehicle's gun carries further than hand weapons)
+            if (role == _veh_seat_driver && v && (v->driver_is_mortar || veh_type_flies(type)) && reach < 68.0f)
+                reach = 68.0f;
         } else {
             gun = NONE;
         }
@@ -1100,6 +1893,7 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
         brain.aim_drift_pitch += (brain.aim_drift_goal_pitch - brain.aim_drift_pitch) * drift_lerp;
     }
     bool aiming = false;
+    bool mortar_solution_ok = true;
     float enemy_yaw = brain.yaw, enemy_pitch = 0.0f;
     real_point3d aim_pt = c.enemy_pos;
     if (c.enemy_unit && reaction_ready) {
@@ -1111,23 +1905,48 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
         int sample = (brain.track_head - delay + BOT_TRACK_HISTORY) % BOT_TRACK_HISTORY;
         aim_pt = brain.track_pos[sample];
         const real_vector3d &seen_vel = brain.track_vel[sample];
-        aim_pt.z += (c.enemy_vehicle_index != NONE) ? 0.25f : 0.42f;
-        float flight = 0.0f;
-        if (gun != NONE) {
-            flight = weapon_estimate_time_to_target(gun, 0, c.enemy_dist);
-            if (!(flight >= 0.0f) || flight > 3.0f)
-                flight = 0.0f;
-            if (flight > 1.2f)
-                flight = 1.2f;
+        const bool is_mortar = (role == _veh_seat_driver && v && v->driver_is_mortar &&
+            v->primary_speed > 2.0f && v->primary_gravity > 0.5f);
+        // Mortar aims at feet/ground for splash; direct fire aims at torso/chassis.
+        aim_pt.z += is_mortar ? 0.12f : ((c.enemy_vehicle_index != NONE) ? 0.25f : 0.42f);
+        if (is_mortar) {
+            real_point3d muzzle = { vpos.x, vpos.y, vpos.z + 1.15f };
+            float mpitch = 0.0f, mflight = 0.0f;
+            mortar_solution_ok = veh_solve_ballistic_pitch(muzzle, aim_pt, v->primary_speed, v->primary_gravity, &mpitch, &mflight);
+            if (mortar_solution_ok) {
+                float ahead = (float)delay * dt + clampf(mflight, 0.0f, 2.2f) * skill.lead_accuracy;
+                aim_pt.x += seen_vel.i * ahead;
+                aim_pt.y += seen_vel.j * ahead;
+                mortar_solution_ok = veh_solve_ballistic_pitch(muzzle, aim_pt, v->primary_speed, v->primary_gravity, &mpitch, &mflight);
+            }
+            float dx = aim_pt.x - muzzle.x, dy = aim_pt.y - muzzle.y;
+            enemy_yaw = wrap_yaw(atan2f(dy, dx) + brain.aim_drift_yaw);
+            enemy_pitch = clampf(mpitch + brain.aim_drift_pitch * 0.5f, -0.60f, 1.15f);
+            // Verify launch corridor is not blocked right in front of the mortar muzzle.
+            if (mortar_solution_ok) {
+                float cp = cosf(enemy_pitch), sp = sinf(enemy_pitch);
+                real_vector3d launch = { cosf(enemy_yaw) * cp * 6.5f, sinf(enemy_yaw) * cp * 6.5f, sp * 6.5f };
+                if (bot_ray_static(muzzle, launch, 0))
+                    mortar_solution_ok = false;
+            }
+        } else {
+            float flight = 0.0f;
+            if (gun != NONE) {
+                flight = weapon_estimate_time_to_target(gun, 0, c.enemy_dist);
+                if (!(flight >= 0.0f) || flight > 3.0f)
+                    flight = 0.0f;
+                if (flight > 1.2f)
+                    flight = 1.2f;
+            }
+            float ahead = (float)delay * dt + 0.9f / skill.aim_gain + flight * skill.lead_accuracy;
+            aim_pt.x += seen_vel.i * ahead;
+            aim_pt.y += seen_vel.j * ahead;
+            aim_pt.z += seen_vel.k * ahead * 0.5f;
+            float dx = aim_pt.x - c.my_eye.x, dy = aim_pt.y - c.my_eye.y, dz = aim_pt.z - c.my_eye.z;
+            float hd = sqrtf(dx * dx + dy * dy);
+            enemy_yaw = wrap_yaw(atan2f(dy, dx) + brain.aim_drift_yaw);
+            enemy_pitch = clampf(atan2f(dz, hd > 0.05f ? hd : 0.05f) + brain.aim_drift_pitch, -1.35f, 1.35f);
         }
-        float ahead = (float)delay * dt + 0.9f / skill.aim_gain + flight * skill.lead_accuracy;
-        aim_pt.x += seen_vel.i * ahead;
-        aim_pt.y += seen_vel.j * ahead;
-        aim_pt.z += seen_vel.k * ahead * 0.5f;
-        float dx = aim_pt.x - c.my_eye.x, dy = aim_pt.y - c.my_eye.y, dz = aim_pt.z - c.my_eye.z;
-        float hd = sqrtf(dx * dx + dy * dy);
-        enemy_yaw = wrap_yaw(atan2f(dy, dx) + brain.aim_drift_yaw);
-        enemy_pitch = clampf(atan2f(dz, hd > 0.05f ? hd : 0.05f) + brain.aim_drift_pitch, -1.35f, 1.35f);
         aiming = true;
     }
     const bool enemy_on_foot = (c.enemy_unit != 0 && c.enemy_vehicle_index == NONE);
@@ -1138,9 +1957,13 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
         // still not there, it is a wreck (one the bot boarded and beat in, say), and nothing to stay on.
         if (now_tick - brain.veh_known_tick > 30)
             leave = _veh_leave_wreck;
-    } else if (v->flipped) {
+    } else if (role != _veh_seat_boarding && (v->doomed || v->has_stuck_grenade)) {
+        // Burning / about to explode, or stuck with a plasma/spike grenade: bail out immediately!
+        leave = _veh_leave_bailout;
+    } else if (v->flipped && !veh_type_flies(type)) {
         leave = _veh_leave_flipped;
-    } else if (role != _veh_seat_gunner && (task.kind == _bot_task_take || task.kind == _bot_task_stand) &&
+    } else if (role != _veh_seat_gunner && !veh_type_flies(type) &&
+               (task.kind == _bot_task_take || task.kind == _bot_task_stand) &&
                vec_dist_2d(vpos, task.pos) < (task.kind == _bot_task_stand ? task.radius + 3.0f : 5.0f) &&
                fabsf(vpos.z - task.pos.z) < 4.0f)
     {
@@ -1148,12 +1971,19 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
     } else if (role != _veh_seat_driver && c.carrying && task.kind == _bot_task_carry && vec_dist_2d(vpos, task.pos) < 7.0f) {
         leave = _veh_leave_on_foot_job; // home with the flag
     }
-    if (v && seat && role != _veh_seat_driver) {
-        // Nobody at the wheel and nobody coming to it, and nothing to shoot at from here: this is going nowhere.
-        if (v->driver != NONE || veh_driver_coming((int)abs, *v) || (c.enemy_unit && role == _veh_seat_gunner))
+    if (v && seat && role != _veh_seat_driver && role != _veh_seat_boarding) {
+        // Nobody at the wheel and nobody coming to it: bail after ~2.5s (so we can swap into the driver seat
+        // or fight on foot rather than sitting stranded in a stationary turret/passenger seat).
+        bool urgent_alone = (v->driver == NONE && !veh_driver_coming((int)abs, *v) && v->speed < 2.5f &&
+            ((role == _veh_seat_passenger && c.enemy_unit && c.enemy_dist < 20.0f) ||
+             (role == _veh_seat_gunner && c.cur_shield < 0.25f && c.recently_hit)));
+        if (v->driver != NONE || veh_driver_coming((int)abs, *v) ||
+            (c.enemy_unit && role == _veh_seat_gunner && c.cur_shield >= 0.35f))
+        {
             brain.veh_alone_tick = now_tick;
-        else if (!leave && now_tick - brain.veh_alone_tick > 120)
+        } else if (!leave && (urgent_alone || now_tick - brain.veh_alone_tick > 75)) {
             leave = _veh_leave_no_driver;
+        }
     }
 
     // ---- Someone riding, or at a gun: look for something to shoot
@@ -1168,11 +1998,22 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
         }
     }
 
-    // ---- At the wheel
-    if (role == _veh_seat_driver && v && seat && !leave) {
+    // ---- At the controls of a flying vehicle (Banshee / Hornet)
+    if (role == _veh_seat_driver && v && seat && !leave && veh_type_flies(type)) {
+        if (type == _vehicle_type_alien_fighter) {
+            veh_fly_banshee(*v, c, root, aiming, enemy_yaw, enemy_pitch, hull_yaw,
+                &move_fwd, &move_left, &flags, &want_yaw, &want_pitch, &turn_gain, &branch, &leave);
+        } else {
+            veh_fly_hornet(*v, c, root, aiming, enemy_yaw, enemy_pitch, hull_yaw,
+                &move_fwd, &move_left, &flags, &extra_short, &want_yaw, &want_pitch, &turn_gain, &branch, &leave);
+        }
+    }
+
+    // ---- At the wheel (ground vehicles)
+    if (role == _veh_seat_driver && v && seat && !leave && !veh_type_flies(type)) {
         const bool slides = (v->drive == 3);
         const bool spins = (v->drive == 2);
-        const bool armed = veh_type_driver_armed(type);
+        const bool armed = driver_armed;
         const float top = (type == _vehicle_type_human_tank) ? 4.5f : 13.0f;
         bool gunner_aboard = false, riders = false;
         for (int k = 0; k < v->seat_count; k++) {
@@ -1420,15 +2261,9 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
             }
         }
 
-        // Teammates on their way to its other seats: wait for them (a few seconds, and not with an enemy in sight).
-        if (driving && !c.enemy_unit && now_tick - brain.veh_in_tick < 300) {
-            for (int b = 0; b < 16; b++) {
-                if (b == abs || !g_obj_players[b].present || !g_obj_players[b].alive)
-                    continue;
-                if (g_brains[b].veh_want == root && vec_dist_2d(g_obj_players[b].pos, vpos) < 16.0f)
-                    allowed = 0.0f;
-            }
-        }
+        // Teammates (bot or approaching human) wanting an open crew seat: pause briefly unless under fire.
+        if (driving && veh_should_wait_for_crew(*v, c, root))
+            allowed = 0.0f;
 
         // The fight, from the driver's seat.
         bool fighting = false;
@@ -1454,19 +2289,30 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
                 fighting = true;
                 want_yaw = enemy_yaw;
                 want_pitch = enemy_pitch;
-                float want_range_near = (type == _vehicle_type_human_tank || v->cls >= 2) ? 12.0f : 6.0f;
-                float want_range_far = (type == _vehicle_type_human_tank || v->cls >= 2) ? 45.0f : 14.0f;
+                float want_range_near = v->driver_is_mortar ? 15.0f : ((type == _vehicle_type_human_tank || v->cls >= 2) ? 12.0f : 6.0f);
+                float want_range_far = v->driver_is_mortar ? 62.0f : ((type == _vehicle_type_human_tank || v->cls >= 2) ? 45.0f : 16.0f);
                 float rel_fwd = 0.0f, rel_left = 0.0f;
                 if (c.enemy_dist > want_range_far) {
                     fighting = !driving; // out of reach: carry on along the route, turret on them
+                } else if (enemy_on_foot && v->has_boost && c.enemy_dist < 11.0f && c.enemy_dist > 2.5f &&
+                           level && brain.veh_clear && off_nose < 0.30f && (v->cls < 2 || v->driver_is_mortar))
+                {
+                    // Close unobstructed enemy on foot: boost splatter charge (Ghost / Wraith)!
+                    rel_fwd = 1.0f;
+                    flags |= (1UL << 11);
+                    branch = 25;
                 } else if (c.enemy_dist < want_range_near && !(enemy_on_foot && v->cls < 2 && c.enemy_dist < 5.0f)) {
                     rel_fwd = -0.8f;
-                    rel_left = 0.5f * (float)brain.veh_orbit;
+                    rel_left = 0.55f * (float)brain.veh_orbit;
                 } else if (enemy_on_foot && v->cls < 2 && c.enemy_dist < 5.0f && level && brain.veh_clear) {
                     rel_fwd = 1.0f; // close enough to run them over
                 } else if (v->cls < 2) {
                     rel_left = (float)brain.veh_orbit; // a Ghost keeps moving across them
                     rel_fwd = (c.enemy_dist > (want_range_near + want_range_far) * 0.5f) ? 0.4f : -0.2f;
+                } else if (v->driver_is_mortar && c.cur_shield < 0.35f) {
+                    // Wraith taking heavy fire: strafe/backpedal out of focus while lobbing mortar fire.
+                    rel_fwd = -0.5f;
+                    rel_left = 0.6f * (float)brain.veh_orbit;
                 }
                 if (fighting) {
                     // (the stick is relative to the camera, which is on the enemy)
@@ -1481,30 +2327,52 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
                         if (bot_ray_static(from, to, 0))
                             brain.veh_orbit = -brain.veh_orbit;
                     }
-                    branch = 24;
+                    if (branch != 25)
+                        branch = 24;
                 } else {
                     want_yaw = enemy_yaw;
                     want_pitch = enemy_pitch;
                 }
             } else if (type == _vehicle_type_chopper && c.enemy_dist < 45.0f && level && brain.veh_clear) {
-                // Guns in the nose: point the whole thing at them and keep coming.
+                // Guns in the nose: point the whole thing at them and keep coming; boost-ram when lined up close!
                 fighting = true;
                 want_yaw = enemy_yaw;
                 want_pitch = enemy_pitch;
                 move_fwd = (off_nose < 1.2f || fwd_speed < 2.0f) ? 1.0f : 0.3f;
-                branch = 24;
-            } else if (!armed && gunner_aboard && c.enemy_dist < 30.0f && level && brain.veh_clear) {
-                // A Warthog with someone on the gun: circle them at the gun's range, never still.
+                if (v->has_boost && c.enemy_dist < 14.0f && off_nose < 0.25f) {
+                    flags |= (1UL << 11);
+                    branch = 25;
+                } else {
+                    branch = 24;
+                }
+            } else if (!armed && gunner_aboard && c.enemy_dist < 34.0f && level && brain.veh_clear) {
+                // Warthog or Prowler with someone on the turret: keep moving and present a clean gun arc!
                 fighting = true;
-                float lean = clampf((c.enemy_dist - 11.0f) * 0.12f, -0.6f, 0.9f); // in when far, out when close
-                want_yaw = wrap_yaw(bearing + (float)brain.veh_orbit * (1.5708f - lean));
-                move_fwd = 1.0f;
-                if (now_tick >= brain.veh_side_tick) {
-                    brain.veh_side_tick = now_tick + 8;
-                    real_point3d from = { vpos.x, vpos.y, vpos.z + 0.6f };
-                    real_vector3d to = { cosf(want_yaw) * 5.0f, sinf(want_yaw) * 5.0f, 0.0f };
-                    if (bot_ray_static(from, to, 0))
-                        brain.veh_orbit = -brain.veh_orbit;
+                if (slides) {
+                    // Hover carrier with turret (Prowler): face enemy and strafe-orbit at 11..18 wu!
+                    want_yaw = bearing;
+                    move_left = (float)brain.veh_orbit * 0.9f;
+                    move_fwd = clampf((c.enemy_dist - 14.0f) * 0.14f, -0.65f, 0.75f);
+                    if (now_tick >= brain.veh_side_tick) {
+                        brain.veh_side_tick = now_tick + 8;
+                        float side_yaw = bearing + 1.5708f * (float)brain.veh_orbit;
+                        real_point3d from = { vpos.x, vpos.y, vpos.z + 0.6f };
+                        real_vector3d to = { cosf(side_yaw) * 4.5f, sinf(side_yaw) * 4.5f, 0.0f };
+                        if (bot_ray_static(from, to, 0))
+                            brain.veh_orbit = -brain.veh_orbit;
+                    }
+                } else {
+                    // Wheeled carrier (Warthog): circle them at the gun's range, never still.
+                    float lean = clampf((c.enemy_dist - 11.0f) * 0.12f, -0.6f, 0.9f);
+                    want_yaw = wrap_yaw(bearing + (float)brain.veh_orbit * (1.5708f - lean));
+                    move_fwd = 1.0f;
+                    if (now_tick >= brain.veh_side_tick) {
+                        brain.veh_side_tick = now_tick + 8;
+                        real_point3d from = { vpos.x, vpos.y, vpos.z + 0.6f };
+                        real_vector3d to = { cosf(want_yaw) * 5.0f, sinf(want_yaw) * 5.0f, 0.0f };
+                        if (bot_ray_static(from, to, 0))
+                            brain.veh_orbit = -brain.veh_orbit;
+                    }
                 }
                 branch = 24;
             } else if (!armed && enemy_on_foot && c.enemy_dist < 14.0f && off_nose < 0.7f && level && brain.veh_clear &&
@@ -1514,6 +2382,8 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
                 fighting = true;
                 want_yaw = bearing;
                 move_fwd = 1.0f;
+                if (v->has_boost && off_nose < 0.25f)
+                    flags |= (1UL << 11);
                 branch = 25;
             } else if (!armed && !gunner_aboard && !riders && c.enemy_dist < 9.0f && v->speed < 3.0f && !c.carrying) {
                 // Sitting at the wheel of something with no gun, an enemy on top of it: fight on foot.
@@ -1589,13 +2459,11 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
             }
             if (!reversing)
                 brain.veh_stuck_reverse = 0;
-            // Clear road ahead: the boost, where there is one.
+            // Clear road ahead: tag-driven boost (Ghost, Wraith, Chopper, Prowler; never Warthog e-brake!).
+            if (v->has_boost && allowed >= top - 0.5f && fabsf(err) < 0.15f && !reversing &&
+                (brain.veh_route_at + 2 < brain.veh_route_count || (c.cur_shield < 0.25f && c.recently_hit)))
             {
-                if (type != _vehicle_type_human_jeep && type != _vehicle_type_human_tank && allowed >= top - 0.5f && fabsf(err) < 0.15f && !reversing &&
-                    brain.veh_route_at + 2 < brain.veh_route_count)
-                {
-                    flags |= (1UL << 11);
-                }
+                flags |= (1UL << 11);
             }
         } else if (!fighting && !leave) {
             // Nowhere to go this tick: stand on the brake, and look about.
@@ -1677,34 +2545,97 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
         brain.pitch = clampf(brain.pitch + d_pitch, -1.40f, 1.40f);
     }
 
-    // ---- The trigger: when the gun is on them and they are in its reach
+    // ---- The trigger(s): primary + tag-driven secondary (Banshee fuel-rod, Hornet rockets, coax MG)
     if (aiming && can_fire && gun != NONE && !leave) {
         float e_yaw = angle_diff(brain.yaw, enemy_yaw), e_pitch = enemy_pitch - brain.pitch;
         float err = sqrtf(e_yaw * e_yaw + e_pitch * e_pitch);
         float size = clampf(0.55f / (c.enemy_dist > 1.0f ? c.enemy_dist : 1.0f), 0.02f, 0.30f);
         if (c.enemy_vehicle_index != NONE)
             size *= 2.0f;
-        bool lined_up = (err < size + 0.03f);
+        if (v && v->driver_is_mortar)
+            size += 0.10f; // splash radius tolerance for mortar shells
+        bool lined_up = (err < size + ((type == _vehicle_type_alien_fighter) ? 0.14f : 0.04f));
         if (role == _veh_seat_driver && veh_type_hull_guns(type))
-            lined_up = lined_up && fabsf(angle_diff(hull_yaw, enemy_yaw)) < size + 0.12f;
-        if (lined_up && c.enemy_dist <= reach) {
+            lined_up = lined_up && fabsf(angle_diff(hull_yaw, enemy_yaw)) < size + ((type == _vehicle_type_alien_fighter) ? 0.26f : 0.16f);
+        if (lined_up && c.enemy_dist <= reach && mortar_solution_ok) {
             trigger = 1.0f;
             flags |= (1UL << 18);
         }
+        // Tag-driven secondary vehicle weapon (Banshee fuel-rod bomb, Hornet rockets, Scorpion coax).
+        if (role == _veh_seat_driver && v && v->has_secondary && c.enemy_dist <= reach) {
+            bool want_sec = false;
+            if (v->sec_is_explosive) {
+                // Splash secondary (fuel-rod bomb / rockets): fire at medium-long range when lined up!
+                float sec_tol = size + ((type == _vehicle_type_alien_fighter) ? 0.22f : 0.14f);
+                bool sec_lined = (err < sec_tol) &&
+                    (!veh_type_hull_guns(type) || fabsf(angle_diff(hull_yaw, enemy_yaw)) < sec_tol + 0.10f);
+                if (sec_lined && c.enemy_dist >= 8.0f && c.enemy_dist <= 65.0f && now_tick >= brain.veh_sec_cd_tick) {
+                    want_sec = true;
+                    brain.veh_sec_cd_tick = now_tick + 55; // ~1.8s salvo spacing
+                    tele_event(now_tick, (int)abs, "vsec", type, (int)v->sec_input);
+                }
+            } else {
+                // Non-explosive secondary (coax MG): fire at close-medium infantry!
+                if (lined_up && enemy_on_foot && c.enemy_dist <= 30.0f)
+                    want_sec = true;
+            }
+            if (want_sec) {
+                secondary = 1.0f;
+                if (v->sec_input == 2)
+                    flags |= (1UL << 31); // _weapon_control_trigger_down_2 (Banshee fuel-rod)
+                else
+                    flags |= (1UL << 19); // _weapon_control_trigger_down_1 (Hornet rockets / secondary trigger)
+            }
+        }
     }
 
-    // Clinging to an enemy's vehicle: hit it (the hatch of a tank comes off, and then whoever is under it).
-    if (role == _veh_seat_boarding && !leave && ((now_tick + abs) % 24) == 0)
-        flags |= (1UL << 5);
+    // ---- Clinging to an enemy's vehicle: plant a grenade if seat supports it & we have one; otherwise bash!
+    if (role == _veh_seat_boarding && !leave) {
+        bool can_plant = false;
+        short plant_slot = -1;
+        int cur_nades = 0;
+        for (int gi = 0; gi < 4; gi++) {
+            int cnt = (int)c.my_unit->unit.grenade_counts[gi];
+            cur_nades += cnt;
+            if (cnt > 0 && plant_slot < 0)
+                plant_slot = (short)gi;
+        }
+        if (plant_slot >= 0) {
+            const unit_datum *pu = (const unit_datum *)object_try_and_get_unsafe_and_verify_type(seat_unit, _object_mask_unit);
+            const unit_definition *pdef = pu ? (const unit_definition *)tag_get(0, pu->object.definition_index) : 0;
+            if (pdef && seat_index >= 0 && seat_index < pdef->seats.count()) {
+                const unit_seat &sdef = pdef->seats[seat_index];
+                object_marker mk;
+                if (sdef.boarding_grenade_marker != 0 &&
+                    internal_object_get_markers_by_string_id(seat_unit, sdef.boarding_grenade_marker, &mk, 1, false) == 1)
+                {
+                    can_plant = true;
+                }
+            }
+        }
+        // Try planting first (up to 45 ticks if grenade hasn't been consumed yet); bash if no marker/grenade or hatch closed.
+        long board_elapsed = now_tick - brain.veh_board_start_tick;
+        if (can_plant && (cur_nades >= brain.veh_board_grenades) && board_elapsed < 45) {
+            grenade_out = plant_slot;
+            if ((board_elapsed % 18) < 3) {
+                flags |= (1UL << 28); // Throw / Plant grenade (weapon_actions.cpp:1451)
+                if (board_elapsed == 0)
+                    tele_event(now_tick, (int)abs, "vplant", type, (int)plant_slot);
+            }
+        } else if (((now_tick + abs) % 16) == 0) {
+            flags |= (1UL << 5); // Continuous melee bash
+        }
+    }
 
-    // ---- Getting out: stop first, then the action button until out
+    // ---- Getting out: stop first (unless emergency bailout!), then the action button until out
     if (leave && brain.veh_leave == 0) {
         brain.veh_leave = leave;
         brain.veh_leave_tick = now_tick;
         tele_event(now_tick, abs, "vleave", leave, type);
     }
     if (brain.veh_leave != 0) {
-        if (role == _veh_seat_driver) {
+        const bool bailout = (brain.veh_leave == _veh_leave_bailout);
+        if (role == _veh_seat_driver && !bailout) {
             move_fwd = 0.0f;
             move_left = 0.0f;
             if (v && v->drive == 1)
@@ -1712,13 +2643,20 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
             flags &= ~(1UL << 11);
         }
         long since = now_tick - brain.veh_leave_tick;
-        if ((role != _veh_seat_driver || !v || v->speed < 3.5f || since > 45) && (since % 12) == 0)
+        if (bailout) {
+            if ((since % 6) == 0)
+                button_flags |= (1 << 1); // immediate eject before detonation!
+        } else if ((role != _veh_seat_driver || !v || v->speed < 3.5f || since > 45) && (since % 12) == 0) {
             button_flags |= (1 << 1);
-        brain.veh_shun = root;
-        brain.veh_shun_until_tick = now_tick + ((brain.veh_leave == _veh_leave_on_foot_job) ? 240
-            : (brain.veh_leave == _veh_leave_no_way || brain.veh_leave == _veh_leave_stuck) ? 1800 : 600);
+        }
+        // Do NOT shun on _veh_leave_no_driver so veh_on_foot can immediately swap into the open driver seat!
+        if (brain.veh_leave != _veh_leave_no_driver) {
+            brain.veh_shun = root;
+            brain.veh_shun_until_tick = now_tick + ((brain.veh_leave == _veh_leave_on_foot_job) ? 240
+                : (brain.veh_leave == _veh_leave_no_way || brain.veh_leave == _veh_leave_stuck) ? 1800 : 600);
+        }
         // (Changed its mind: say the flag was taken by someone else while it was pulling up.)
-        if (!leave && since > 90) {
+        if (!leave && !bailout && since > 90) {
             brain.veh_leave = 0;
         }
     }
@@ -1755,7 +2693,8 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
     action->move.x = clampf(move_fwd, -1.0f, 1.0f);
     action->move.y = clampf(move_left, -1.0f, 1.0f);
     action->primary = trigger;
-    action->secondary = 0.0f;
+    action->secondary = secondary;
+    action->extra_short = extra_short;
     action->flags = flags;
     action->action_flags = (unsigned short)(button_flags & 0x3FFFu);
     s_unit_weapon_set weapons = c.my_unit->unit.desired_weapon_set;
@@ -1766,8 +2705,7 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
         if (weapons.weapon_indices[wi] > 6) weapons.weapon_indices[wi] = 6;
     }
     action->weapons = weapons;
-    short grenade = c.my_unit->unit.desired_grenade_index;
-    action->grenade = (short)(grenade < -1 ? -1 : (grenade > 6 ? 6 : grenade));
+    action->grenade = (short)(grenade_out < -1 ? -1 : (grenade_out > 6 ? 6 : grenade_out));
     action->zoom = -1;
     action->velocity_exceeds_motion_tracker_threshold = (v && v->speed > 1.0f);
     return true;

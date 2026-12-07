@@ -19,7 +19,7 @@ TYPES = {0: "Scorpion", 1: "Warthog/Mongoose", 3: "Ghost/Wraith", 4: "Banshee", 
          8: "Chopper", -1: "?", 11: "?"}
 ROLES = {1: "driver", 2: "gunner", 3: "passenger", 4: "boarding"}
 WHY = {1: "on its roof", 2: "no driver", 3: "job on foot here", 4: "stuck", 5: "end of the road", 6: "enemy close, no gun", 8: "it was a wreck",
-       7: "nowhere to drive to"}
+       7: "nowhere to drive to", 9: "bailout"}
 
 
 def fields(line):
@@ -53,7 +53,7 @@ def report(path):
     rides = []                           # how long each stay in a vehicle lasted (ticks)
     first_enter = None
     for line in open(path, errors="ignore"):
-        if line.startswith("botsim V "):
+        if line.startswith("botsim V def="):
             kinds.append(fields(line))
         elif line.startswith("botsim VG"):
             graph = fields(line)
@@ -76,7 +76,7 @@ def report(path):
                 rides.append(b)
             elif ev == "vstuck":
                 stuck[b] += 1
-        elif line.startswith("botsim S"):
+        elif line.startswith("botsim S "):
             d = fields(line)
             total += 1
             bots.add(d.get("p"))
@@ -121,7 +121,9 @@ def report(path):
     print("  got into:       " + (", ".join("%s %s x%d" % (TYPES.get(t, t), ROLES.get(r, r), n)
                                              for (t, r), n in enters.most_common()) or "nothing") +
           ("; first at %d s" % (first_enter // 30) if first_enter is not None else ""))
-    print("  gave up at the door %d times; boarded an enemy's %d times" % (events["vgiveup"], events["vboard"]))
+    print("  gave up at the door %d times; boarded an enemy's %d times (planted %d); seat-swapped %d; secondary shots %d" % (
+        events["vgiveup"], sum(v for (_, r), v in enters.items() if r == 4),
+        events["vplant"], events["vswap"], events["vsec"]))
     if drive_speed:
         drive_speed.sort()
         print("  driving:        %.1f wu/s average, %.1f middle, standing still %d%% of the time, firing %d%%" % (

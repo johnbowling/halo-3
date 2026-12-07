@@ -509,10 +509,16 @@ static void bot_discover_phantoms(int *out_lifts, int *out_cannons)
                 float top_y = entry_floor.y + ax.j * (top_z - entry_floor.z) / ax.k;
                 float est_time = clampf((top_z - entry_floor.z) / (max_v * 0.7f + 0.5f) + 0.4f, 0.6f, 4.0f);
 
-                bool found_exit = false;
-                real_point3d best_land = entry_floor;
-                real_vector3d best_dir = { 1.0f, 0.0f, 0.0f };
-                float best_score = -1e30f;
+                // Multi-exit vertical grav lift: collect up to 3 distinct upper-rim exits (separated >= 60 deg & >= 3.5 wu)
+                // so central lifts like Construct's purple/gold lifts link cleanly onto every reachable upper ledge!
+                struct s_lift_exit {
+                    real_point3d land;
+                    real_vector3d dir;
+                    float ang;
+                    float score;
+                };
+                s_lift_exit exits[8];
+                int exit_count = 0;
                 static const float k_rim_r[4] = { 1.2f, 2.0f, 2.9f, 3.8f };
                 for (int d = 0; d < 8; d++) {
                     float ang = (float)d * (k_two_pi / 8.0f);
@@ -530,7 +536,6 @@ static void bot_discover_phantoms(int *out_lifts, int *out_cannons)
                         real_vector3d rim_out = { land.x - shaft_pt.x, land.y - shaft_pt.y, 0.0f };
                         if (bot_ray_static(shaft_pt, rim_out, 0))
                             continue;
-                        // Prefer exits close to the shaft rim that snap cleanly to the live waypoint graph.
                         float sc = (land.z - entry_floor.z) * 0.4f - r * 0.6f;
                         int near_wp = nav_find_nearest(land);
                         if (near_wp >= 0 && vec_dist_2d(g_nav.nodes[near_wp].pos, land) < 6.0f &&
@@ -538,22 +543,46 @@ static void bot_discover_phantoms(int *out_lifts, int *out_cannons)
                         {
                             sc += 10.0f - vec_dist_2d(g_nav.nodes[near_wp].pos, land);
                         }
-                        if (sc > best_score) {
-                            best_score = sc;
-                            best_land = land;
-                            best_dir.i = dx; best_dir.j = dy; best_dir.k = 0.0f;
-                            found_exit = true;
+                        if (exit_count < 8) {
+                            exits[exit_count].land = land;
+                            exits[exit_count].dir = { dx, dy, 0.0f };
+                            exits[exit_count].ang = ang;
+                            exits[exit_count].score = sc;
+                            exit_count++;
                         }
                         break;
                     }
                 }
-                if (found_exit) {
-                    portal_add_link(_bot_portal_lift, handle, entry_floor, best_land, best_dir,
+                // Sort exits descending by score and inject up to 3 well-separated exits.
+                for (int a = 0; a < exit_count; a++) {
+                    for (int b = a + 1; b < exit_count; b++) {
+                        if (exits[b].score > exits[a].score) {
+                            s_lift_exit tmp = exits[a]; exits[a] = exits[b]; exits[b] = tmp;
+                        }
+                    }
+                }
+                int kept = 0;
+                s_lift_exit chosen[3];
+                for (int ei = 0; ei < exit_count && kept < 3; ei++) {
+                    bool dup = false;
+                    for (int ki = 0; ki < kept; ki++) {
+                        float da = fabsf(angle_diff(exits[ei].ang, chosen[ki].ang));
+                        if (da < 1.05f || vec_dist_2d(exits[ei].land, chosen[ki].land) < 3.5f) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup)
+                        continue;
+                    chosen[kept++] = exits[ei];
+                    portal_add_link(_bot_portal_lift, handle, entry_floor, exits[ei].land, exits[ei].dir,
                         clampf(half_horiz, 0.7f, 1.8f), est_time);
                     lifts++;
+                }
+                if (kept > 0) {
                     obj_linked = true;
                     portal_diag(&diag_count, i, hdr->object_type, has_par, pt.flags, ax,
-                        accel, max_v, pt.radial_acceleration, aabb, "lift:1");
+                        accel, max_v, pt.radial_acceleration, aabb, kept > 1 ? "lift:multi" : "lift:1");
                 } else {
                     portal_diag(&diag_count, i, hdr->object_type, has_par, pt.flags, ax,
                         accel, max_v, pt.radial_acceleration, aabb, "lift:0");
@@ -663,11 +692,15 @@ static void bot_discover_portals(long now_tick)
     }
 }
 
-// Finds the closest live waypoint within horizontal radius `max_r` and vertical band `max_dz`, optionally excluding one.
+// Finds the closest live waypoint within horizontal radius `max_r` and vertical band `max_dz`, verifying clear
+// static LOS to the portal pad so entries/exits never snap through solid walls into an unreachable room!
 static int portal_snap_waypoint(const real_point3d &pos, float max_r, float max_dz, int exclude = -1)
 {
-    int best = -1;
-    float best_d2 = max_r * max_r;
+    int best_clear = -1;
+    float best_clear_d2 = max_r * max_r;
+    int best_any = -1;
+    float best_any_d2 = (max_r * 0.65f) * (max_r * 0.65f);
+    real_point3d pad_eye = { pos.x, pos.y, pos.z + 0.52f };
     for (int i = 0; i < g_nav.count; i++) {
         if (i == exclude)
             continue;
@@ -679,12 +712,19 @@ static int portal_snap_waypoint(const real_point3d &pos, float max_r, float max_
             continue;
         float dx = wp.pos.x - pos.x, dy = wp.pos.y - pos.y;
         float d2 = dx * dx + dy * dy + dz * dz * 1.5f;
-        if (d2 < best_d2) {
-            best_d2 = d2;
-            best = i;
+        if (d2 >= best_clear_d2 && d2 >= best_any_d2)
+            continue;
+        real_vector3d to_wp = { wp.pos.x - pad_eye.x, wp.pos.y - pad_eye.y, (wp.pos.z + 0.52f) - pad_eye.z };
+        bool clear = (d2 < 0.36f) || !bot_ray_static(pad_eye, to_wp, 0);
+        if (clear && d2 < best_clear_d2) {
+            best_clear_d2 = d2;
+            best_clear = i;
+        } else if (!clear && d2 < best_any_d2 && dz < 1.2f) {
+            best_any_d2 = d2;
+            best_any = i;
         }
     }
-    return best;
+    return (best_clear >= 0) ? best_clear : best_any;
 }
 
 // Once per match (after the shipped map loads or live survey finishes), discovers all teleporters, grav lifts,

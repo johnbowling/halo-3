@@ -24,7 +24,7 @@ def report(path, radius):
         if line.startswith("botsim K"):
             d = dict(PAIR.findall(line))
             team[int(d["p"])] = int(d["team"])
-        elif line.startswith("botsim S"):
+        elif line.startswith("botsim S "):
             d = dict(PAIR.findall(line))
             samples[int(d["t"]) // 30][int(d["p"])] = d
         elif line.startswith("botsim E") and "ev=death" in line:

@@ -362,8 +362,15 @@ async function main() {
         head.writeInt32LE(file.length, 8);
         return Buffer.concat([head, packed]);
     };
-    const upload = (bodyBytes) => rawStorage(Buffer.concat([Buffer.from('POST /upload_server/stats.ashx HTTP/1.0\r\n' +
-        `Content-Type: application/x-halo3-multi\r\nContent-Length: ${bodyBytes.length}\r\n\r\n`, 'latin1'), bodyBytes]));
+    // as the game sends it: the one file of a form
+    const upload = (bodyBytes) => {
+        const form = Buffer.concat([Buffer.from('--BUNGIEr0x0rz\r\nContent-Disposition: form-data; name="upload"; ' +
+            'filename="blob"\r\nContent-Type: application/x-halo3-multi\r\n\r\n', 'latin1'), bodyBytes,
+            Buffer.from('\r\n--BUNGIEr0x0rz--\r\n', 'latin1')]);
+        return rawStorage(Buffer.concat([Buffer.from('POST /upload_server/stats.ashx HTTP/1.0\r\n' +
+            'Content-type: multipart/form-data; boundary=BUNGIEr0x0rz\r\n' +
+            `Content-Length: ${form.length}\r\n\r\n`, 'latin1'), form]));
+    };
     const pair = [{ name: a.name, xuid: a.xuid, won: true, kills: 12, deaths: 4, doubles: 2 },
         { name: b.name, xuid: b.xuid, won: false, kills: 4, deaths: 12, doubles: 0 }];
     assert.ok((await upload(report(0x1122334455667788n, pair))).endsWith('DONE'));

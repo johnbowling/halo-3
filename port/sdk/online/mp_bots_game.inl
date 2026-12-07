@@ -170,17 +170,31 @@ static float world_urgency(int side)
     return (s >= 0) ? g_world.urgency[s] : 0.0f;
 }
 
-// King of the Hill: what share of a team holds the ground round the hill rather than going in.
+static long world_time_left_ticks(void)
+{
+    return g_world.time_left;
+}
+
+static int world_hill_allies_inside(int side, bool *out_ours_only)
+{
+    int s = world_side_slot(side);
+    if (out_ours_only)
+        *out_ours_only = (s >= 0 && g_world.hill_holder == s);
+    return (s >= 0) ? g_world.hill_count[s] : 0;
+}
+
+// King of the Hill: what share of a team holds exterior chokes/sightlines round the hill rather than piling in.
+// Keeps 1-2 scorers inside the hill and spreads excess teammates onto exterior chokes so a single grenade can't wipe the squad.
 static float world_king_guard_share(int side)
 {
     int s = world_side_slot(side);
     if (!g_world.hill || s < 0)
-        return 0.4f;
+        return 0.45f;
     if (g_world.hill_held == s)
-        return g_world.hill_count[s] >= 2 ? 0.5f : 0.35f; // ours: the ones inside have it, the rest keep them company
+        return g_world.hill_count[s] >= 2 ? 0.65f : 0.45f; // ours: 1-2 inside score, rest lock down exterior chokes
     if (g_world.hill_held >= 0 || g_world.hill_holder == -2)
-        return 0.15f; // theirs, or fought over: everyone in
-    return 0.3f;      // nobody's yet
+        return g_world.hill_count[s] >= 2 ? 0.35f : 0.25f; // theirs/contested: push in, 1 watcher suppresses from outside
+    return g_world.hill_count[s] >= 2 ? 0.55f : 0.35f;     // neutral: 1-2 claim it, rest watch approaches
 }
 
 static void world_unit_motion(long unit_index, real_point3d *pos, real_vector3d *vel)
