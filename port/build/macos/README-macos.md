@@ -32,6 +32,20 @@ when building and put an x86_64-compatible `libfreetype.6.dylib` in `build-pc/ma
 Halo 3 Online HTTPS uses the macOS trust store. Set `HALO3_TLS_CA_FILE` when connecting to a server that requires a
 custom CA certificate.
 
+## Launch from Finder
+
+After building the x86-64 executable and placing MoltenVK in its `lib` directory, run
+`port/build/macos/package.sh --x86_64 "$HOME/Applications/Halo 3 Intel.app"`. The packager builds the
+x86-64 asset tools with Odin when needed. Set `TOOLS_DIR` to use existing x86-64 or universal tools.
+
+Open the app and select your extracted retail disc folder. The launcher prepares the game data and shaders
+on first launch and saves them under `~/Library/Application Support/Halo 3 macOS`. New profiles start at
+30 FPS with retail render resolution, draw distance, texture filtering, and shadow quality. Display preferences
+are available in the game and in the app's `halo3.ini`.
+
+Set `HALO3_PIPELINE_KEYS` to warm known pipelines for the matching shader pack. The app is signed locally
+by default. Set `SIGN_IDENTITY` to sign with an installed identity.
+
 ## Offline couch play
 
 Set `HALO3_LIVE_SERVER=''` and `HALO3_LAN=0` for offline play. Use the same `HALO3_DATA` path for setup and launch

@@ -15732,8 +15732,8 @@ void xe_key_cache_load()
     if (file == 0)
         return;
     const char *pack = getenv("HALO3_SHADER_PACK");
-    char beside_pack[PORT_STORAGE_PATH], beside_exe[PORT_STORAGE_PATH], exe[PORT_STORAGE_PATH];
-    beside_pack[0] = beside_exe[0] = '\0';
+    char beside_pack[PORT_STORAGE_PATH], beside_exe[PORT_STORAGE_PATH], bundle_resources[PORT_STORAGE_PATH], exe[PORT_STORAGE_PATH];
+    beside_pack[0] = beside_exe[0] = bundle_resources[0] = '\0';
     if (pack != 0 && *pack != '\0') {
         const char *name = pack;
         for (const char *c = pack; *c != '\0'; c++)
@@ -15745,10 +15745,17 @@ void xe_key_cache_load()
             memcpy(beside_pack + prefix, g_xe_key_file, key_name_bytes);
         }
     }
-    if (port_host_executable_directory(exe, sizeof(exe)) &&
-        strlen(exe) + 1 + key_name_bytes <= sizeof(beside_exe))
-        snprintf(beside_exe, sizeof(beside_exe), "%s/%s", exe, g_xe_key_file);
-    const char *paths[] = { beside_pack, beside_exe, g_xe_abi6 ? "" : "play/pipeline_keys.bin",
+    if (port_host_executable_directory(exe, sizeof(exe))) {
+        const size_t exe_bytes = strlen(exe);
+        if (exe_bytes + 1 + key_name_bytes <= sizeof(beside_exe))
+            snprintf(beside_exe, sizeof(beside_exe), "%s/%s", exe, g_xe_key_file);
+#ifdef __APPLE__
+        constexpr char bundle_suffix[] = "/../Resources/";
+        if (exe_bytes + sizeof(bundle_suffix) - 1 + key_name_bytes <= sizeof(bundle_resources))
+            snprintf(bundle_resources, sizeof(bundle_resources), "%s%s%s", exe, bundle_suffix, g_xe_key_file);
+#endif
+    }
+    const char *paths[] = { beside_pack, beside_exe, bundle_resources, g_xe_abi6 ? "" : "play/pipeline_keys.bin",
                             g_xe_abi6 ? "" : "shaders/pipeline_keys.bin", g_xe_abi6 ? "" : "port/data/pipeline_keys.bin" };
     for (const char *path : paths) {
         uint32_t size = 0;
