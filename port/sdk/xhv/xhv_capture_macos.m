@@ -77,7 +77,8 @@ static int mic_permitted(void)
             granted = ok;
             dispatch_semaphore_signal(done);
         }];
-        dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 60ll * NSEC_PER_SEC));
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 60ll * NSEC_PER_SEC)) != 0)
+            return 0;
         return granted ? 1 : 0;
     }
 }

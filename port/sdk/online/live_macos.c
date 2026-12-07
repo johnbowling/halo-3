@@ -1,10 +1,12 @@
-// port/sdk/online (Linux host): TCP, DNS, thread and file primitives for the Live client (live_host.h).
+// port/sdk/online (macOS host): TCP, DNS, thread and file primitives for the Live client (live_host.h).
 // Every socket / DNS call is resolved through dlsym(RTLD_NEXT) so it never binds to the game's Xbox Winsock
 // definitions in winsock_offline.cpp.
 #define _GNU_SOURCE
 #include "live_host.h"
 #include "lan_host.h"
 
+#include <Security/Security.h>
+#include <Security/SecureTransport.h>
 #include <arpa/inet.h>
 
 #include <dlfcn.h>
@@ -231,230 +233,217 @@ void live_host_tcp_close(live_host_socket sock)
         g_lh.close((int)sock);
 }
 
-// Public OpenSSL 1.1/3 ABI. The release build needs neither OpenSSL headers nor link libraries.
-typedef struct ssl_st SSL;
-typedef struct ssl_ctx_st SSL_CTX;
-typedef struct ssl_method_st SSL_METHOD;
-typedef struct x509_store_ctx_st X509_STORE_CTX;
-typedef struct X509_VERIFY_PARAM_st X509_VERIFY_PARAM;
-typedef struct bio_st BIO;
-typedef struct bio_method_st BIO_METHOD;
-
-#define TLS_FUNCTIONS(F) \
-    F(ssl, const SSL_METHOD *, TLS_client_method, (void)) \
-    F(ssl, SSL_CTX *, SSL_CTX_new, (const SSL_METHOD *)) \
-    F(ssl, void, SSL_CTX_free, (SSL_CTX *)) \
-    F(ssl, void, SSL_CTX_set_verify, (SSL_CTX *, int, int (*)(int, X509_STORE_CTX *))) \
-    F(ssl, int, SSL_CTX_set_default_verify_paths, (SSL_CTX *)) \
-    F(ssl, int, SSL_CTX_load_verify_locations, (SSL_CTX *, const char *, const char *)) \
-    F(ssl, SSL *, SSL_new, (SSL_CTX *)) \
-    F(ssl, void, SSL_free, (SSL *)) \
-    F(ssl, long, SSL_ctrl, (SSL *, int, long, void *)) \
-    F(ssl, X509_VERIFY_PARAM *, SSL_get0_param, (SSL *)) \
-    F(ssl, void, SSL_set_bio, (SSL *, BIO *, BIO *)) \
-    F(ssl, int, SSL_connect, (SSL *)) \
-    F(ssl, struct stack_st_X509 *, SSL_get0_verified_chain, (const SSL *)) \
-    F(ssl, long, SSL_get_verify_result, (const SSL *)) \
-    F(ssl, int, SSL_get_error, (const SSL *, int)) \
-    F(ssl, int, SSL_write, (SSL *, const void *, int)) \
-    F(ssl, int, SSL_has_pending, (const SSL *)) \
-    F(ssl, int, SSL_read, (SSL *, void *, int)) \
-    F(crypto, void, ERR_clear_error, (void)) \
-    F(crypto, int, X509_VERIFY_PARAM_set1_host, (X509_VERIFY_PARAM *, const char *, size_t)) \
-    F(crypto, int, X509_VERIFY_PARAM_set1_ip_asc, (X509_VERIFY_PARAM *, const char *)) \
-    F(crypto, BIO *, BIO_new, (const BIO_METHOD *)) \
-    F(crypto, int, BIO_get_new_index, (void)) \
-    F(crypto, BIO_METHOD *, BIO_meth_new, (int, const char *)) \
-    F(crypto, void, BIO_meth_free, (BIO_METHOD *)) \
-    F(crypto, int, BIO_meth_set_read, (BIO_METHOD *, int (*)(BIO *, char *, int))) \
-    F(crypto, int, BIO_meth_set_write, (BIO_METHOD *, int (*)(BIO *, const char *, int))) \
-    F(crypto, int, BIO_meth_set_ctrl, (BIO_METHOD *, long (*)(BIO *, int, long, void *))) \
-    F(crypto, void, BIO_set_data, (BIO *, void *)) \
-    F(crypto, void *, BIO_get_data, (BIO *)) \
-    F(crypto, void, BIO_set_init, (BIO *, int)) \
-    F(crypto, void, BIO_set_flags, (BIO *, int)) \
-    F(crypto, void, BIO_clear_flags, (BIO *, int))
-
-static struct {
-#define TLS_MEMBER(lib, type, name, params) type (*name) params;
-    TLS_FUNCTIONS(TLS_MEMBER)
-#undef TLS_MEMBER
-    BIO_METHOD *socket_bio;
-} g_ssl;
-static pthread_once_t tls_once = PTHREAD_ONCE_INIT;
+// Secure Transport can use the Live client's existing nonblocking socket and the macOS trust store.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
 struct live_host_tls {
-    SSL *ssl;
+    SSLContextRef ssl;
     live_host_socket sock;
     unsigned int timeout_ms;
+    unsigned long long deadline;
 };
 
-// OpenSSL's socket BIO can raise SIGPIPE. Use the same MSG_NOSIGNAL writes as plaintext
-// and leave the game's signal handlers and thread masks alone.
-enum { BIO_READ = 1, BIO_WRITE = 2, BIO_RETRY = 8, BIO_RETRY_FLAGS = 15, BIO_FLUSH = 11 };
-
-static int tls_bio_result(BIO *bio, int result, int direction)
+static void tls_begin_io(live_host_tls *tls)
 {
-    g_ssl.BIO_clear_flags(bio, BIO_RETRY_FLAGS);
-    if (result == LIVE_HOST_WOULD_BLOCK)
-        g_ssl.BIO_set_flags(bio, BIO_RETRY | direction);
-    return result < 0 ? -1 : result;
+    tls->deadline = lan_host_microseconds() + tls->timeout_ms * 1000ull;
 }
 
-static int tls_bio_read(BIO *bio, char *buffer, int size)
+static int tls_wait(const live_host_tls *tls, short events)
 {
-    live_host_tls *tls = g_ssl.BIO_get_data(bio);
-    return tls_bio_result(bio, live_host_tcp_recv(tls->sock, buffer, size), BIO_READ);
-}
-
-static int tls_bio_write(BIO *bio, const char *buffer, int size)
-{
-    live_host_tls *tls = g_ssl.BIO_get_data(bio);
-    return tls_bio_result(bio, live_host_tcp_send(tls->sock, buffer, size), BIO_WRITE);
-}
-
-static long tls_bio_ctrl(BIO *bio, int cmd, long arg, void *ptr)
-{
-    (void)bio;
-    (void)arg;
-    (void)ptr;
-    return cmd == BIO_FLUSH;
-}
-
-static int load_tls_pair(const char *ssl_name, const char *crypto_name)
-{
-    void *ssl = dlopen(ssl_name, RTLD_NOW | RTLD_LOCAL);
-    if (!ssl)
-        return 0;
-    void *crypto = dlopen(crypto_name, RTLD_NOW | RTLD_LOCAL);
-    if (!crypto)
-        goto failed;
-#define TLS_LOAD(lib, type, name, params) if (!(g_ssl.name = dlsym(lib, #name))) goto failed;
-    TLS_FUNCTIONS(TLS_LOAD)
-#undef TLS_LOAD
-    int index = g_ssl.BIO_get_new_index();
-    BIO_METHOD *bio = index >= 0 ? g_ssl.BIO_meth_new(index | 0x0400 /* BIO_TYPE_SOURCE_SINK */, "Live TCP") : 0;
-    if (bio && g_ssl.BIO_meth_set_read(bio, tls_bio_read) && g_ssl.BIO_meth_set_write(bio, tls_bio_write) &&
-        g_ssl.BIO_meth_set_ctrl(bio, tls_bio_ctrl)) {
-        g_ssl.socket_bio = bio;
-        return 1;
-    }
-    g_ssl.BIO_meth_free(bio);
-failed:
-    if (crypto)
-        dlclose(crypto);
-    dlclose(ssl);
-    return 0;
-}
-
-static void tls_load(void)
-{
-    if (!load_tls_pair("/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib", "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
-        && !load_tls_pair("/usr/local/opt/openssl@3/lib/libssl.3.dylib", "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib")
-        && !load_tls_pair("libssl.3.dylib", "libcrypto.3.dylib"))
-        ;
-}
-
-enum { TLS_HANDSHAKE, TLS_READ, TLS_WRITE };
-enum { SSL_WANT_READ = 2, SSL_WANT_WRITE = 3, SSL_ZERO_RETURN = 6 };
-
-static int tls_io(live_host_tls *tls, int operation, void *buffer, int size)
-{
-    unsigned long long deadline = lan_host_microseconds() + tls->timeout_ms * 1000ull;
+    struct pollfd p = { (int)tls->sock, events, 0 };
     for (;;) {
-        // SSL_get_error requires the calling thread's error queue to have been empty before the operation.
-        g_ssl.ERR_clear_error();
-        int n;
-        if (operation == TLS_HANDSHAKE)
-            n = g_ssl.SSL_connect(tls->ssl);
-        else if (operation == TLS_READ)
-            n = g_ssl.SSL_read(tls->ssl, buffer, size);
-        else
-            n = g_ssl.SSL_write(tls->ssl, buffer, size);
-        if (n > 0)
-            return n;
-        int err = g_ssl.SSL_get_error(tls->ssl, n);
-        if (err == SSL_ZERO_RETURN)
-            return 0; // authenticated close_notify
-        if (err != SSL_WANT_READ && err != SSL_WANT_WRITE)
-            return LIVE_HOST_FAILED;
-        struct pollfd p = { (int)tls->sock, err == SSL_WANT_READ ? POLLIN : POLLOUT, 0 };
         unsigned long long now = lan_host_microseconds();
-        if (now >= deadline)
+        if (now >= tls->deadline)
             return LIVE_HOST_WOULD_BLOCK;
-        int ready = g_lh.poll(&p, 1, (int)((deadline - now + 999) / 1000));
+        int ready = g_lh.poll(&p, 1, (int)((tls->deadline - now + 999) / 1000));
+        if (ready > 0)
+            return LIVE_HOST_OK;
         if (ready == 0)
             return LIVE_HOST_WOULD_BLOCK;
-        if (ready < 0 && errno != EINTR)
+        if (errno != EINTR)
             return LIVE_HOST_FAILED;
+    }
+}
+
+static OSStatus tls_socket_read(SSLConnectionRef connection, void *data, size_t *length)
+{
+    const live_host_tls *tls = connection;
+    const size_t requested = *length;
+    *length = 0;
+    if (requested == 0)
+        return noErr;
+    const int n = live_host_tcp_recv(tls->sock, data, (int)requested);
+    if (n == 0)
+        return errSSLClosedNoNotify;
+    if (n < 0)
+        return n == LIVE_HOST_WOULD_BLOCK ? errSSLWouldBlock : errSSLClosedAbort;
+    *length = (size_t)n;
+    return *length == requested ? noErr : errSSLWouldBlock;
+}
+
+static OSStatus tls_socket_write(SSLConnectionRef connection, const void *data, size_t *length)
+{
+    const live_host_tls *tls = connection;
+    const size_t requested = *length;
+    *length = 0;
+    // Finish the encrypted write within this call. If it times out after a partial write,
+    // the request must fail rather than retrying the same plaintext on another connection.
+    while (*length < requested) {
+        const int n = live_host_tcp_send(tls->sock, (const char *)data + *length, (int)(requested - *length));
+        if (n > 0)
+            *length += (size_t)n;
+        else if (n != LIVE_HOST_WOULD_BLOCK || tls_wait(tls, POLLOUT) != LIVE_HOST_OK)
+            return errSSLClosedAbort;
+    }
+    return noErr;
+}
+
+static CFArrayRef tls_read_anchors(const char *file)
+{
+    FILE *input = fopen(file, "rb");
+    if (!input)
+        return NULL;
+    CFMutableDataRef data = CFDataCreateMutable(NULL, 0);
+    int ok = data != NULL;
+    unsigned char bytes[4096];
+    size_t count;
+    while (ok && (count = fread(bytes, 1, sizeof(bytes), input)) != 0)
+        CFDataAppendBytes(data, bytes, (CFIndex)count);
+    ok = ok && !ferror(input);
+    fclose(input);
+
+    CFArrayRef items = NULL;
+    SecExternalFormat format = kSecFormatUnknown;
+    SecExternalItemType type = kSecItemTypeCertificate;
+    if (ok)
+        ok = SecItemImport(data, NULL, &format, &type, 0, NULL, NULL, &items) == errSecSuccess;
+    if (data)
+        CFRelease(data);
+    if (!items)
+        return NULL;
+    const CFIndex size = CFArrayGetCount(items);
+    for (CFIndex i = 0; ok && i < size; ++i)
+        ok = CFGetTypeID(CFArrayGetValueAtIndex(items, i)) == SecCertificateGetTypeID();
+    if (ok && size > 0)
+        return items;
+    CFRelease(items);
+    return NULL;
+}
+
+static int tls_verify_peer(SSLContextRef ssl, const char *hostname, CFArrayRef anchors)
+{
+    SecTrustRef trust = NULL;
+    if (SSLCopyPeerTrust(ssl, &trust) != errSecSuccess || !trust)
+        return 0;
+    CFStringRef name = CFStringCreateWithCString(NULL, hostname, kCFStringEncodingUTF8);
+    SecPolicyRef policy = name ? SecPolicyCreateSSL(true, name) : NULL;
+    int valid = policy && SecTrustSetPolicies(trust, policy) == errSecSuccess;
+    if (valid && anchors)
+        valid = SecTrustSetAnchorCertificates(trust, anchors) == errSecSuccess &&
+                SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess;
+    if (valid)
+        valid = SecTrustEvaluateWithError(trust, NULL);
+    if (policy)
+        CFRelease(policy);
+    if (name)
+        CFRelease(name);
+    CFRelease(trust);
+    return valid;
+}
+
+static const char *tls_handshake(live_host_tls *tls, const char *host, CFArrayRef anchors)
+{
+    int verified = 0;
+    tls_begin_io(tls);
+    for (;;) {
+        const OSStatus status = SSLHandshake(tls->ssl);
+        if (status == noErr && verified)
+            return NULL;
+        if (status == errSSLPeerAuthCompleted) {
+            verified = tls_verify_peer(tls->ssl, host, anchors);
+            if (!verified)
+                return "live: HTTPS certificate or hostname verification failed";
+        } else if (status != errSSLWouldBlock || tls_wait(tls, POLLIN) != LIVE_HOST_OK) {
+            return "live: HTTPS TLS handshake failed";
+        }
     }
 }
 
 const char *live_host_tls_connect(live_host_socket sock, const char *host, const char *ca_file,
     unsigned int timeout_ms, live_host_tls **out)
 {
-    *out = 0;
-    pthread_once(&tls_once, tls_load);
-    if (!g_ssl.socket_bio)
-        return "live: HTTPS unavailable (could not load OpenSSL 3 or 1.1)";
-    SSL_CTX *ctx = g_ssl.SSL_CTX_new(g_ssl.TLS_client_method());
-    if (!ctx)
-        return "live: HTTPS could not initialize OpenSSL";
-    g_ssl.SSL_CTX_set_verify(ctx, 1 /* SSL_VERIFY_PEER */, 0);
-    int trusted = ca_file ? g_ssl.SSL_CTX_load_verify_locations(ctx, ca_file, 0)
-                          : g_ssl.SSL_CTX_set_default_verify_paths(ctx);
-    SSL *ssl = trusted ? g_ssl.SSL_new(ctx) : 0;
-    g_ssl.SSL_CTX_free(ctx); // SSL_new retains a reference
-    if (!ssl)
-        return "live: HTTPS could not initialize the trusted CA store";
-    live_host_tls *tls = lan_host_pages_alloc(sizeof(*tls));
+    *out = NULL;
+    CFArrayRef anchors = ca_file ? tls_read_anchors(ca_file) : NULL;
+    if (ca_file && !anchors)
+        return "live: HTTPS could not read the configured CA certificates";
+
+    live_host_tls *tls = calloc(1, sizeof(*tls));
     if (!tls) {
-        g_ssl.SSL_free(ssl);
+        if (anchors)
+            CFRelease(anchors);
         return "live: HTTPS out of memory";
     }
-    tls->ssl = ssl;
     tls->sock = sock;
     tls->timeout_ms = timeout_ms;
-    // SSL_set_tlsext_host_name is SSL_ctrl(..., SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, ...).
-    // IP literals use the certificate's iPAddress SAN and are never sent as an SNI hostname.
+    tls->ssl = SSLCreateContext(NULL, kSSLClientSide, kSSLStreamType);
     struct in_addr ip;
-    X509_VERIFY_PARAM *param = g_ssl.SSL_get0_param(ssl);
-    int identity = inet_pton(AF_INET, host, &ip) == 1 ? g_ssl.X509_VERIFY_PARAM_set1_ip_asc(param, host) :
-        (g_ssl.SSL_ctrl(ssl, 55, 0, (void *)host) > 0 && g_ssl.X509_VERIFY_PARAM_set1_host(param, host, 0));
-    BIO *bio = identity ? g_ssl.BIO_new(g_ssl.socket_bio) : 0;
-    if (bio) {
-        g_ssl.BIO_set_data(bio, tls);
-        g_ssl.BIO_set_init(bio, 1);
-        g_ssl.SSL_set_bio(ssl, bio, bio);
-        if (tls_io(tls, TLS_HANDSHAKE, 0, 0) == 1 && g_ssl.SSL_get_verify_result(ssl) == 0 &&
-            g_ssl.SSL_get0_verified_chain(ssl)) {
-            *out = tls;
-            return 0;
-        }
+    const int ip_literal = inet_pton(AF_INET, host, &ip) == 1;
+    const char *error = "live: HTTPS could not configure Secure Transport";
+    if (tls->ssl && SSLSetIOFuncs(tls->ssl, tls_socket_read, tls_socket_write) == noErr &&
+        SSLSetConnection(tls->ssl, tls) == noErr &&
+        SSLSetProtocolVersionMin(tls->ssl, kTLSProtocol12) == noErr &&
+        SSLSetSessionOption(tls->ssl, kSSLSessionOptionBreakOnServerAuth, true) == noErr &&
+        (ip_literal || SSLSetPeerDomainName(tls->ssl, host, strlen(host)) == noErr))
+        error = tls_handshake(tls, host, anchors);
+    if (anchors)
+        CFRelease(anchors);
+    if (error) {
+        live_host_tls_close(tls);
+        return error;
     }
-    const char *error = g_ssl.SSL_get_verify_result(ssl) != 0 ?
-        "live: HTTPS certificate or hostname verification failed" : "live: HTTPS TLS handshake failed";
-    live_host_tls_close(tls);
-    return error;
+    *out = tls;
+    return NULL;
 }
 
 int live_host_tls_send(live_host_tls *tls, const void *data, int size)
 {
-    return tls_io(tls, TLS_WRITE, (void *)data, size);
+    tls_begin_io(tls);
+    size_t processed = 0;
+    const OSStatus status = SSLWrite(tls->ssl, data, (size_t)size, &processed);
+    return status == noErr ? (int)processed : LIVE_HOST_FAILED;
 }
 
 int live_host_tls_recv(live_host_tls *tls, void *buffer, int size)
 {
-    return tls_io(tls, TLS_READ, buffer, size);
+    tls_begin_io(tls);
+    for (;;) {
+        size_t processed = 0;
+        const OSStatus status = SSLRead(tls->ssl, buffer, (size_t)size, &processed);
+        if (status == noErr || status == errSSLClosedGraceful || (status == errSSLWouldBlock && processed != 0))
+            return (int)processed;
+        if (status != errSSLWouldBlock)
+            return LIVE_HOST_FAILED;
+        const int ready = tls_wait(tls, POLLIN);
+        if (ready != LIVE_HOST_OK)
+            return ready;
+    }
 }
 
-int live_host_tls_pending(live_host_tls *tls) { return g_ssl.SSL_has_pending(tls->ssl); }
+int live_host_tls_pending(live_host_tls *tls)
+{
+    size_t pending = 0;
+    return SSLGetBufferedReadSize(tls->ssl, &pending) == noErr && pending != 0;
+}
 
 void live_host_tls_close(live_host_tls *tls)
 {
-    g_ssl.SSL_free(tls->ssl);
-    lan_host_pages_free(tls, sizeof(*tls));
+    if (tls->ssl)
+        CFRelease(tls->ssl);
+    free(tls);
 }
+
+#pragma clang diagnostic pop
 
 static pthread_cond_t g_live_condition;
 static pthread_once_t g_live_condition_once = PTHREAD_ONCE_INIT;

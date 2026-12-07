@@ -170,7 +170,6 @@ static struct {
     unsigned head, tail; // frames; written by the drain thread (head) and the render callback (tail), free-running
     pthread_mutex_t lock;
     pthread_cond_t room;
-    int started;
 } g_ca;
 
 static OSStatus ca_render(void *refcon, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *stamp,
@@ -201,18 +200,15 @@ static int ca_write(const float *frames, unsigned count)
     const unsigned channels = g_ca.channels;
     unsigned done = 0;
     while (done < count) {
+        if (port_audio_stop_requested())
+            return 0;
         unsigned used = g_ca.head - __atomic_load_n(&g_ca.tail, __ATOMIC_ACQUIRE);
         unsigned room = PORT_RING_FRAMES - used;
         if (room == 0) {
             pthread_mutex_lock(&g_ca.lock);
-            struct timespec ts;
-            clock_gettime(PORT_COND_CLOCK, &ts);
-            ts.tv_nsec += 5000000L;
-            if (ts.tv_nsec >= 1000000000L) {
-                ts.tv_sec++;
-                ts.tv_nsec -= 1000000000L;
-            }
-            pthread_cond_timedwait(&g_ca.room, &g_ca.lock, &ts); // the callback only try-locks: a missed signal costs 5 ms
+            // The callback only try-locks. Recheck room and shutdown every 5 ms even without a signal.
+            const struct timespec timeout = {0, 5000000L};
+            pthread_cond_timedwait_relative_np(&g_ca.room, &g_ca.lock, &timeout);
             pthread_mutex_unlock(&g_ca.lock);
             continue;
         }
@@ -236,6 +232,8 @@ static void ca_close(void)
     }
     free(g_ca.ring);
     g_ca.ring = 0;
+    pthread_cond_destroy(&g_ca.room);
+    pthread_mutex_destroy(&g_ca.lock);
 }
 
 static int open_coreaudio(unsigned channels, port_audio_sink *sink)

@@ -550,6 +550,7 @@ s_gpu_buffer *storage_buffer_of(const s_port_vk_storage *storage, uint32_t *out_
 // A version 3 pack (translated Xenos microcode) is open: draws, memexport and tessellation take the "shader pack
 // version 3" path below instead of the DX11 shaders'.
 bool g_xenos;
+bool g_xe_rect_tess; // the selected shader pack supplies control and evaluation stages for rectangles
 bool xenos_startup();
 void xenos_shutdown();
 // pipeline libraries and their prewarm (shader pack version 3)
@@ -6197,6 +6198,21 @@ const char *module_format_name(uint32_t format)
          : format == SHADER_PACK_MODULE_FORMAT_SPIRV ? "SPIR-V" : "unknown";
 }
 
+const char *xe_rectangle_pack_error(s_shader_pack *pack, const s_gpu_caps &caps, bool &rect_tess)
+{
+    const e_shader_pack_rect_stages stages = shader_pack_xenos_rect_stages(pack);
+    if (stages == k_shader_pack_rect_invalid)
+        return "rectangle modules have invalid or inconsistent SPIR-V stages; rebuild the shader pack";
+    if (!caps.geometry && !caps.tessellation)
+        return 0; // The renderer can run on this device with rectangle lists disabled.
+    if (stages == k_shader_pack_rect_geometry && !caps.geometry)
+        return "rectangle modules require geometry shaders; rebuild the shader pack with --rect-tess";
+    if (stages == k_shader_pack_rect_tessellation && !caps.tessellation)
+        return "rectangle modules require tessellation shaders; rebuild the shader pack without --rect-tess";
+    rect_tess = stages == k_shader_pack_rect_tessellation;
+    return 0;
+}
+
 int fail(const char *what, const char *why)
 {
     log_text("");
@@ -6647,6 +6663,7 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
                 continue;
             }
             s_gpu_fastpath *vk = gpu_fp_from_device(g_gpu);
+            bool rect_tess = false;
             if (g_gpu->caps.shader_module_format != shader_pack_module_format(g_pack)) {
                 log_text("the shader pack holds ");
                 port_write_error(module_format_name(shader_pack_module_format(g_pack)));
@@ -6654,6 +6671,13 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
                 port_write_error(module_format_name(g_gpu->caps.shader_module_format));
                 port_write_error(" (HALO3_SHADER_PACK or HALO3_SHADER_PACK_DXIL)\n");
                 why = "the shader pack is for another renderer";
+            } else if (const char *rect_error = xe_rectangle_pack_error(g_pack, g_gpu->caps, rect_tess)) {
+                why = rect_error;
+                what = "shader pack";
+                if (discover_abi6 && attempt == 0) {
+                    log_text(rect_error);
+                    port_write_error("\n");
+                }
             } else if (abi6 && !gpu_fp_supports_xenos_abi6(vk)) {
                 why = "the device lacks ABI 6 buffer address or descriptor indexing support";
             } else {
@@ -6662,6 +6686,7 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
                               xe_v6_allocate_arenas(vk))) {
                     g_vk = vk;
                     g_xe_abi6 = abi6;
+                    g_xe_rect_tess = rect_tess;
                     break;
                 }
                 why = "the device could not create the ABI 6 Xenos layout";
@@ -6925,6 +6950,7 @@ void PORT_MS_ABI port_vulkan_device_shutdown(void)
     g_gpu = 0;
     g_vk = 0;
     g_xe_abi6 = false;
+    g_xe_rect_tess = false;
     g_active_query = 0;
     g_pipelines.release();
     g_compute_pipelines.release();
@@ -11259,12 +11285,12 @@ struct s_xe_pipeline_key {
 };
 enum e_xe_pipeline_kind {
     k_xe_pipeline_vertex = 0,       // VS (+ FS)
-    k_xe_pipeline_rectangles = 1,   // VS + rectangle-list GS (+ FS); extra: the GS module
+    k_xe_pipeline_rectangles = 1,   // VS + rectangle helper stages (+ FS); extra: the helper module
     k_xe_pipeline_tessellated = 2,  // helper VS + helper TCS + translated TES (+ FS)
     k_xe_pipeline_points = 3,       // VS + the pack's point-sprite GS (+ FS); extra: the GS module (caps.point_sprites 0)
 };
 // The kinds with a geometry stage (`extra`, the module).
-inline bool xe_kind_has_geometry(uint32_t kind)
+inline bool xe_kind_has_extra_shader(uint32_t kind)
 {
     return kind == k_xe_pipeline_rectangles || kind == k_xe_pipeline_points;
 }
@@ -11959,7 +11985,7 @@ const s_xe_rows_memo *xe_pipeline_rows(uint32_t kind, const s_shader_pack_xenos 
     xe_rows_of_module(vs->module_index, memo.rows);
     if (ps != 0)
         xe_rows_of_module(ps->module_index, memo.rows);
-    if (xe_kind_has_geometry(kind))
+    if (xe_kind_has_extra_shader(kind))
         xe_rows_of_module(extra, memo.rows);
     if (kind == k_xe_pipeline_tessellated)
         for (uint32_t helper = 0; helper < 2; helper++)
@@ -12060,8 +12086,8 @@ bool xenos_startup()
         log_text("the device has no clip distances: the Xenos shader pack cannot be used\n");
         return false;
     }
-    if (!caps.geometry && caps.tessellation)
-        log_text("no geometry shaders: rectangle lists are drawn through the tessellator (shader pack built with --rect-tess)\n");
+    if (g_xe_rect_tess)
+        log_text("rectangle lists are drawn through the tessellator (shader pack built with --rect-tess)\n");
     else if (!caps.geometry)
         log_text("no geometry shaders: rectangle lists are skipped with the Xenos shader pack\n");
     if (!caps.tessellation)
@@ -14998,13 +15024,6 @@ gpu_shader xe_module(uint32_t module_index)
     return module;
 }
 
-// Rectangle lists on a host without geometry shaders (MoltenVK): a patch list through the pack's tessellation modules
-// (the rectangle table then holds a module with both a control and an evaluation stage; --rect-tess of shaderpack).
-inline bool xe_rect_tess()
-{
-    return !g_gpu->caps.geometry && g_gpu->caps.tessellation;
-}
-
 long long xe_ticks()
 {
     long long count = 0;
@@ -15040,20 +15059,20 @@ gpu_pipeline_handle xe_library_build(const s_xe_library &library)
             stages[n++] = s_gpu_shader_stage{ (uint32_t)k_gpu_stage_vertex, xe_module(tess_vs), 0 };
             stages[n++] = s_gpu_shader_stage{ (uint32_t)k_gpu_stage_tess_control, xe_module(tess_tcs), 0 };
             stages[n++] = s_gpu_shader_stage{ (uint32_t)k_gpu_stage_tess_eval, xe_module(vs), 0 };
-        } else if (kind == k_xe_pipeline_rectangles && xe_rect_tess()) {
+        } else if (kind == k_xe_pipeline_rectangles && g_xe_rect_tess) {
             stages[n++] = s_gpu_shader_stage{ (uint32_t)k_gpu_stage_vertex, xe_module(vs), 0 };
             stages[n++] = s_gpu_shader_stage{ (uint32_t)k_gpu_stage_tess_control, xe_module(extra), 0 };
             stages[n++] = s_gpu_shader_stage{ (uint32_t)k_gpu_stage_tess_eval, xe_module(extra), 0 };
         } else {
             stages[n++] = s_gpu_shader_stage{ (uint32_t)k_gpu_stage_vertex, xe_module(vs), 0 };
-            if (xe_kind_has_geometry(kind))
+            if (xe_kind_has_extra_shader(kind))
                 stages[n++] = s_gpu_shader_stage{ (uint32_t)k_gpu_stage_geometry, xe_module(extra), 0 };
         }
         s_gpu_graphics_state state = {};
         state.polygon_mode = library.key[3];
         return gpu_pipeline_library_pre_rasterization(
             g_gpu, stages, n, g_xe_layout, &state,
-            kind == k_xe_pipeline_tessellated || (kind == k_xe_pipeline_rectangles && xe_rect_tess()) ? 3u : 0u);
+            kind == k_xe_pipeline_tessellated || (kind == k_xe_pipeline_rectangles && g_xe_rect_tess) ? 3u : 0u);
     }
     case k_xe_part_fragment_shader: {
         gpu_shader module = GPU_NULL_HANDLE;
@@ -15446,10 +15465,10 @@ void xe_prewarm_shader(uint32_t xenos)
 void xe_pipeline_parts(uint32_t kind, uint32_t vs, uint32_t ps, uint32_t extra, const s_gpu_graphics_state &state,
                        s_xe_library *parts[4])
 {
-    const uint32_t patch = kind == k_xe_pipeline_tessellated || (kind == k_xe_pipeline_rectangles && xe_rect_tess()) ? 3u : 0u;
+    const uint32_t patch = kind == k_xe_pipeline_tessellated || (kind == k_xe_pipeline_rectangles && g_xe_rect_tess) ? 3u : 0u;
     parts[0] = xe_library(k_xe_part_vertex_input, patch != 0 ? (uint32_t)k_gpu_topology_patch_list : state.topology,
                           state.primitive_restart, patch, 0);
-    parts[1] = xe_library(k_xe_part_pre_rasterization, kind, vs, xe_kind_has_geometry(kind) ? extra : 0u,
+    parts[1] = xe_library(k_xe_part_pre_rasterization, kind, vs, xe_kind_has_extra_shader(kind) ? extra : 0u,
                           state.polygon_mode);
     parts[2] = xe_library(k_xe_part_fragment_shader, ps,
                           ps != SHADER_PACK_NOT_FOUND && state.fragcoord_offset[0] != 0 ? 1u : 0u, 0, 0);
@@ -15529,13 +15548,13 @@ s_gpu_pipeline *xe_pipeline_monolithic(uint32_t kind, uint32_t vs, uint32_t ps, 
         stages[n++] = { k_gpu_stage_vertex, xe_module(tess_vs), 0 };
         stages[n++] = { k_gpu_stage_tess_control, xe_module(tess_tcs), 0 };
         stages[n++] = { k_gpu_stage_tess_eval, xe_module(vs), 0 };
-    } else if (kind == k_xe_pipeline_rectangles && xe_rect_tess()) {
+    } else if (kind == k_xe_pipeline_rectangles && g_xe_rect_tess) {
         stages[n++] = { k_gpu_stage_vertex, xe_module(vs), 0 };
         stages[n++] = { k_gpu_stage_tess_control, xe_module(extra), 0 };
         stages[n++] = { k_gpu_stage_tess_eval, xe_module(extra), 0 };
     } else {
         stages[n++] = { k_gpu_stage_vertex, xe_module(vs), 0 };
-        if (xe_kind_has_geometry(kind))
+        if (xe_kind_has_extra_shader(kind))
             stages[n++] = { k_gpu_stage_geometry, xe_module(extra), 0 };
     }
     if (ps != SHADER_PACK_NOT_FOUND)
@@ -15621,11 +15640,14 @@ bool xe_replay_shaders(const s_xe_pipeline_key &key, s_shader_pack_xenos *vs, s_
     } else if (vs->model != k_shader_pack_xenos_vertex) {
         return false;
     }
-    if (xe_kind_has_geometry(key.kind)) {
+    if (xe_kind_has_extra_shader(key.kind)) {
         const uint32_t module = key.kind == k_xe_pipeline_rectangles ? shader_pack_xenos_rect_gs(g_pack, vs->vs_outputs)
                                                                      : shader_pack_xenos_point_gs(g_pack);
-        const bool host_stage = key.kind == k_xe_pipeline_rectangles ? (caps.geometry || xe_rect_tess()) : caps.geometry;
+        const bool host_stage = caps.geometry || (key.kind == k_xe_pipeline_rectangles && g_xe_rect_tess);
         if (!host_stage || module == SHADER_PACK_NOT_FOUND || module != key.extra)
+            return false;
+        if (key.kind == k_xe_pipeline_rectangles &&
+            state.topology != (g_xe_rect_tess ? k_gpu_topology_patch_list : k_gpu_topology_triangle_list))
             return false;
     }
     return key.pixel == SHADER_PACK_NOT_FOUND ||
@@ -16596,11 +16618,11 @@ void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_ty
     case PORT_VK_PT_RECTLIST:
         topology = k_gpu_topology_triangle_list;
         extra = shader_pack_xenos_rect_gs(g_pack, vs->vs_outputs);
-        if ((!g_gpu->caps.geometry && !xe_rect_tess()) || extra == SHADER_PACK_NOT_FOUND) {
-            report(vs->vs_outputs ^ 0x72656374u, "a rectangle list without its geometry shader (skipped)", vs->name);
+        if ((!g_gpu->caps.geometry && !g_xe_rect_tess) || extra == SHADER_PACK_NOT_FOUND) {
+            report(vs->vs_outputs ^ 0x72656374u, "a rectangle list without a supported shader module (skipped)", vs->name);
             return;
         }
-        if (!g_gpu->caps.geometry)
+        if (g_xe_rect_tess)
             topology = k_gpu_topology_patch_list; // three control points a rectangle, the tessellator makes the corners
         kind = k_xe_pipeline_rectangles;
         break;

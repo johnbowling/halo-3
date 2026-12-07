@@ -2772,32 +2772,6 @@ extern "C" void vulkan_shader_module_destroy(s_vulkan_backend *backend, VkShader
     backend->vk.vkDestroyShaderModule(backend->device, module, 0);
 }
 
-extern "C" const char *vulkan_spirv_entry_point(const uint32_t *code, size_t size_bytes, uint32_t stage)
-{
-    // SPIR-V execution models: Vertex 0, Fragment 4, GLCompute 5 (e_shader_pack_stage order: vertex, pixel, compute).
-    static const uint32_t k_execution_models[3] = { 0, 4, 5 };
-    const uint32_t k_op_entry_point = 15;
-    if (code == 0 || size_bytes < 20 || code[0] != 0x07230203u || stage > 2)
-        return 0;
-    size_t word_count = size_bytes / 4;
-    for (size_t i = 5; i < word_count;) {
-        uint32_t length = code[i] >> 16, opcode = code[i] & 0xffffu;
-        if (length == 0 || i + length > word_count)
-            return 0;
-        // OpEntryPoint: execution model, entry point <id>, name (NUL-terminated, padded to words), interface.
-        if (opcode == k_op_entry_point && length >= 4 && code[i + 1] == k_execution_models[stage]) {
-            const char *name = (const char *)&code[i + 3];
-            size_t limit = (length - 3) * 4;
-            for (size_t c = 0; c < limit; c++)
-                if (name[c] == 0)
-                    return name;
-            return 0;
-        }
-        i += length;
-    }
-    return 0;
-}
-
 // The color output locations a fragment shader writes: bit L for each Output variable at Location L (an array of n
 // outputs at L takes L .. L + n - 1). Built-ins (no Location: FragDepth) do not count. 0 for anything else.
 extern "C" uint32_t vulkan_spirv_output_mask(const uint32_t *code, size_t size_bytes)

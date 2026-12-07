@@ -17,10 +17,15 @@ flags=(-msse2 -mfpmath=sse -fno-strict-aliasing -fwrapv -fno-delete-null-pointer
 uflags=$(grep -m1 '^// @flags' "$unit" || true)
 lang=(-x c++); [[ $uflags =~ \ /TC( |$) ]] && lang=(-x c)
 [[ $uflags =~ \ /J( |$) ]] && flags+=(-funsigned-char)
-case $unit in port/sdk/*|port/probe/*) flags+=(-include $P/sdk/runtime/port_abi.h -iquote $repo/port/sdk -iquote $(dirname $unit));; esac
+case $unit in port/sdk/*|port/probe/*) flags+=(-include $P/sdk/runtime/port_abi.h -iquote "$repo/port/sdk" -iquote "$(dirname "$unit")");; esac
 opt=${OPT:--O2}
-clang --target=x86_64-pc-windows-msvc-elf "${flags[@]}" $opt "${lang[@]}" -S -emit-llvm "$unit" -o "$out/$name.raw" 2>"$out/$name.err" \
-  && python3 -I "$repo/$P/build/macos/ir2macho.py" "$out/$name.raw" "$out/$name.ll" ${WEAK:+--weak "$WEAK"} "$repo/$P/sdk/runtime/ms_libc_linux64.map" "$repo/$P/build/macos/game-renames.map" \
-  && clang --target=x86_64-apple-macos14.4 -c -x ir "$out/$name.ll" -o "$out/$name.o" 2>>"$out/$name.err" \
-  && rm -f "$out/$name.ll" "$out/$name.err" \
+base=$out/$name
+clang --target=x86_64-pc-windows-msvc-elf "${flags[@]}" $opt "${lang[@]}" -MD -MF "$base.d.tmp" -MT deps \
+  -S -emit-llvm "$unit" -o "$base.raw.tmp" 2>"$base.err" \
+  && python3 -I "$repo/$P/build/macos/ir2macho.py" "$base.raw.tmp" "$base.ll" ${WEAK:+--weak "$WEAK"} "$repo/$P/sdk/runtime/ms_libc_linux64.map" "$repo/$P/build/macos/game-renames.txt" \
+  && clang --target=x86_64-apple-macos14.4 -c -x ir "$base.ll" -o "$base.o.tmp" 2>>"$base.err" \
+  && rm -f "$base.d" "$base.ll" "$base.err" \
+  && mv -f "$base.raw.tmp" "$base.raw" \
+  && mv -f "$base.o.tmp" "$base.o" \
+  && mv -f "$base.d.tmp" "$base.d" \
   || { echo "FAIL $unit" >&2; exit 1; }

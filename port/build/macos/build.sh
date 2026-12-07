@@ -14,7 +14,6 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
 jobs=${1:-$(sysctl -n hw.ncpu)}
 out=${OUT_DIR:-$repo/build-pc/macos}
-obj=$out/obj
 min=14.4
 tgt=x86_64-apple-macos$min
 cd "$repo"
@@ -23,44 +22,87 @@ if [ "$n" -ne 2 ]; then
   echo "build.sh: $repo is on a case-insensitive volume; use a case-sensitive APFS image (see the header)" >&2
   exit 1
 fi
-[ "${CLEAN:-}" = 1 ] && rm -rf "$out"
+mkdir -p "$out"
+out=$(cd "$out" && pwd -P)
+obj=$out/obj
+if [ "${CLEAN:-}" = 1 ]; then
+  rm -rf "$obj"
+  rm -f "$out/halo3" "$out/halo3.tmp"
+fi
 mkdir -p "$obj"/{game,rt,data,gpu,extra}
 
-# 1. Game, SDK and probe-extra units (MS ABI -> IR -> Mach-O). A unit is rebuilt when its object is older than it.
-stale() { local src=$1 o=$2; [ ! -f "$o" ] || [ "$src" -nt "$o" ] || [ -n "${FORCE:-}" ]; }
+stale_deps=$(python3 "$here/stale.py" "$obj")
+stale() {
+  local src=$1 o=$2
+  [[ -n ${FORCE:-} || ! -f $o || ! -f ${o%.o}.d || $src -nt $o || $here/build.sh -nt $o ||
+     $'\n'$stale_deps$'\n' == *$'\n'"$o"$'\n'* ]]
+}
+stale_game() {
+  local src=$1 o=$2
+  stale "$src" "$o" ||
+    [[ ! -f ${o%.o}.raw || $here/compile_unit.sh -nt $o || $here/ir2macho.py -nt $o ||
+       $here/game-renames.txt -nt $o || port/sdk/runtime/ms_libc_linux64.map -nt $o ]]
+}
+
+# 1. Game, SDK and probe-extra units (MS ABI -> IR -> Mach-O).
+game_sources() {
+  find tu -name '*.cpp' -print0 | sort -z
+  local src
+  for src in port/sdk/*/*.cpp; do
+    case $src in port/sdk/d3d/vulkan_*.cpp|port/sdk/d3d/gpu_*.cpp|port/sdk/d3d/xenos_*.cpp|port/sdk/d3d/d3d12_*.cpp) continue ;; esac
+    printf '%s\0' "$src"
+  done
+}
+replaced_units=$(cat port/build/sdk-replaced-units.txt)
+link_objects=()
 todo=()
-for src in $(find tu -name '*.cpp' | sort) $(ls port/sdk/*/*.cpp | grep -vE '/sdk/d3d/(vulkan|gpu|xenos|d3d12)_[^/]*\.cpp$'); do
-  stale "$src" "$obj/game/$(echo "$src" | tr / _).o" && todo+=("$src")
-done
+while IFS= read -r -d '' src; do
+  o=$obj/game/${src//\//_}.o
+  if stale_game "$src" "$o"; then todo+=("$src"); fi
+  if [[ $'\n'$replaced_units$'\n' != *$'\n'"$src"$'\n'* ]]; then link_objects+=("$o"); fi
+done < <(game_sources)
 if [ "${#todo[@]}" -gt 0 ]; then
-  printf '%s\n' "${todo[@]}" | xargs -P "$jobs" -n 1 "$here/compile_unit.sh" "$repo" "$obj/game"
+  printf '%s\0' "${todo[@]}" | xargs -0 -P "$jobs" -n 1 "$here/compile_unit.sh" "$repo" "$obj/game"
 fi
 for src in port/probe/extra/*.cpp; do
-  stale "$src" "$obj/extra/$(echo "$src" | tr / _).o" && "$here/compile_unit.sh" "$repo" "$obj/extra" "$src"
+  o=$obj/extra/${src//\//_}.o
+  if stale_game "$src" "$o"; then "$here/compile_unit.sh" "$repo" "$obj/extra" "$src"; fi
+  link_objects+=("$o")
 done
 
 # 2. Host code: the runtime (C and Objective-C), data conversion and the renderer, for the native ABI.
 host_c=(-fms-extensions -fno-builtin -include "$repo/port/sdk/runtime/port_abi.h" -DHALO3_64BIT=1 -mstackrealign -Wall -Wextra -Werror -O2)
 host_cpp=(-std=gnu++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -include "$repo/port/sdk/runtime/port_abi.h" -DHALO3_64BIT=1 -mstackrealign -Iinclude -O2)
 host_jobs=()
-add() { host_jobs+=("$1|$2|$3"); }
-for f in $(ls port/sdk/*/*.c | grep -vE '_(windows|linux)\.c$'); do add c "$f" "$obj/rt/$(echo "$f" | tr / _).o"; done
-for f in $(ls port/sdk/*/*_macos.m); do add m "$f" "$obj/rt/$(echo "$f" | tr / _).o"; done
-for f in port/data/*.cpp; do add cpp "$f" "$obj/data/$(echo "$f" | tr / _).o"; done
+add() {
+  local kind=$1 src=$2 o=$obj/$3/${2//\//_}.o
+  host_jobs+=("$kind|$src|$o")
+  link_objects+=("$o")
+}
+for f in port/sdk/*/*.c; do
+  case $f in *_windows.c|*_linux.c) continue ;; esac
+  add c "$f" rt
+done
+for f in port/sdk/*/*_macos.m; do add m "$f" rt; done
+for f in port/data/*.cpp; do add cpp "$f" data; done
 for f in port/shaders/*.cpp port/sdk/d3d/vulkan_*.cpp port/sdk/d3d/gpu_*.cpp port/sdk/d3d/xenos_*.cpp port/sdk/d3d/d3d12_*.cpp; do
-  [ -f "$f" ] && add cpp "$f" "$obj/gpu/$(echo "$f" | tr / _).o"
+  [ -f "$f" ] && add cpp "$f" gpu
 done
 build_host() {
+  local kind src o dep
   IFS='|' read -r kind src o <<<"$1"
-  [ -f "$o" ] && [ ! "$src" -nt "$o" ] && [ -z "${FORCE:-}" ] && return 0
+  stale "$src" "$o" || return 0
+  dep=${o%.o}.d
+  local compile=(--target="$tgt" -MD -MF "$dep.tmp" -MT deps -c "$src" -o "$o.tmp")
   case $kind in
     c)
       local c_standard=()
       if [ "$src" = port/sdk/runtime/hd_font.c ]; then c_standard=(-std=c23); fi # #embed
-      clang --target=$tgt "${host_c[@]}" ${c_standard[@]+"${c_standard[@]}"} -c "$src" -o "$o" ;;
-    m)   clang --target=$tgt -x objective-c -fobjc-arc "${host_c[@]}" -c "$src" -o "$o" ;;
-    cpp) clang++ --target=$tgt "${host_cpp[@]}" -c "$src" -o "$o" ;;
+      clang "${host_c[@]}" ${c_standard[@]+"${c_standard[@]}"} "${compile[@]}" ;;
+    m)   clang -x objective-c -fobjc-arc "${host_c[@]}" "${compile[@]}" ;;
+    cpp) clang++ "${host_cpp[@]}" "${compile[@]}" ;;
   esac || { echo "FAIL $src" >&2; return 1; }
+  rm -f "$dep" && mv -f "$o.tmp" "$o" && mv -f "$dep.tmp" "$dep"
 }
 host_pids=()
 wait_host_batch() {
@@ -78,8 +120,7 @@ for j in "${host_jobs[@]}"; do
 done
 wait_host_batch
 
-# 3. Link. The runtime entry first (its constructor runs before the game's static constructors). Poisoned data is not
-# used (0 stubs: port/probe/probe64.sh): an empty poison table.
+# 3. Link. The runtime entry's constructor must run before the game's static constructors.
 cat > "$obj/no_stubs.c" <<'EOC'
 #include "runtime/port_runtime.h"
 const port_poisoned_datum port_poison_table[1] = { { 0, 0, 0 } };
@@ -87,37 +128,45 @@ const __SIZE_TYPE__ port_poison_count = 0;
 EOC
 clang --target=$tgt -c "$obj/no_stubs.c" -I"$repo/port/sdk" -o "$obj/no_stubs.o"
 entry=$obj/rt/port_sdk_runtime_entry_macos.c.o
-{ echo "$entry"; ls "$obj"/game/*.o "$obj"/rt/*.o "$obj"/data/*.o "$obj"/gpu/*.o "$obj"/extra/*.o "$obj/no_stubs.o" | grep -vxF "$entry"; } > "$obj/objects.txt"
+response_arg() {
+  local arg=${1//\\/\\\\}
+  printf '"%s"\n' "${arg//\"/\\\"}"
+}
+{
+  response_arg "$entry"
+  while IFS= read -r o; do
+    if [ "$o" != "$entry" ]; then response_arg "$o"; fi
+  done < <(printf '%s\n' "${link_objects[@]}" "$obj/no_stubs.o" | sort)
+} > "$obj/objects.txt"
 frameworks=(-framework AppKit -framework Foundation -framework QuartzCore -framework Metal -framework CoreAudio -framework AudioToolbox
   -framework AVFoundation -framework CoreFoundation -framework GameController -framework CoreHaptics -framework IOKit
-  -framework Carbon -framework CoreGraphics -framework SystemConfiguration)
+  -framework Carbon -framework CoreGraphics -framework SystemConfiguration -framework Security)
 flags=(--target=$tgt -Wl,-pagezero_size,0x1000 -Wl,-no_pie -Wl,-no_deduplicate -Wl,-w -g)
-link() { clang "${flags[@]}" -o "$1" @"$obj/objects.txt" ${2:+"$2"} "${frameworks[@]}" -lc++ $(python3 "$here/stubs.py" --aliases | tr '\n' ' ') ${LINK_EXTRA:-} ; }
-mkdir -p "$out"
+flags+=(-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$here/Info.plist")
+link() { clang "${flags[@]}" -o "$1" @"$obj/objects.txt" "${frameworks[@]}" -lc++ ${LINK_EXTRA:-}; }
 lowering() {  # re-lower an object's retained IR with its weak list
   local o=$1 base weak
   base=${o%.o}; weak=$obj/weak/$(basename "$o").txt
-  python3 -I "$here/ir2macho.py" "$base.raw" "$base.ll" --weak "$weak" "$repo/port/sdk/runtime/ms_libc_linux64.map" "$here/game-renames.map" \
-    && clang --target=$tgt -c -x ir "$base.ll" -o "$o" && rm -f "$base.ll"
+  python3 -I "$here/ir2macho.py" "$base.raw" "$base.ll" --weak "$weak" "$repo/port/sdk/runtime/ms_libc_linux64.map" "$here/game-renames.txt" \
+    && clang --target=$tgt -c -x ir "$base.ll" -o "$o.tmp" && mv -f "$o.tmp" "$o" && rm -f "$base.ll"
 }
-extra_objects=()
 for attempt in 1 2 3 4 5; do
-  if link "$out/halo3" ${extra_objects[@]+"${extra_objects[@]}"} > "$obj/link.log" 2>&1; then
+  if link "$out/halo3.tmp" > "$obj/link.log" 2>&1; then
+    codesign --force --sign - --entitlements "$here/entitlements.plist" "$out/halo3.tmp"
+    mv -f "$out/halo3.tmp" "$out/halo3"
     echo "build.sh: $out/halo3"; exit 0
   fi
   progress=0
   if grep -q "^duplicate symbol" "$obj/link.log"; then
     # Duplicate definitions: the Linux link allows them (--allow-multiple-definition) and binds the first; make every
     # later one weak.
-    for o in $(python3 "$here/dups.py" "$obj/link.log" "$obj/weak"); do lowering "$o" && progress=1; done
-  fi
-  if grep -q '^  "' "$obj/link.log"; then
-    python3 "$here/stubs.py" "$obj/link.log" > "$obj/stubs.s"
-    clang --target=$tgt -c "$obj/stubs.s" -o "$obj/stubs.o"
-    echo "build.sh: $(grep -c '^  "' "$obj/link.log") undefined symbols stubbed"
-    extra_objects=("$obj/stubs.o"); progress=1
+    duplicates=$(python3 "$here/dups.py" "$obj/link.log" "$obj/weak" "$obj/objects.txt")
+    while IFS= read -r o && [ -n "$o" ]; do
+      lowering "$o" && progress=1
+    done <<<"$duplicates"
   fi
   [ $progress = 1 ] || break
 done
-grep -E "error|Undefined|duplicate|^  \"" "$obj/link.log" | head -40
+sed -n '1,80p' "$obj/link.log" >&2
+echo "build.sh: link failed (see $obj/link.log)" >&2
 exit 1

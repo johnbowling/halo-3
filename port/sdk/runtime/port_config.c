@@ -66,6 +66,12 @@ static const char *const k_bot_backfill_modes[] = { "normal", "delay", "off", 0 
 static const char *const k_kbm_presets[] = { "modern", "classic", 0 }; // port_kbm_preset's order
 static const char *const k_controller_aimings[] = { "original", "modern", 0 };
 
+#ifdef __APPLE__
+#define PORT_CONFIG_DEFAULT_WINDOW_MODE "windowed"
+#else
+#define PORT_CONFIG_DEFAULT_WINDOW_MODE "fullscreen"
+#endif
+
 typedef struct {
     int section;
     const char *key, *variable;
@@ -77,7 +83,7 @@ typedef struct {
 } config_setting;
 
 static const config_setting k_settings[PORT_SETTING_COUNT] = {
-    { k_section_display, "window_mode", "HALO3_WINDOW_MODE", k_kind_choice, 1, 0, 0, k_window_modes, "fullscreen",
+    { k_section_display, "window_mode", "HALO3_WINDOW_MODE", k_kind_choice, 1, 0, 0, k_window_modes, PORT_CONFIG_DEFAULT_WINDOW_MODE,
       "windowed, borderless (no frame, filling the screen's work area) or fullscreen" },
     { k_section_display, "resolution", "HALO3_RESOLUTION", k_kind_resolution, 1, 0, 0, 0, "native",
       "native (the game's own 1152x640, shown 16:9; res_scale applies) or the size the game renders at:\n"

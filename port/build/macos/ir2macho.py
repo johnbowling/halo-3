@@ -16,6 +16,20 @@ import sys
 COMDAT_DEF = re.compile(r'^\$(?:"[^"]*"|[^\s=]+)\s*=\s*comdat\s+\w+\s*$')
 SECTION = re.compile(r'section "([^",]*)"')
 COMDAT_REF = re.compile(r',?\s+comdat(?:\(\$(?:"[^"]*"|[^)\s]+)\))?(?=[,\s{]|$)')
+ASM_SYMBOL = r'(?:\\22[^"]+?\\22|[\w.$]+)'
+ASM_ALIAS = re.compile(r'^(module asm "(?:\\09)?\.(?:globl|set) )(' + ASM_SYMBOL + r')(?:, (' + ASM_SYMBOL + r'))?')
+
+
+def fix_asm_alias(line: str) -> str:
+    # LLVM adds the Mach-O underscore to IR symbols. File-scope assembly still carries their ELF spellings.
+    def macho_symbol(name):
+        return r'\22_' + name[3:] if name.startswith(r'\22') else '_' + name
+
+    def replace(match):
+        directive, name, target = match.groups()
+        return directive + macho_symbol(name) + (', ' + macho_symbol(target) if target else '')
+
+    return ASM_ALIAS.sub(replace, line)
 
 
 def fix_section(line: str) -> str:
@@ -108,6 +122,8 @@ def convert(text: str) -> str:
         line = win64(line)
         if 'section "' in line:
             line = fix_section(line)
+        if line.startswith('module asm '):
+            line = fix_asm_alias(line)
         out.append(line)
     return '\n'.join(out)
 

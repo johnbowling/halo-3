@@ -256,9 +256,6 @@ void vulkan_sampler_destroy(s_vulkan_backend *backend, VkSampler sampler);
 
 VkShaderModule vulkan_shader_module_create(s_vulkan_backend *backend, const uint32_t *code, size_t size_bytes);
 void vulkan_shader_module_destroy(s_vulkan_backend *backend, VkShaderModule module);
-/* The name of the module's OpEntryPoint for a stage (e_shader_pack_stage), a pointer into the code; NULL if the
- * module has none. */
-const char *vulkan_spirv_entry_point(const uint32_t *code, size_t size_bytes, uint32_t stage);
 /* The color output locations a fragment shader writes (bit L: Location L), for the attachments it leaves alone. */
 uint32_t vulkan_spirv_output_mask(const uint32_t *code, size_t size_bytes);
 /* A pack fragment shader with the specialization constants graphics pipelines set: its color outputs scaled by

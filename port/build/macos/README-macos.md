@@ -1,4 +1,7 @@
-# macOS port (x86_64, runs under Rosetta 2 on Apple silicon)
+# macOS port
+
+The game builds for x86_64 and requires macOS 14.4 or later. It runs natively on Intel Macs and uses Rosetta 2 on
+Apple silicon. The asset tools build for the host architecture.
 
 Status: builds, boots, plays audio (CoreAudio), opens a Cocoa window and renders: the main menu with its 3D background
 and the first campaign level (HUD, weapon, foliage, lighting) through the Vulkan renderer over MoltenVK, checked from
@@ -16,7 +19,8 @@ Linux and Windows drivers tolerate. Untested: gamepad rumble, voice chat, the on
    `odin build port/tools/xiso -out:/tmp/halo3-xiso -o:speed` and
    `/tmp/halo3-xiso extract --progress /path/to/Halo3.iso /path/to/halo3-disc`. Then run
    `port/build/macos/setup.sh /path/to/halo3-disc` (default.pe + the ABI 6 shader pack).
-3. `port/build/macos/build.sh` -> `build-pc/macos/halo3`.
+3. `port/build/macos/build.sh` -> `build-pc/macos/halo3`. Incremental builds track compiler dependencies and the
+   link fails on unresolved symbols. `CLEAN=1` rebuilds the game and keeps the installed libraries and tools.
 4. MoltenVK: the game is x86_64, so it needs an **x86_64** `libMoltenVK.dylib` in `build-pc/macos/lib/`
    (Homebrew's is arm64-only; the Intel bottle's copy works).
 5. On Apple silicon, install Rosetta if needed with `softwareupdate --install-rosetta`.
@@ -25,10 +29,14 @@ Linux and Windows drivers tolerate. Untested: gamepad rumble, voice chat, the on
 The build uses the original fonts by default. For optional HD text, add the FreeType include directory to `CPATH`
 when building and put an x86_64-compatible `libfreetype.6.dylib` in `build-pc/macos/lib/`.
 
+Halo 3 Online HTTPS uses the macOS trust store. Set `HALO3_TLS_CA_FILE` when connecting to a server that requires a
+custom CA certificate.
+
 ## Offline couch play
 
 Set `HALO3_LIVE_SERVER=''` and `HALO3_LAN=0` for offline play. Use the same `HALO3_DATA` path for setup and launch
-if you want saves, settings and generated shaders in a separate folder.
+to keep saves and generated shaders in a separate folder. Set `HALO3_CONFIG` to a path such as
+`"$HALO3_DATA/halo3.ini"` to keep settings there too.
 
 Connect both controllers before launch. In the local lobby, use the second controller to join and select a
 profile or guest. To add bots, open **Start Menu → Settings → Network → Custom Game Bots**, choose a count and
@@ -46,6 +54,13 @@ For ODST Disc 2 maps, build the extractor with
   duplicate definitions; clang lowers the result to Mach-O.
 - The process `main` runs the Cocoa loop; the game's `main` (`__real_main`) runs on its own thread (`entry_macos.c`).
 - Platform layers: `port/sdk/*/*_macos.{c,m}`.
+
+## Native Apple silicon
+
+The ARM64 compiler can preserve the game's Microsoft C++ ABI and 32-bit `long`. The current runtime still uses
+fixed Xbox memory windows below 4 GiB, where a standard arm64 macOS process cannot map memory. A native build needs
+relocated Xbox memory windows and pointer translation that preserves the 32-bit tag and cache formats. It also needs
+ARM64 implementations of the remaining x86-specific instructions and fiber context switching.
 
 ## Performance (Apple M3, 10-core GPU, Rosetta 2)
 Measured with `HALO3_FRAME_STATS=300` and `HALO3_GPU_PASS_TRACE=300`: the main menu holds the 30 FPS cap; the first
