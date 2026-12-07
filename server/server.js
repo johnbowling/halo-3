@@ -18,6 +18,8 @@
 //   API_HOST      address the API listens on (default 127.0.0.1: behind the HTTPS proxy)
 //   MONTHLY_MB    outgoing data allowed a calendar month (0 = no limit). Past it the relay stops carrying game
 //                 traffic (only players who cannot connect directly need that); everything else keeps working.
+//   RANKED_SKILL_MATCH_DELTA  minimum ranked maximum_skill_level_match_delta served in matchmaking_hopper_011.bin
+//                 (default 50; 0 keeps the file on disk untouched)
 //   LOG           1 = log every API request
 //   TLS_CERT, TLS_KEY  PEM files: serve the API over HTTPS itself (local testing; production uses Caddy)
 'use strict';
@@ -49,6 +51,11 @@ const PLAYER_TIMEOUT_MS = 60000; // the game heartbeats every 15 s
 const RELAY_REGISTRATION_MS = 20000; // the game re-registers every 5 s
 const TICKET_TTL_S = 3600;
 const MONTHLY_BYTES = +(process.env.MONTHLY_MB || 0) * 1024 * 1024;
+// Minimum ranked skill match delta served in matchmaking_hopper_011.bin (1-50; 0 keeps the file on disk untouched).
+// Retail 2007 hoppers cap ranked playlists at +-10, which strands high-skill players (35-50) in small PC pools and
+// causes ranked bot backfill to disband once a player's skill is >10 above the bots'.
+const RANKED_SKILL_MATCH_DELTA = process.env.RANKED_SKILL_MATCH_DELTA === undefined
+    ? 50 : Math.min(50, Math.max(0, Math.trunc(+process.env.RANKED_SKILL_MATCH_DELTA) || 0));
 
 function log(...args) { console.log(new Date().toISOString(), ...args); }
 
@@ -1155,8 +1162,48 @@ function routeSession(req, sid, action, body) {
     }
 }
 
+function propNum(map, id) {
+    const p = map.get(id);
+    if (!p)
+        return null;
+    const v = +p.value;
+    return Number.isFinite(v) ? v : null;
+}
+
+// Skill preference for matchmaking search ranking: never excludes a session (widening must always find open lobbies),
+// but puts lobbies inside the query's requested [min_skill, max_skill] first and prefers closer skill bands over
+// distant ones while keeping fuller lobbies ahead within the same band.
+function searchSkillRank(want, props) {
+    const qMin = propNum(want, '10000047'), qMax = propNum(want, '10000048');
+    const qAvgMin = propNum(want, '10000049'), qAvgMax = propNum(want, '1000004A');
+    const qMuMin = propNum(want, '5000004E'), qMuMax = propNum(want, '5000004F');
+    const sA = propNum(props, '1000002B'), sB = propNum(props, '1000002C');
+    const sAvg = propNum(props, '1000002D'), sMu = propNum(props, '5000002A');
+    let inRange = 1;
+    if (qMin !== null && qMax !== null) {
+        if (sA !== null && sB !== null) {
+            const lo = Math.min(sA, sB), hi = Math.max(sA, sB);
+            inRange = lo >= qMin && hi <= qMax ? 1 : 0;
+        } else if (sAvg !== null) {
+            inRange = sAvg >= qMin && sAvg <= qMax ? 1 : 0;
+        }
+    }
+    let dist = 0;
+    if (qAvgMin !== null && qAvgMax !== null && sAvg !== null) {
+        dist = Math.abs(sAvg - (qAvgMin + qAvgMax) / 2);
+    } else if (qMuMin !== null && qMuMax !== null && sMu !== null) {
+        dist = Math.abs(sMu - (qMuMin + qMuMax) / 2) * 8.3333;
+    } else if (qMin !== null && qMax !== null && (qMin > 1 || qMax < 50)) {
+        const ref = sAvg !== null ? sAvg : (sA !== null && sB !== null ? (sA + sB) / 2 : null);
+        if (ref !== null)
+            dist = ref < qMin ? qMin - ref : ref > qMax ? ref - qMax : Math.abs(ref - (qMin + qMax) / 2);
+    }
+    return [inRange, Math.floor(dist / 10), dist];
+}
+
 // Matchmaking search: same hopper and game type/mode, room for the searching party, a host that is online and
-// answering QoS probes. Fullest lobbies first, so players gather instead of spreading over many lobbies.
+// answering QoS probes. Closer-skill lobbies come first (in-range, then skill band), fuller lobbies first within a
+// band, and out-of-range lobbies are still returned after closer ones so high-skill players can always widen.
 function routeSearch(req, body) {
     const account = authAccount(req);
     const want = propsMap(body.properties);
@@ -1197,11 +1244,13 @@ function routeSearch(req, body) {
         // the hopper must match exactly: a session without one is not a matchmaking lobby for it
         if (want.has('10000015') && !s.properties.has('10000015'))
             ok = false;
-        if (ok)
-            results.push([sum.filledPublicSlots + sum.filledPrivateSlots, Math.random(), sum]);
+        if (ok) {
+            const [inRange, band, dist] = searchSkillRank(want, s.properties);
+            results.push([inRange, band, sum.filledPublicSlots + sum.filledPrivateSlots, dist, Math.random(), sum]);
+        }
     }
-    results.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
-    return [200, { sessions: results.slice(0, maxResults).map((r) => r[2]) }];
+    results.sort((a, b) => b[0] - a[0] || a[1] - b[1] || b[2] - a[2] || a[3] - b[3] || a[4] - b[4]);
+    return [200, { sessions: results.slice(0, maxResults).map((r) => r[5]) }];
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1950,6 +1999,184 @@ function routeGameResult(body, ip) {
 
 const TITLE_PREFIX = /^\/storage\/title\/tracked\/\d+\/[^/]+\/(.+)$/;
 const storageCache = new Map(); // relative path -> Buffer | null
+let hopperFilePatched = false;
+
+// Locate a BLF chunk (and check _eof auth) using the exact header rules of network_blf_find_chunk_in_file.
+function blfLocateChunk(buf, targetType, targetMajor) {
+    if (!buf || buf.length < 77)
+        return null;
+    const be = buf.readUInt16BE(12) === 0xfffe;
+    const le = !be && buf.readUInt16LE(12) === 0xfffe;
+    if (!be && !le)
+        return null;
+    const tagAt = (at) => {
+        const s = buf.subarray(at, at + 4).toString('latin1');
+        return le ? [...s].reverse().join('') : s;
+    };
+    const i32 = (at) => (le ? buf.readInt32LE(at) : buf.readInt32BE(at));
+    const i16 = (at) => (le ? buf.readInt16LE(at) : buf.readInt16BE(at));
+    const blfSize = i32(4);
+    if (tagAt(0) !== '_blf' || i16(8) !== 1 || blfSize < 48 || blfSize > buf.length)
+        return null;
+    let at = blfSize, found = null, eofAuth = -1;
+    while (at + 12 <= buf.length) {
+        const type = tagAt(at), size = i32(at + 4), major = i16(at + 8), minor = i16(at + 10);
+        if (size < 12 || at + size > buf.length || major < 0 || minor < 0)
+            return null;
+        if (type === targetType && major === targetMajor)
+            found = { payloadStart: at + 12, payloadEnd: at + size };
+        if (type === '_eof') {
+            if (size < 17)
+                return null;
+            eofAuth = buf[at + 16];
+            break;
+        }
+        at += size;
+    }
+    return found && eofAuth !== -1 ? { le, ...found, eofAuth } : null;
+}
+
+// Widen ranked hoppers' maximum_skill_level_match_delta[0..49] in matchmaking_hopper_011.bin ('mhcf' v11 bitstream,
+// exact layout of multiplayer_game_hopper_decode in tu/blamlibxbox/multiplayer_game_hopper.cpp). Only modifies the
+// copy if the whole table parses and passes every validation check, so a corrupt or unknown file stays untouched.
+function widenHopperSkillDelta(buf, targetDelta) {
+    const loc = blfLocateChunk(buf, 'mhcf', 11);
+    if (!loc || loc.eofAuth !== 0)
+        return { data: buf, changed: false };
+    const payload = buf.subarray(loc.payloadStart, loc.payloadEnd);
+    const totalBits = payload.length * 8;
+    let bitPos = 0, valid = true;
+    const readBits = (n) => {
+        if (!valid || n < 0 || n > 32 || bitPos + n > totalBits) { valid = false; return 0; }
+        let v = 0;
+        for (let i = 0; i < n; i++) {
+            const b = bitPos + i;
+            v = v * 2 + ((payload[b >> 3] >> (7 - (b & 7))) & 1);
+        }
+        bitPos += n;
+        return v;
+    };
+    const skipBits = (n) => {
+        if (!valid || n < 0 || bitPos + n > totalBits) { valid = false; return; }
+        bitPos += n;
+    };
+    const skipString = (maxLen) => {
+        for (let i = 0; i < maxLen; i++) {
+            if (readBits(8) === 0)
+                return;
+        }
+        valid = false;
+    };
+    const categoryCount = readBits(3);
+    valid = valid && categoryCount >= 0 && categoryCount <= 4;
+    for (let c = 0; valid && c < categoryCount; c++) {
+        skipBits(16 + 6);
+        skipString(32);
+    }
+    const hopperCount = readBits(6);
+    valid = valid && hopperCount >= 0 && hopperCount <= 32;
+    const patches = [];
+    for (let h = 0; valid && h < hopperCount; h++) {
+        skipString(32);
+        skipBits(160 + 16 + 16);
+        const hopperType = readBits(2);
+        valid = valid && hopperType >= 0 && hopperType < 4;
+        const isFfa = hopperType === 0 || hopperType === 1;
+        const isRanked = hopperType === 1 || hopperType === 3;
+        skipBits(6 + 5 + 16 + 64 + 64 + 32 + 17 + 17 + 17 + 17 + 4 + 4);
+        const accessBit = readBits(4) - 1;
+        const accountAccess = readBits(2);
+        valid = valid && (accessBit === -1 || (accessBit >= 0 && accessBit < 8));
+        valid = valid && accountAccess >= 0 && accountAccess < 3;
+        skipBits(9);
+        const rStats = readBits(2), rLang = readBits(2), rCountry = readBits(2);
+        skipBits(1 + 4);
+        valid = valid && rStats < 4 && rLang < 4 && rCountry < 4;
+        const statsW = readBits(2), langF = readBits(2), countryF = readBits(2), gzF = readBits(2);
+        valid = valid && statsW < 3 && langF < 3 && countryF < 3 && gzF < 3;
+        const quitterPct = readBits(7);
+        skipBits(4);
+        valid = valid && quitterPct < 101;
+        const rematchTimer = readBits(10), rematchGroup = readBits(2);
+        valid = valid && rematchTimer < 1001 && rematchGroup < 3;
+        skipBits(7 + 4 + 4 + 4 + 10 + 10 + 10);
+        for (let i = 0; valid && i < 16; i++)
+            valid = valid && readBits(7) < 101;
+        skipBits(2 + 2 + 49 * 32);
+        for (let d = 0; valid && d < 50; d++) {
+            const atBit = bitPos;
+            const cur = readBits(6);
+            if (isRanked && cur < targetDelta)
+                patches.push(atBit);
+        }
+        skipBits(32 + 32 + 32 + 1);
+        for (let w = 0; valid && w < 16; w++)
+            valid = valid && readBits(7) < 101;
+        if (isFfa) {
+            const minP = readBits(4) + 1, maxP = readBits(4) + 1;
+            valid = valid && minP >= 2 && minP <= 16 && maxP >= 2 && maxP <= 16;
+        } else if (isRanked) {
+            const teams = readBits(3) + 1, minT = readBits(3) + 1, maxT = readBits(3) + 1;
+            skipBits(3);
+            const bigThresh = readBits(4) + 1, bigImbal = readBits(3);
+            skipBits(1);
+            valid = valid && teams >= 2 && teams <= 8 && minT >= 1 && minT <= 8 && maxT >= 1 && minT <= maxT &&
+                teams * maxT <= 16 && bigThresh >= 1 && bigThresh <= 16 && bigImbal <= 6;
+        } else {
+            const teams = readBits(3) + 1, minT = readBits(3) + 1, maxT = readBits(3) + 1;
+            skipBits(2);
+            valid = valid && teams >= 2 && teams <= 8 && minT >= 1 && minT <= 8 && maxT >= 1 && minT <= maxT &&
+                teams * maxT <= 16;
+        }
+    }
+    if (!valid || !patches.length)
+        return { data: buf, changed: false };
+    const out = Buffer.from(buf);
+    const outPayload = out.subarray(loc.payloadStart, loc.payloadEnd);
+    for (const atBit of patches) {
+        for (let i = 0; i < 6; i++) {
+            const b = atBit + i, bit = (targetDelta >> (5 - i)) & 1;
+            const mask = 1 << (7 - (b & 7));
+            outPayload[b >> 3] = bit ? (outPayload[b >> 3] | mask) : (outPayload[b >> 3] & ~mask);
+        }
+    }
+    return { data: out, changed: true };
+}
+
+// When matchmaking_hopper_011.bin is patched in memory, remove its entry from manifest_001.bin ('onfm' v1) so clients
+// do not reject the widened file against the old salted SHA-1 hash; untracked files are still cached normally.
+function stripManifestEntry(buf, suffix) {
+    const loc = blfLocateChunk(buf, 'onfm', 1);
+    if (!loc || loc.eofAuth !== 0)
+        return buf;
+    const payloadLen = loc.payloadEnd - loc.payloadStart;
+    if (payloadLen < 4)
+        return buf;
+    const count = loc.le ? buf.readInt32LE(loc.payloadStart) : buf.readInt32BE(loc.payloadStart);
+    if (count <= 0 || count > 512 || 4 + count * 100 > payloadLen)
+        return buf;
+    const lowerSuffix = suffix.toLowerCase();
+    const kept = [];
+    for (let i = 0; i < count; i++) {
+        const start = loc.payloadStart + 4 + i * 100;
+        const raw = buf.subarray(start, start + 80);
+        const nul = raw.indexOf(0);
+        const p = raw.subarray(0, nul >= 0 ? nul : 80).toString('latin1').toLowerCase();
+        if (!p.endsWith(lowerSuffix))
+            kept.push(buf.subarray(start, start + 100));
+    }
+    if (kept.length === count)
+        return buf;
+    const out = Buffer.from(buf);
+    if (loc.le)
+        out.writeInt32LE(kept.length, loc.payloadStart);
+    else
+        out.writeInt32BE(kept.length, loc.payloadStart);
+    for (let i = 0; i < kept.length; i++)
+        kept[i].copy(out, loc.payloadStart + 4 + i * 100);
+    out.fill(0, loc.payloadStart + 4 + kept.length * 100, loc.payloadStart + 4 + count * 100);
+    return out;
+}
 
 function storageFile(rel) {
     if (storageCache.has(rel))
@@ -1959,6 +2186,20 @@ function storageFile(rel) {
         try {
             data = fs.readFileSync(path.join(STORAGE_DIR, 'default_hoppers', ...rel.split('/')));
         } catch { /* 404 */ }
+    }
+    if (data && RANKED_SKILL_MATCH_DELTA > 0) {
+        const lowerRel = rel.toLowerCase();
+        if (lowerRel === 'matchmaking_hopper_011.bin') {
+            const patched = widenHopperSkillDelta(data, RANKED_SKILL_MATCH_DELTA);
+            data = patched.data;
+            hopperFilePatched = patched.changed;
+            if (patched.changed)
+                log('title storage: widened ranked skill match delta in', rel, 'to', RANKED_SKILL_MATCH_DELTA);
+        } else if (lowerRel === 'manifest_001.bin') {
+            storageFile('matchmaking_hopper_011.bin');
+            if (hopperFilePatched)
+                data = stripManifestEntry(data, 'matchmaking_hopper_011.bin');
+        }
     }
     storageCache.set(rel, data);
     return data;
