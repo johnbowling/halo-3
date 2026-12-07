@@ -65,6 +65,7 @@ enum port_setting {
     PORT_SETTING_COOP_4P,       // [network] coop_4p        HALO3_COOP_4P        1 | 0                            (live)
     PORT_SETTING_BOT_BACKFILL,  // [network] bot_backfill   HALO3_BOT_BACKFILL   normal | delay | off             (live)
     PORT_SETTING_CUSTOM_BOTS,   // [network] custom_bots    HALO3_CUSTOM_BOTS    0..15                            (live)
+    PORT_SETTING_BOT_TELEMETRY, // [network] bot_telemetry  HALO3_BOT_TELEMETRY  off | summary | full             (live)
     PORT_SETTING_UPNP,          // [network] upnp           HALO3_UPNP           1 | 0                            (live)
     PORT_SETTING_MAPS_DIR,      // [paths]   maps_dir       HALO3_DISC           the maps' folder, or the game folder
     PORT_SETTING_SHADERS_PACK,  // [paths]   shaders_pack   HALO3_SHADER_PACK    the shader pack file
@@ -166,6 +167,7 @@ PORT_MS_ABI float port_config_voice_chat_gain(void);
 PORT_MS_ABI const char *port_config_release_version(void);
 PORT_MS_ABI int port_config_bot_backfill(void); // 0 normal, 1 delay 45s, 2 off (humans only)
 PORT_MS_ABI int port_config_custom_bots(void); // 0..15 bots in Custom Games lobbies
+PORT_MS_ABI int port_config_bot_telemetry(void); // 0 off (default), 1 summary, 2 full recording
 PORT_MS_ABI int port_config_upnp(void);        // 1: forward the Live UDP port on the router (UPnP / NAT-PMP), 0 off
 // [audio] microphone: "off", "default", or a host capture device ID (live). Returns its length.
 PORT_MS_ABI unsigned int port_config_mic_device(char *out, unsigned int capacity);

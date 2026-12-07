@@ -18,6 +18,8 @@
 //   API_HOST      address the API listens on (default 127.0.0.1: behind the HTTPS proxy)
 //   MONTHLY_MB    outgoing data allowed a calendar month (0 = no limit). Past it the relay stops carrying game
 //                 traffic (only players who cannot connect directly need that); everything else keeps working.
+//   RANKED_SKILL_MATCH_DELTA  minimum ranked maximum_skill_level_match_delta served in matchmaking_hopper_011.bin
+//                 (default 50; 0 keeps the file on disk untouched)
 //   LOG           1 = log every API request
 //   TLS_CERT, TLS_KEY  PEM files: serve the API over HTTPS itself (local testing; production uses Caddy)
 'use strict';
@@ -49,6 +51,19 @@ const PLAYER_TIMEOUT_MS = 60000; // the game heartbeats every 15 s
 const RELAY_REGISTRATION_MS = 20000; // the game re-registers every 5 s
 const TICKET_TTL_S = 3600;
 const MONTHLY_BYTES = +(process.env.MONTHLY_MB || 0) * 1024 * 1024;
+const BOT_DATA_MAX_BYTES = process.env.BOT_DATA_MAX_BYTES !== undefined
+    ? Math.max(4096, +process.env.BOT_DATA_MAX_BYTES)
+    : Math.max(0, +(process.env.BOT_DATA_MAX_MB || 2048)) * 1024 * 1024;
+const BOT_TELEMETRY_MIN_INTERVAL_MS = process.env.BOT_TELEMETRY_MIN_INTERVAL_MS !== undefined
+    ? Math.max(0, +process.env.BOT_TELEMETRY_MIN_INTERVAL_MS)
+    : 60000;
+const BOT_RECORDING_MAX_BYTES = 1572864; // 1.5 MB compressed cap per match upload
+const BOT_RECORDING_MAX_RAW_BYTES = 8 * 1024 * 1024; // 8 MB uncompressed safety cap (zip-bomb guard)
+// Minimum ranked skill match delta served in matchmaking_hopper_011.bin (1-50; 0 keeps the file on disk untouched).
+// Retail 2007 hoppers cap ranked playlists at +-10, which strands high-skill players (35-50) in small PC pools and
+// causes ranked bot backfill to disband once a player's skill is >10 above the bots'.
+const RANKED_SKILL_MATCH_DELTA = process.env.RANKED_SKILL_MATCH_DELTA === undefined
+    ? 50 : Math.min(50, Math.max(0, Math.trunc(+process.env.RANKED_SKILL_MATCH_DELTA) || 0));
 
 function log(...args) { console.log(new Date().toISOString(), ...args); }
 
@@ -1155,8 +1170,48 @@ function routeSession(req, sid, action, body) {
     }
 }
 
+function propNum(map, id) {
+    const p = map.get(id);
+    if (!p)
+        return null;
+    const v = +p.value;
+    return Number.isFinite(v) ? v : null;
+}
+
+// Skill preference for matchmaking search ranking: never excludes a session (widening must always find open lobbies),
+// but puts lobbies inside the query's requested [min_skill, max_skill] first and prefers closer skill bands over
+// distant ones while keeping fuller lobbies ahead within the same band.
+function searchSkillRank(want, props) {
+    const qMin = propNum(want, '10000047'), qMax = propNum(want, '10000048');
+    const qAvgMin = propNum(want, '10000049'), qAvgMax = propNum(want, '1000004A');
+    const qMuMin = propNum(want, '5000004E'), qMuMax = propNum(want, '5000004F');
+    const sA = propNum(props, '1000002B'), sB = propNum(props, '1000002C');
+    const sAvg = propNum(props, '1000002D'), sMu = propNum(props, '5000002A');
+    let inRange = 1;
+    if (qMin !== null && qMax !== null) {
+        if (sA !== null && sB !== null) {
+            const lo = Math.min(sA, sB), hi = Math.max(sA, sB);
+            inRange = lo >= qMin && hi <= qMax ? 1 : 0;
+        } else if (sAvg !== null) {
+            inRange = sAvg >= qMin && sAvg <= qMax ? 1 : 0;
+        }
+    }
+    let dist = 0;
+    if (qAvgMin !== null && qAvgMax !== null && sAvg !== null) {
+        dist = Math.abs(sAvg - (qAvgMin + qAvgMax) / 2);
+    } else if (qMuMin !== null && qMuMax !== null && sMu !== null) {
+        dist = Math.abs(sMu - (qMuMin + qMuMax) / 2) * 8.3333;
+    } else if (qMin !== null && qMax !== null && (qMin > 1 || qMax < 50)) {
+        const ref = sAvg !== null ? sAvg : (sA !== null && sB !== null ? (sA + sB) / 2 : null);
+        if (ref !== null)
+            dist = ref < qMin ? qMin - ref : ref > qMax ? ref - qMax : Math.abs(ref - (qMin + qMax) / 2);
+    }
+    return [inRange, Math.floor(dist / 10), dist];
+}
+
 // Matchmaking search: same hopper and game type/mode, room for the searching party, a host that is online and
-// answering QoS probes. Fullest lobbies first, so players gather instead of spreading over many lobbies.
+// answering QoS probes. Closer-skill lobbies come first (in-range, then skill band), fuller lobbies first within a
+// band, and out-of-range lobbies are still returned after closer ones so high-skill players can always widen.
 function routeSearch(req, body) {
     const account = authAccount(req);
     const want = propsMap(body.properties);
@@ -1197,11 +1252,13 @@ function routeSearch(req, body) {
         // the hopper must match exactly: a session without one is not a matchmaking lobby for it
         if (want.has('10000015') && !s.properties.has('10000015'))
             ok = false;
-        if (ok)
-            results.push([sum.filledPublicSlots + sum.filledPrivateSlots, Math.random(), sum]);
+        if (ok) {
+            const [inRange, band, dist] = searchSkillRank(want, s.properties);
+            results.push([inRange, band, sum.filledPublicSlots + sum.filledPrivateSlots, dist, Math.random(), sum]);
+        }
     }
-    results.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
-    return [200, { sessions: results.slice(0, maxResults).map((r) => r[2]) }];
+    results.sort((a, b) => b[0] - a[0] || a[1] - b[1] || b[2] - a[2] || a[3] - b[3] || a[4] - b[4]);
+    return [200, { sessions: results.slice(0, maxResults).map((r) => r[5]) }];
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1453,6 +1510,277 @@ function careerRecord(c) {
     };
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// opt-in community bot telemetry (Tier 1 summaries + Tier 2 gzipped BREC recordings)
+
+const BOT_TELEMETRY_DIR = path.join(DATA_DIR, 'bot_telemetry');
+const BOT_SUMMARIES_DIR = path.join(BOT_TELEMETRY_DIR, 'summaries');
+const BOT_RECORDINGS_DIR = path.join(BOT_TELEMETRY_DIR, 'recordings');
+const botTelemetryLast = new Map(); // xuid -> timestamp ms
+const botRecordingLast = new Map(); // xuid -> timestamp ms
+
+function botPlayerHash(xuid) {
+    return crypto.createHmac('sha256', ticketKey).update('bot-telemetry:' + xuid).digest('hex').slice(0, 16);
+}
+
+// Authoritative server-side TrueSkill stamp derived strictly from stored server stats (never client-supplied).
+function botTrueSkillStamp(xuid) {
+    const views = stats.get(xuid) || {};
+    const g = views[1] || {};
+    const highestSkill = Math.max(0, Math.min(50, statNumber(g[7])));
+    const exp = statNumber(g[4]);
+    const rankedGames = statNumber(g[10]);
+    const socialGames = statNumber(g[13]);
+    let bestMu = null, bestSigma = null, bestScore = -Infinity, ratedPlaylists = 0;
+    for (const [vidStr, cols] of Object.entries(views)) {
+        const vid = Number(vidStr);
+        const hi = vid >>> 16;
+        if ((hi !== 0xFFFF && hi !== 0xFFFE) || !cols)
+            continue;
+        const mu = cols[MU_COLUMN], sigma = cols[SIGMA_COLUMN];
+        if (typeof mu !== 'number' || typeof sigma !== 'number' || !Number.isFinite(mu) || !Number.isFinite(sigma))
+            continue;
+        ratedPlaylists++;
+        const score = mu - 2 * sigma + (hi === 0xFFFF ? 0.001 : 0);
+        if (score > bestScore) {
+            bestScore = score;
+            bestMu = Math.round(mu * 1000) / 1000;
+            bestSigma = Math.round(sigma * 1000) / 1000;
+        }
+    }
+    const estimatedSkill = bestMu !== null ? Math.max(1, Math.min(50, Math.round(8.33 * (bestMu - 2 * bestSigma)))) : 0;
+    const effectiveSkill = Math.max(highestSkill, estimatedSkill);
+    let skillBand = 'unranked';
+    if (effectiveSkill >= 45)
+        skillBand = '45-50';
+    else if (effectiveSkill >= 35)
+        skillBand = '35-44';
+    else if (effectiveSkill >= 25)
+        skillBand = '25-34';
+    else if (effectiveSkill >= 15)
+        skillBand = '15-24';
+    else if (effectiveSkill >= 1)
+        skillBand = '1-14';
+    return { highestSkill, effectiveSkill, skillBand, bestMu, bestSigma, ratedPlaylists, rankedGames, socialGames, exp };
+}
+
+function ensureBotTelemetryDirs() {
+    fs.mkdirSync(BOT_SUMMARIES_DIR, { recursive: true });
+    fs.mkdirSync(BOT_RECORDINGS_DIR, { recursive: true });
+}
+
+function pruneBotDataBudget() {
+    if (BOT_DATA_MAX_BYTES <= 0)
+        return;
+    let total = 0;
+    const summaryFiles = [];
+    try {
+        for (const name of fs.readdirSync(BOT_SUMMARIES_DIR)) {
+            const p = path.join(BOT_SUMMARIES_DIR, name);
+            const st = fs.statSync(p);
+            if (st.isFile()) {
+                total += st.size;
+                summaryFiles.push({ path: p, size: st.size, mtimeMs: st.mtimeMs });
+            }
+        }
+    } catch { /* directory may not exist yet */ }
+
+    const recItems = [];
+    const mapCounts = new Map();
+    try {
+        for (const name of fs.readdirSync(BOT_RECORDINGS_DIR)) {
+            if (!name.endsWith('.rec.gz'))
+                continue;
+            const recPath = path.join(BOT_RECORDINGS_DIR, name);
+            const metaPath = recPath.slice(0, -7) + '.meta.json';
+            let recSt;
+            try { recSt = fs.statSync(recPath); } catch { continue; }
+            let metaSize = 0, meta = null;
+            try {
+                const mSt = fs.statSync(metaPath);
+                metaSize = mSt.size;
+                meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+            } catch { /* sidecar missing or corrupt */ }
+            const bytes = recSt.size + metaSize;
+            total += bytes;
+            const mapId = meta && Number.isInteger(meta.mapId) ? meta.mapId : -1;
+            mapCounts.set(mapId, (mapCounts.get(mapId) || 0) + 1);
+            recItems.push({
+                recPath, metaPath, bytes, mtimeMs: recSt.mtimeMs, mapId,
+                effectiveSkill: meta && meta.trueskill ? (+meta.trueskill.effectiveSkill || 0) : 0,
+                engine: meta && Number.isInteger(meta.engine) ? meta.engine : 2,
+            });
+        }
+    } catch { /* directory may not exist yet */ }
+
+    if (total <= BOT_DATA_MAX_BYTES)
+        return;
+
+    // Priority retention: protect high-TrueSkill players, objective modes (non-Slayer), and underrepresented maps.
+    for (const item of recItems) {
+        const rareMap = (mapCounts.get(item.mapId) || 0) <= 3 ? 30 : 0;
+        const objective = item.engine !== 2 ? 40 : 0; // engine 2 == Slayer
+        item.priority = item.effectiveSkill * 4 + objective + rareMap;
+    }
+    recItems.sort((a, b) => a.priority - b.priority || a.mtimeMs - b.mtimeMs);
+
+    for (const item of recItems) {
+        if (total <= BOT_DATA_MAX_BYTES)
+            break;
+        try { fs.unlinkSync(item.recPath); } catch { /* ignore */ }
+        try { fs.unlinkSync(item.metaPath); } catch { /* ignore */ }
+        total -= item.bytes;
+        const prev = mapCounts.get(item.mapId) || 1;
+        mapCounts.set(item.mapId, Math.max(0, prev - 1));
+    }
+
+    if (total > BOT_DATA_MAX_BYTES) {
+        summaryFiles.sort((a, b) => a.mtimeMs - b.mtimeMs);
+        for (const sf of summaryFiles) {
+            if (total <= BOT_DATA_MAX_BYTES)
+                break;
+            try { fs.unlinkSync(sf.path); } catch { /* ignore */ }
+            total -= sf.size;
+        }
+    }
+}
+
+function clampArray(v, maxLen) {
+    return Array.isArray(v) ? v.slice(0, maxLen) : [];
+}
+
+function routeBotTelemetry(req, body) {
+    const account = authAccount(req);
+    const now = Date.now();
+    const last = botTelemetryLast.get(account.xuid) || 0;
+    if (BOT_TELEMETRY_MIN_INTERVAL_MS > 0 && now - last < BOT_TELEMETRY_MIN_INTERVAL_MS)
+        throw new HttpError(429, 'rate_limited', 'Telemetry upload rate limited.');
+    if (!body || body.version !== 1)
+        throw new HttpError(400, 'invalid', 'Expected telemetry version 1.');
+    const mapId = Math.trunc(Number(body.mapId));
+    const engine = Math.trunc(Number(body.engine));
+    const durationSec = Math.trunc(Number(body.durationSec));
+    if (!Number.isInteger(mapId) || mapId < 0 || mapId > 1000000)
+        throw new HttpError(400, 'invalid', 'Invalid mapId.');
+    if (!Number.isInteger(engine) || engine < 0 || engine > 32)
+        throw new HttpError(400, 'invalid', 'Invalid engine.');
+    if (!Number.isInteger(durationSec) || durationSec < 60 || durationSec > 14400)
+        throw new HttpError(400, 'invalid', 'Match duration out of range (60..14400 s).');
+    const layoutHash = typeof body.layoutHash === 'string'
+        ? body.layoutHash.slice(0, 16)
+        : (Number.isFinite(Number(body.layoutHash)) ? Math.trunc(Number(body.layoutHash)) >>> 0 : 0);
+
+    const stamp = botTrueSkillStamp(account.xuid);
+    const playerHash = botPlayerHash(account.xuid);
+    const hs = body.hotspots && typeof body.hotspots === 'object' ? body.hotspots : {};
+    const record = {
+        version: 1,
+        receivedAt: new Date(now).toISOString(),
+        playerHash,
+        client: clientOf(req),
+        trueskill: stamp,
+        mapId,
+        layoutHash,
+        engine,
+        durationSec,
+        teamGame: !!body.teamGame,
+        authority: !!body.authority,
+        players: Math.max(0, Math.min(16, Math.trunc(Number(body.players) || 0))),
+        humans: Math.max(0, Math.min(16, Math.trunc(Number(body.humans) || 0))),
+        bots: Math.max(0, Math.min(16, Math.trunc(Number(body.bots) || 0))),
+        combat: body.combat && typeof body.combat === 'object' ? body.combat : {},
+        topNodes: clampArray(body.topNodes, 128),
+        usedLinks: clampArray(body.usedLinks, 256),
+        hotspots: {
+            falls: clampArray(hs.falls, 64),
+            stuck: clampArray(hs.stuck, 64),
+            flips: clampArray(hs.flips, 32),
+            doubts: clampArray(hs.doubts, 64),
+        },
+    };
+    const line = JSON.stringify(record) + '\n';
+    if (Buffer.byteLength(line) > 65536)
+        throw new HttpError(413, 'payload_too_large', 'Telemetry summary too large.');
+
+    ensureBotTelemetryDirs();
+    fs.appendFileSync(path.join(BOT_SUMMARIES_DIR, `m${mapId}_e${engine}.ndjson`), line, 'utf8');
+    botTelemetryLast.set(account.xuid, now);
+    pruneBotDataBudget();
+    return [200, { ok: true, skillBand: stamp.skillBand }];
+}
+
+function routeBotRecording(req, rawBuf) {
+    const account = authAccount(req);
+    const now = Date.now();
+    const last = botRecordingLast.get(account.xuid) || 0;
+    if (BOT_TELEMETRY_MIN_INTERVAL_MS > 0 && now - last < BOT_TELEMETRY_MIN_INTERVAL_MS)
+        throw new HttpError(429, 'rate_limited', 'Recording upload rate limited.');
+    if (!Buffer.isBuffer(rawBuf) || rawBuf.length < 44)
+        throw new HttpError(400, 'invalid', 'Recording payload too small.');
+    if (rawBuf.length > BOT_RECORDING_MAX_BYTES)
+        throw new HttpError(413, 'payload_too_large', 'Recording exceeds 1.5 MB limit.');
+
+    const enc = String(req.headers['content-encoding'] || '').trim().toLowerCase();
+    let raw, gzBuf;
+    if (enc === 'gzip') {
+        try {
+            raw = zlib.gunzipSync(rawBuf, { maxOutputLength: BOT_RECORDING_MAX_RAW_BYTES });
+        } catch {
+            throw new HttpError(400, 'invalid', 'Invalid or oversized gzip stream.');
+        }
+        gzBuf = rawBuf;
+    } else if (!enc || enc === 'identity') {
+        raw = rawBuf;
+        gzBuf = zlib.gzipSync(rawBuf);
+    } else {
+        throw new HttpError(415, 'unsupported_encoding', 'Only gzip or raw BREC recordings are accepted.');
+    }
+
+    if (raw.length < 44 || raw.readUInt32LE(0) !== 0x43455242)
+        throw new HttpError(400, 'invalid', 'Missing BREC magic header.');
+    const version = raw.readUInt16LE(4);
+    const headerSize = raw.readUInt16LE(6);
+    if (version !== 1 || headerSize < 44 || headerSize > raw.length)
+        throw new HttpError(400, 'invalid', 'Unsupported BREC version or header.');
+    const mapId = raw.readInt32LE(8);
+    const layoutHash = raw.readUInt32LE(12);
+    const engine = raw.readInt32LE(16);
+    const started = raw.readInt32LE(20);
+    const teamGame = raw.readUInt8(26) !== 0;
+    const authority = raw.readUInt8(27) !== 0;
+    if (mapId < 0 || mapId > 1000000 || engine < 0 || engine > 32)
+        throw new HttpError(400, 'invalid', 'Invalid BREC map or engine.');
+
+    const durationHeader = Math.trunc(Number(req.headers['x-bot-duration'] || 0));
+    const durationSec = Number.isFinite(durationHeader) ? Math.max(0, Math.min(14400, durationHeader)) : 0;
+    const stamp = botTrueSkillStamp(account.xuid);
+    const playerHash = botPlayerHash(account.xuid);
+    const tag = `${now}_${playerHash}_m${mapId}_e${engine}_${crypto.randomBytes(3).toString('hex')}`;
+    const meta = {
+        version: 1,
+        receivedAt: new Date(now).toISOString(),
+        playerHash,
+        client: clientOf(req),
+        trueskill: stamp,
+        mapId,
+        layoutHash,
+        engine,
+        started,
+        teamGame,
+        authority,
+        durationSec,
+        compressedBytes: gzBuf.length,
+        uncompressedBytes: raw.length,
+    };
+
+    ensureBotTelemetryDirs();
+    fs.writeFileSync(path.join(BOT_RECORDINGS_DIR, tag + '.rec.gz'), gzBuf);
+    fs.writeFileSync(path.join(BOT_RECORDINGS_DIR, tag + '.meta.json'), JSON.stringify(meta), 'utf8');
+    botRecordingLast.set(account.xuid, now);
+    pruneBotDataBudget();
+    return [200, { ok: true, bytes: gzBuf.length, skillBand: stamp.skillBand }];
+}
+
 // POST /xlive/v1/achievements {"achievements":[{"id":<n>,"earned":<unix seconds>},...]}: the signed-in player's
 // earned achievements, all of them each time. Ids are the game's (1..255); a time that can't be right (before 2007 or
 // in the future) becomes now. One earned already keeps its earliest time.
@@ -1578,6 +1906,8 @@ async function handleApi(req, res, raw) {
         return routeRelayTicket(req);
     if (m === 'POST' && p === '/xlive/v1/achievements')
         return routeAchievements(req, body);
+    if (m === 'POST' && p === '/xlive/v1/bots/telemetry')
+        return routeBotTelemetry(req, body);
     if (m === 'POST' && p === '/xlive/v1/players/ports') {
         // cross-play: which game each player of a lobby plays with ("halo3online", "other"; "unknown" for an
         // xuid with no account here, such as a bot), so a Halo 3 Online host adds no bots for another port's player
@@ -1638,20 +1968,32 @@ async function handleApi(req, res, raw) {
 }
 
 const apiHandler = (req, res) => {
+    const path0 = String(req.url || '').split('?')[0];
+    const isBotRecording = req.method === 'POST' && path0 === '/xlive/v1/bots/recordings';
+    const maxBytes = isBotRecording ? BOT_RECORDING_MAX_BYTES : 65536;
     const chunks = [];
     let size = 0;
+    let tooLarge = false;
     req.on('data', (c) => {
         size += c.length;
-        if (size > 65536)
-            req.destroy();
-        else
+        if (size > maxBytes) {
+            tooLarge = true;
+            if (!isBotRecording || size > maxBytes * 2)
+                req.destroy();
+        } else if (!tooLarge) {
             chunks.push(c);
+        }
     });
     req.on('end', async () => {
         req.clientIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
         let status, body;
         try {
-            [status, body] = await handleApi(req, res, Buffer.concat(chunks).toString('utf8'));
+            if (tooLarge)
+                throw new HttpError(413, 'payload_too_large', 'Request body exceeds limit.');
+            if (isBotRecording)
+                [status, body] = routeBotRecording(req, Buffer.concat(chunks));
+            else
+                [status, body] = await handleApi(req, res, Buffer.concat(chunks).toString('utf8'));
         } catch (e) {
             if (e instanceof HttpError) {
                 status = e.status;
@@ -1664,7 +2006,6 @@ const apiHandler = (req, res) => {
         }
         const text = JSON.stringify(body);
         const headers = { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) };
-        const path0 = String(req.url || '').split('?')[0];
         if (path0 === '/status' || path0.startsWith('/web/')) {
             // public, read-only numbers the website (halo3online.net) reads from the visitor's browser
             headers['Access-Control-Allow-Origin'] = '*';
@@ -1950,6 +2291,184 @@ function routeGameResult(body, ip) {
 
 const TITLE_PREFIX = /^\/storage\/title\/tracked\/\d+\/[^/]+\/(.+)$/;
 const storageCache = new Map(); // relative path -> Buffer | null
+let hopperFilePatched = false;
+
+// Locate a BLF chunk (and check _eof auth) using the exact header rules of network_blf_find_chunk_in_file.
+function blfLocateChunk(buf, targetType, targetMajor) {
+    if (!buf || buf.length < 77)
+        return null;
+    const be = buf.readUInt16BE(12) === 0xfffe;
+    const le = !be && buf.readUInt16LE(12) === 0xfffe;
+    if (!be && !le)
+        return null;
+    const tagAt = (at) => {
+        const s = buf.subarray(at, at + 4).toString('latin1');
+        return le ? [...s].reverse().join('') : s;
+    };
+    const i32 = (at) => (le ? buf.readInt32LE(at) : buf.readInt32BE(at));
+    const i16 = (at) => (le ? buf.readInt16LE(at) : buf.readInt16BE(at));
+    const blfSize = i32(4);
+    if (tagAt(0) !== '_blf' || i16(8) !== 1 || blfSize < 48 || blfSize > buf.length)
+        return null;
+    let at = blfSize, found = null, eofAuth = -1;
+    while (at + 12 <= buf.length) {
+        const type = tagAt(at), size = i32(at + 4), major = i16(at + 8), minor = i16(at + 10);
+        if (size < 12 || at + size > buf.length || major < 0 || minor < 0)
+            return null;
+        if (type === targetType && major === targetMajor)
+            found = { payloadStart: at + 12, payloadEnd: at + size };
+        if (type === '_eof') {
+            if (size < 17)
+                return null;
+            eofAuth = buf[at + 16];
+            break;
+        }
+        at += size;
+    }
+    return found && eofAuth !== -1 ? { le, ...found, eofAuth } : null;
+}
+
+// Widen ranked hoppers' maximum_skill_level_match_delta[0..49] in matchmaking_hopper_011.bin ('mhcf' v11 bitstream,
+// exact layout of multiplayer_game_hopper_decode in tu/blamlibxbox/multiplayer_game_hopper.cpp). Only modifies the
+// copy if the whole table parses and passes every validation check, so a corrupt or unknown file stays untouched.
+function widenHopperSkillDelta(buf, targetDelta) {
+    const loc = blfLocateChunk(buf, 'mhcf', 11);
+    if (!loc || loc.eofAuth !== 0)
+        return { data: buf, changed: false };
+    const payload = buf.subarray(loc.payloadStart, loc.payloadEnd);
+    const totalBits = payload.length * 8;
+    let bitPos = 0, valid = true;
+    const readBits = (n) => {
+        if (!valid || n < 0 || n > 32 || bitPos + n > totalBits) { valid = false; return 0; }
+        let v = 0;
+        for (let i = 0; i < n; i++) {
+            const b = bitPos + i;
+            v = v * 2 + ((payload[b >> 3] >> (7 - (b & 7))) & 1);
+        }
+        bitPos += n;
+        return v;
+    };
+    const skipBits = (n) => {
+        if (!valid || n < 0 || bitPos + n > totalBits) { valid = false; return; }
+        bitPos += n;
+    };
+    const skipString = (maxLen) => {
+        for (let i = 0; i < maxLen; i++) {
+            if (readBits(8) === 0)
+                return;
+        }
+        valid = false;
+    };
+    const categoryCount = readBits(3);
+    valid = valid && categoryCount >= 0 && categoryCount <= 4;
+    for (let c = 0; valid && c < categoryCount; c++) {
+        skipBits(16 + 6);
+        skipString(32);
+    }
+    const hopperCount = readBits(6);
+    valid = valid && hopperCount >= 0 && hopperCount <= 32;
+    const patches = [];
+    for (let h = 0; valid && h < hopperCount; h++) {
+        skipString(32);
+        skipBits(160 + 16 + 16);
+        const hopperType = readBits(2);
+        valid = valid && hopperType >= 0 && hopperType < 4;
+        const isFfa = hopperType === 0 || hopperType === 1;
+        const isRanked = hopperType === 1 || hopperType === 3;
+        skipBits(6 + 5 + 16 + 64 + 64 + 32 + 17 + 17 + 17 + 17 + 4 + 4);
+        const accessBit = readBits(4) - 1;
+        const accountAccess = readBits(2);
+        valid = valid && (accessBit === -1 || (accessBit >= 0 && accessBit < 8));
+        valid = valid && accountAccess >= 0 && accountAccess < 3;
+        skipBits(9);
+        const rStats = readBits(2), rLang = readBits(2), rCountry = readBits(2);
+        skipBits(1 + 4);
+        valid = valid && rStats < 4 && rLang < 4 && rCountry < 4;
+        const statsW = readBits(2), langF = readBits(2), countryF = readBits(2), gzF = readBits(2);
+        valid = valid && statsW < 3 && langF < 3 && countryF < 3 && gzF < 3;
+        const quitterPct = readBits(7);
+        skipBits(4);
+        valid = valid && quitterPct < 101;
+        const rematchTimer = readBits(10), rematchGroup = readBits(2);
+        valid = valid && rematchTimer < 1001 && rematchGroup < 3;
+        skipBits(7 + 4 + 4 + 4 + 10 + 10 + 10);
+        for (let i = 0; valid && i < 16; i++)
+            valid = valid && readBits(7) < 101;
+        skipBits(2 + 2 + 49 * 32);
+        for (let d = 0; valid && d < 50; d++) {
+            const atBit = bitPos;
+            const cur = readBits(6);
+            if (isRanked && cur < targetDelta)
+                patches.push(atBit);
+        }
+        skipBits(32 + 32 + 32 + 1);
+        for (let w = 0; valid && w < 16; w++)
+            valid = valid && readBits(7) < 101;
+        if (isFfa) {
+            const minP = readBits(4) + 1, maxP = readBits(4) + 1;
+            valid = valid && minP >= 2 && minP <= 16 && maxP >= 2 && maxP <= 16;
+        } else if (isRanked) {
+            const teams = readBits(3) + 1, minT = readBits(3) + 1, maxT = readBits(3) + 1;
+            skipBits(3);
+            const bigThresh = readBits(4) + 1, bigImbal = readBits(3);
+            skipBits(1);
+            valid = valid && teams >= 2 && teams <= 8 && minT >= 1 && minT <= 8 && maxT >= 1 && minT <= maxT &&
+                teams * maxT <= 16 && bigThresh >= 1 && bigThresh <= 16 && bigImbal <= 6;
+        } else {
+            const teams = readBits(3) + 1, minT = readBits(3) + 1, maxT = readBits(3) + 1;
+            skipBits(2);
+            valid = valid && teams >= 2 && teams <= 8 && minT >= 1 && minT <= 8 && maxT >= 1 && minT <= maxT &&
+                teams * maxT <= 16;
+        }
+    }
+    if (!valid || !patches.length)
+        return { data: buf, changed: false };
+    const out = Buffer.from(buf);
+    const outPayload = out.subarray(loc.payloadStart, loc.payloadEnd);
+    for (const atBit of patches) {
+        for (let i = 0; i < 6; i++) {
+            const b = atBit + i, bit = (targetDelta >> (5 - i)) & 1;
+            const mask = 1 << (7 - (b & 7));
+            outPayload[b >> 3] = bit ? (outPayload[b >> 3] | mask) : (outPayload[b >> 3] & ~mask);
+        }
+    }
+    return { data: out, changed: true };
+}
+
+// When matchmaking_hopper_011.bin is patched in memory, remove its entry from manifest_001.bin ('onfm' v1) so clients
+// do not reject the widened file against the old salted SHA-1 hash; untracked files are still cached normally.
+function stripManifestEntry(buf, suffix) {
+    const loc = blfLocateChunk(buf, 'onfm', 1);
+    if (!loc || loc.eofAuth !== 0)
+        return buf;
+    const payloadLen = loc.payloadEnd - loc.payloadStart;
+    if (payloadLen < 4)
+        return buf;
+    const count = loc.le ? buf.readInt32LE(loc.payloadStart) : buf.readInt32BE(loc.payloadStart);
+    if (count <= 0 || count > 512 || 4 + count * 100 > payloadLen)
+        return buf;
+    const lowerSuffix = suffix.toLowerCase();
+    const kept = [];
+    for (let i = 0; i < count; i++) {
+        const start = loc.payloadStart + 4 + i * 100;
+        const raw = buf.subarray(start, start + 80);
+        const nul = raw.indexOf(0);
+        const p = raw.subarray(0, nul >= 0 ? nul : 80).toString('latin1').toLowerCase();
+        if (!p.endsWith(lowerSuffix))
+            kept.push(buf.subarray(start, start + 100));
+    }
+    if (kept.length === count)
+        return buf;
+    const out = Buffer.from(buf);
+    if (loc.le)
+        out.writeInt32LE(kept.length, loc.payloadStart);
+    else
+        out.writeInt32BE(kept.length, loc.payloadStart);
+    for (let i = 0; i < kept.length; i++)
+        kept[i].copy(out, loc.payloadStart + 4 + i * 100);
+    out.fill(0, loc.payloadStart + 4 + kept.length * 100, loc.payloadStart + 4 + count * 100);
+    return out;
+}
 
 function storageFile(rel) {
     if (storageCache.has(rel))
@@ -1959,6 +2478,20 @@ function storageFile(rel) {
         try {
             data = fs.readFileSync(path.join(STORAGE_DIR, 'default_hoppers', ...rel.split('/')));
         } catch { /* 404 */ }
+    }
+    if (data && RANKED_SKILL_MATCH_DELTA > 0) {
+        const lowerRel = rel.toLowerCase();
+        if (lowerRel === 'matchmaking_hopper_011.bin') {
+            const patched = widenHopperSkillDelta(data, RANKED_SKILL_MATCH_DELTA);
+            data = patched.data;
+            hopperFilePatched = patched.changed;
+            if (patched.changed)
+                log('title storage: widened ranked skill match delta in', rel, 'to', RANKED_SKILL_MATCH_DELTA);
+        } else if (lowerRel === 'manifest_001.bin') {
+            storageFile('matchmaking_hopper_011.bin');
+            if (hopperFilePatched)
+                data = stripManifestEntry(data, 'matchmaking_hopper_011.bin');
+        }
     }
     storageCache.set(rel, data);
     return data;

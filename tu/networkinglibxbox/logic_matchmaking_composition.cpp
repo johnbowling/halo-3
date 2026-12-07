@@ -232,14 +232,26 @@ extern "C" int network_session_matchmaking_composition_session_state_valid(void)
 #define LOGIC_MATCHMAKING_COMPOSITION_MAXIMUM(a, b) ((a) > (b) ? (a) : (b))
 #define LOGIC_MATCHMAKING_COMPOSITION_MINIMUM(a, b) ((a) < (b) ? (a) : (b))
 #define LOGIC_MATCHMAKING_COMPOSITION_LOWER(a, b) ((a) > (b) ? (b) : (a))
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" bool user_interface_matchmaking_get_cached_hopper_population(unsigned short hopper_id, long *out_population);
+extern "C" bool port_is_virtual_bot_address(const void *secure_address);
+#endif
+
 static __forceinline long logic_matchmaking_composition_compute_skill_match_delta(long index)
 {
     long skill_match_delta = 0;
     if (multiplayer_game_hoppers_get_current_hopper_configuration()) {
         const c_hopper_configuration *configuration = multiplayer_game_hoppers_get_current_hopper_configuration();
-        if (configuration->is_ranked())
+        if (configuration->is_ranked()) {
             skill_match_delta = configuration->get_maximum_skill_level_match_delta(index);
-        else
+#if !defined(_XBOX) || defined(__clang__)
+            long hopper_pop = -1;
+            bool have_pop = user_interface_matchmaking_get_cached_hopper_population(
+                configuration->get_hopper_identifier(), &hopper_pop);
+            if ((!have_pop || hopper_pop <= 100) && skill_match_delta < 50)
+                skill_match_delta = 50;
+#endif
+        } else
             skill_match_delta = 50;
     }
     return skill_match_delta;
@@ -333,6 +345,43 @@ e_network_session_matchmaking_composition_build_result network_session_matchmaki
         50);
     if (composition->session_properties.maximum_skill_level < minimum_limit || composition->session_properties.minimum_skill_level > maximum_limit)
         result = _network_session_matchmaking_composition_build_result_skill_spread_too_large;
+#if !defined(_XBOX) || defined(__clang__)
+    // Virtual bots must never trigger _skill_spread_too_large and disband a high-skill player's ranked lobby
+    // in assemble_match when bots' server skill levels are more than delta below the human(s).
+    if (result == _network_session_matchmaking_composition_build_result_skill_spread_too_large) {
+        bool has_virtual_bot = false;
+        long human_high = 0;
+        long human_low = 51;
+        for (long player_index = 0; player_index < 16; player_index++) {
+            if ((composition->session_properties.player_valid_flags[player_index >> 5] & (1 << (player_index & 31))) == 0)
+                continue;
+            const s_network_session_player *player = membership->get_player(player_index);
+            const s_network_session_peer *peer = membership->get_peer(player->peer_index);
+            if (port_is_virtual_bot_address(&peer->secure_address)) {
+                has_virtual_bot = true;
+                continue;
+            }
+            long adjusted = composition->player_compositions[player_index].adjusted_skill_level;
+            long raw = composition->player_compositions[player_index].hopper_skill;
+            if (raw > human_high) human_high = raw;
+            if (adjusted < human_low) human_low = adjusted;
+        }
+        if (has_virtual_bot) {
+            if (human_high < 1 || human_low > 50) {
+                result = _network_session_matchmaking_composition_build_result_success;
+            } else {
+                long h_min_limit = LOGIC_MATCHMAKING_COMPOSITION_MINIMUM(
+                    LOGIC_MATCHMAKING_COMPOSITION_MAXIMUM(
+                        human_high - logic_matchmaking_composition_compute_skill_match_delta(human_high), 1), 50);
+                long h_max_limit = LOGIC_MATCHMAKING_COMPOSITION_MINIMUM(
+                    LOGIC_MATCHMAKING_COMPOSITION_MAXIMUM(
+                        human_low + logic_matchmaking_composition_compute_skill_match_delta(human_low), 1), 50);
+                if (human_low >= h_min_limit && human_high <= h_max_limit)
+                    result = _network_session_matchmaking_composition_build_result_success;
+            }
+        }
+    }
+#endif
     return result;
 }
 

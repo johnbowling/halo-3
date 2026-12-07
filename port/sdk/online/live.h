@@ -240,6 +240,17 @@ PORT_MS_ABI void port_live_achievements_upload(unsigned int user_index, unsigned
 // in to Xbox Live with a profile; otherwise nothing). Takes the achievements lock briefly, so never under it.
 PORT_MS_ABI void port_achievements_sync(unsigned int user_index);
 
+// ---- opt-in community bot telemetry (live.c) ----
+//
+// Strictly opt-in (Start Menu > Settings > Network > Bot Training Telemetry, off by default). Never waits: queued
+// asynchronously on the Live worker thread, fails silently, and remembers 404 for older servers.
+// Tier 1: compact match JSON summary (~10-25 KB) -> POST /xlive/v1/bots/telemetry.
+PORT_MS_ABI void port_live_bot_telemetry_upload(const char *json, unsigned int len);
+// Tier 2: concatenates recorded BREC chunk files bot_training/m<map>_<started>_NNN.rec, gzip-compresses on the worker
+// thread, and sends -> POST /xlive/v1/bots/recordings. When delete_after != 0, removes the local chunk files afterward.
+PORT_MS_ABI void port_live_bot_recording_upload(long map_id, unsigned long layout_hash, long engine, long started,
+    int chunk_count, int duration_sec, int delete_after);
+
 // ---- friends & game invites (invite.h's Live channel; the routes are listed in live.c) ----
 //
 // Each returns 0, -1 when not signed in or the server could not be reached, or PORT_LIVE_UNSUPPORTED when the server
