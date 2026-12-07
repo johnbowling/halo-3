@@ -52,6 +52,7 @@ static struct {
     NSView *view;
     CAMetalLayer *layer;
     id delegate;
+    id display_activity;
     IOPMAssertionID assertion;
     int assertion_held;
     unsigned int width, height; // client size in pixels (published)
@@ -612,6 +613,33 @@ static void handle_scroll_locked(NSEvent *event)
 }
 @end
 
+// Precise timers and a lit display are useful while the game is visible.
+// Cocoa calls this on the main thread as the window appears or is covered.
+static void update_display_activity(void)
+{
+    const BOOL visible = g_w.open && !g_w.window.isMiniaturized &&
+                         (g_w.window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+    if (visible) {
+        if (g_w.display_activity == nil)
+            g_w.display_activity = [[NSProcessInfo processInfo]
+                beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
+                                  reason:@"Pacing the visible Halo 3 game window"];
+        if (!g_w.assertion_held &&
+            IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep, kIOPMAssertionLevelOn,
+                                        CFSTR("Halo 3 is visible"), &g_w.assertion) == kIOReturnSuccess)
+            g_w.assertion_held = 1;
+        return;
+    }
+    if (g_w.display_activity != nil) {
+        [[NSProcessInfo processInfo] endActivity:g_w.display_activity];
+        g_w.display_activity = nil;
+    }
+    if (g_w.assertion_held) {
+        IOPMAssertionRelease(g_w.assertion);
+        g_w.assertion_held = 0;
+    }
+}
+
 @interface H3WindowDelegate : NSObject <NSWindowDelegate>
 @end
 @implementation H3WindowDelegate
@@ -652,6 +680,11 @@ static void handle_scroll_locked(NSEvent *event)
 {
     (void)notification;
     update_extent();
+}
+- (void)windowDidChangeOcclusionState:(NSNotification *)notification
+{
+    (void)notification;
+    update_display_activity();
 }
 @end
 
@@ -720,23 +753,6 @@ void port_macos_main_loop(void)
 
 int port_window_system(void) { return PORT_WINDOW_SYSTEM_METAL; }
 
-static void sleep_inhibit_begin(void)
-{
-    if (g_w.assertion_held)
-        return;
-    if (IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep, kIOPMAssertionLevelOn,
-                                    CFSTR("Halo 3 is running"), &g_w.assertion) == kIOReturnSuccess)
-        g_w.assertion_held = 1;
-}
-
-static void sleep_inhibit_end(void)
-{
-    if (!g_w.assertion_held)
-        return;
-    IOPMAssertionRelease(g_w.assertion);
-    g_w.assertion_held = 0;
-}
-
 static void window_open_main(const char *title, unsigned int width, unsigned int height)
 {
     [NSApplication sharedApplication];
@@ -785,7 +801,7 @@ static void window_open_main(const char *title, unsigned int width, unsigned int
     if (mode != PORT_WINDOW_MODE_WINDOWED)
         window_mode_apply(mode, 1);
     __atomic_store_n(&g_w.focused, [window isKeyWindow] ? 1 : 0, __ATOMIC_RELEASE);
-    sleep_inhibit_begin();
+    update_display_activity();
 }
 
 int port_window_open(const char *title, unsigned int width, unsigned int height)
@@ -893,7 +909,7 @@ static void window_close_main(void)
     }
     g_w.grabbed = 0;
     [NSApp setPresentationOptions:NSApplicationPresentationDefault];
-    sleep_inhibit_end();
+    update_display_activity();
     NSWindow *window = g_w.window;
     [window setDelegate:nil];
     [window orderOut:nil];
