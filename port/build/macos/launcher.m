@@ -10,6 +10,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#import "update.h"
 
 static NSString *environment(NSString *name)
 {
@@ -106,6 +107,51 @@ static NSString *choose_disc(void)
     return nil;
 }
 
+static NSString *choose_odst_disc(void)
+{
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseDirectories = YES;
+    panel.canChooseFiles = YES;
+    panel.allowedContentTypes = @[[UTType typeWithFilenameExtension:@"iso"]];
+    panel.prompt = @"Add Maps";
+    panel.message = @"Choose your Halo 3: ODST Disc 2 ISO or its extracted folder.";
+    return [panel runModal] == NSModalResponseOK ? panel.URL.path : nil;
+}
+
+static void add_map_stamps(NSMutableArray<NSString *> *stamps, NSString *root, BOOL descend)
+{
+    NSFileManager *files = NSFileManager.defaultManager;
+    for (NSString *name in [files contentsOfDirectoryAtPath:root error:nil]) {
+        if ([name hasPrefix:@"."])
+            continue;
+        NSString *path = [root stringByAppendingPathComponent:name];
+        BOOL directory = NO;
+        if (![files fileExistsAtPath:path isDirectory:&directory])
+            continue;
+        if (directory && descend) {
+            add_map_stamps(stamps, path, NO);
+        } else if (!directory && [name.pathExtension isEqualToString:@"map"]) {
+            NSDictionary *attributes = [files attributesOfItemAtPath:path error:nil];
+            [stamps addObject:[NSString stringWithFormat:@"%@ %llu %.9f", path, attributes.fileSize,
+                               attributes.fileModificationDate.timeIntervalSince1970]];
+        }
+    }
+}
+
+static NSString *dlc_stamp(NSString *root)
+{
+    NSMutableArray<NSString *> *stamps = [NSMutableArray array];
+    add_map_stamps(stamps, root, YES);
+    [stamps sortUsingSelector:@selector(compare:)];
+    return [stamps componentsJoinedByString:@"\n"];
+}
+
+static BOOL publish_directory(NSString *staged, NSString *destination)
+{
+    unsigned flags = [NSFileManager.defaultManager fileExistsAtPath:destination] ? RENAME_SWAP : 0;
+    return renameatx_np(AT_FDCWD, staged.fileSystemRepresentation, AT_FDCWD, destination.fileSystemRepresentation, flags) == 0;
+}
+
 @interface SetupProgress : NSObject
 @property (nonatomic) BOOL cancelled;
 - (void)cancel:(NSButton *)sender;
@@ -141,8 +187,26 @@ static BOOL run_tool(NSString *path, NSArray<NSString *> *arguments, NSFileHandl
     return !progress.cancelled && task.terminationStatus == 0;
 }
 
+// The shader tool reads the new maps and any other packages in the user's DLC folder.
+static BOOL stage_dlc(NSString *root, NSString *staged, NSString *source, NSString *tool,
+                      NSFileHandle *log, SetupProgress *setup)
+{
+    NSFileManager *files = NSFileManager.defaultManager;
+    if (![files createDirectoryAtPath:staged withIntermediateDirectories:NO attributes:nil error:nil])
+        return NO;
+    for (NSString *name in [files contentsOfDirectoryAtPath:root error:nil]) {
+        if ([name hasPrefix:@"."] || [name isEqualToString:@"odst_mythic"])
+            continue;
+        if (![files createSymbolicLinkAtPath:[staged stringByAppendingPathComponent:name]
+                        withDestinationPath:[root stringByAppendingPathComponent:name] error:nil])
+            return NO;
+    }
+    return run_tool(tool, @[source, [staged stringByAppendingPathComponent:@"odst_mythic"]], log, setup);
+}
+
 static NSString *prepare_assets(NSString *tools, NSString *source, NSString *data, NSString *pack,
-                                NSString *selection, NSString *staging, SetupProgress *setup)
+                                NSString *selection, NSString *staging, NSString *dlc, NSString *odst,
+                                NSString *stamp_path, SetupProgress *setup)
 {
     NSFileManager *files = NSFileManager.defaultManager;
     if ([files fileExistsAtPath:staging] && ![files removeItemAtPath:staging error:nil])
@@ -183,6 +247,11 @@ static NSString *prepare_assets(NSString *tools, NSString *source, NSString *dat
         [log writeData:[@"The disc is missing default.xex or maps/mainmenu.map.\n" dataUsingEncoding:NSUTF8StringEncoding]];
         ok = NO;
     }
+    NSString *staged_dlc = [staging stringByAppendingPathComponent:@"dlc"];
+    if (ok && odst) {
+        label.stringValue = @"Adding the ODST Disc 2 maps…";
+        ok = stage_dlc(dlc, staged_dlc, odst, [tools stringByAppendingPathComponent:@"extract-odst-dlc"], log, setup);
+    }
     label.stringValue = @"Preparing game data and shaders…";
     NSString *image = [staging stringByAppendingPathComponent:@"default.pe"];
     NSString *shaders = [staging stringByAppendingPathComponent:@"shaders.pack"];
@@ -192,6 +261,7 @@ static NSString *prepare_assets(NSString *tools, NSString *source, NSString *dat
          run_tool([tools stringByAppendingPathComponent:@"shaderpack"],
                   @[@"--xenos", @"--xenos-abi", @(XE_ABI_VERSION_BINDLESS).stringValue, @"--rect-tess",
                     @"--all", @"--progress", @"--maps-dir", [disc stringByAppendingPathComponent:@"maps"],
+                    @"--dlc-dir", odst ? staged_dlc : dlc,
                     @"--executable", image, @"--out", shaders, @"-j", jobs], log, setup) &&
          [files createDirectoryAtPath:pack.stringByDeletingLastPathComponent
            withIntermediateDirectories:YES attributes:nil error:nil];
@@ -199,14 +269,18 @@ static NSString *prepare_assets(NSString *tools, NSString *source, NSString *dat
     const BOOL publishing = ok;
     if (ok && importing) {
         NSString *managed = [data stringByAppendingPathComponent:@"Imported Disc"];
-        const unsigned flags = [files fileExistsAtPath:managed] ? RENAME_SWAP : 0;
-        ok = renameatx_np(AT_FDCWD, disc.fileSystemRepresentation, AT_FDCWD, managed.fileSystemRepresentation, flags) == 0;
+        ok = publish_directory(disc, managed);
         disc = managed;
     }
+    if (ok && odst)
+        ok = [files createDirectoryAtPath:dlc withIntermediateDirectories:YES attributes:nil error:nil] &&
+             publish_directory([staged_dlc stringByAppendingPathComponent:@"odst_mythic"],
+                               [dlc stringByAppendingPathComponent:@"odst_mythic"]);
     ok = ok && rename(image.fileSystemRepresentation,
                       [data stringByAppendingPathComponent:@"default.pe"].fileSystemRepresentation) == 0 &&
          rename(shaders.fileSystemRepresentation, pack.fileSystemRepresentation) == 0 &&
-         [disc writeToFile:selection atomically:YES encoding:NSUTF8StringEncoding error:nil];
+         [disc writeToFile:selection atomically:YES encoding:NSUTF8StringEncoding error:nil] &&
+         [dlc_stamp(dlc) writeToFile:stamp_path atomically:YES encoding:NSUTF8StringEncoding error:nil];
     if (publishing && !ok)
         [log writeData:[@"Could not finish installing the prepared disc files.\n" dataUsingEncoding:NSUTF8StringEncoding]];
     [panel orderOut:nil];
@@ -230,13 +304,22 @@ int main(int argc, char **argv)
         NSError *error = nil;
         if (![files createDirectoryAtPath:data withIntermediateDirectories:YES attributes:nil error:&error])
             return show_error(error.localizedDescription);
+        NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
 
         // Keep this descriptor open across exec so another launch cannot change the active profile or disc.
         NSString *lock_path = [data stringByAppendingPathComponent:@".halo3-app.lock"];
         int lock = open(lock_path.fileSystemRepresentation, O_CREAT | O_RDWR, 0600);
         if (lock < 0)
             return show_error([NSString stringWithUTF8String:strerror(errno)]);
-        if (flock(lock, LOCK_EX | LOCK_NB) != 0)
+        int locked = flock(lock, LOCK_EX | LOCK_NB);
+        if (locked != 0 && [arguments containsObject:@"--wait-for-setup"]) {
+            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:12];
+            while (locked != 0 && deadline.timeIntervalSinceNow > 0) {
+                [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+                locked = flock(lock, LOCK_EX | LOCK_NB);
+            }
+        }
+        if (locked != 0)
             return show_error(@"Halo 3 is already using this profile. Quit the other Halo 3 app and try again.");
 
         NSString *selection = [data stringByAppendingPathComponent:@"disc-path"];
@@ -246,8 +329,37 @@ int main(int argc, char **argv)
         NSString *pack = external_pack ?: [data stringByAppendingPathComponent:@"shaders/halo3_shaders_macos.pack"];
         NSString *tools = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Tools"];
         NSString *staging = [data stringByAppendingPathComponent:@".halo3-setup"];
-        BOOL reselect = (NSEvent.modifierFlags & NSEventModifierFlagOption) != 0 ||
-                        [NSProcessInfo.processInfo.arguments containsObject:@"--setup"];
+        NSString *dlc = environment(@"HALO3_DLC") ?: [data stringByAppendingPathComponent:@"dlc"];
+        NSString *odst = environment(@"HALO3_ODST_DISC");
+        NSString *stamp_path = [data stringByAppendingPathComponent:@"dlc-shader-stamp"];
+        NSString *cached_stamp = [NSString stringWithContentsOfFile:stamp_path encoding:NSUTF8StringEncoding error:nil] ?: @"";
+        BOOL reselect = [arguments containsObject:@"--setup"];
+        BOOL add_dlc = [arguments containsObject:@"--add-dlc"];
+        BOOL check_update = [arguments containsObject:@"--check-updates"];
+        if ((NSEvent.modifierFlags & NSEventModifierFlagOption) != 0 || [arguments containsObject:@"--game-setup"]) {
+            [NSApp activateIgnoringOtherApps:YES];
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.messageText = @"Halo 3 Setup";
+            [alert addButtonWithTitle:@"Play"];
+            [alert addButtonWithTitle:@"Choose Halo 3 Disc…"];
+            [alert addButtonWithTitle:@"Add ODST Disc 2…"];
+            [alert addButtonWithTitle:@"Check for Updates…"];
+            [alert addButtonWithTitle:@"Quit"];
+            NSModalResponse choice = [alert runModal];
+            reselect = choice == NSAlertSecondButtonReturn;
+            add_dlc = choice == NSAlertThirdButtonReturn;
+            check_update = choice == NSAlertFirstButtonReturn + 3;
+            if (choice == NSAlertFirstButtonReturn + 4)
+                return 0;
+        }
+        if (halo3_check_for_update(NSBundle.mainBundle, data, lock, check_update))
+            return 0;
+        if (add_dlc && !odst) {
+            [NSApp activateIgnoringOtherApps:YES];
+            odst = choose_odst_disc();
+            if (!odst)
+                return 0;
+        }
         while (YES) {
             if (reselect || (!disc_valid(disc) && !disc_image(disc))) {
                 [NSApp activateIgnoringOtherApps:YES];
@@ -257,15 +369,28 @@ int main(int argc, char **argv)
             }
             BOOL matching = [saved isEqualToString:disc] || external_pack.length > 0;
             BOOL pack_ready = external_pack ? regular_file(pack) : cached_pack_valid(pack);
-            if (!reselect && disc_valid(disc) && matching && pack_ready &&
+            if (!reselect && !odst && disc_valid(disc) && matching && pack_ready &&
+                (external_pack || [cached_stamp isEqualToString:dlc_stamp(dlc)]) &&
                 ![files fileExistsAtPath:staging] && cached_image_valid([data stringByAppendingPathComponent:@"default.pe"]))
                 break;
             SetupProgress *setup = [[SetupProgress alloc] init];
-            disc = prepare_assets(tools, disc, data, pack, selection, staging, setup);
-            if (disc)
+            NSString *prepared = prepare_assets(tools, disc, data, pack, selection, staging, dlc, odst, stamp_path, setup);
+            if (prepared) {
+                disc = prepared;
                 break;
+            }
             if (setup.cancelled)
                 return 0;
+            if (odst) {
+                if (!choose_again(@"Halo 3 could not add the ODST maps",
+                                  @"Choose an ODST Disc 2 ISO or folder, or open the setup log for details.",
+                                  [data stringByAppendingPathComponent:@"setup.log"]))
+                    return 1;
+                odst = choose_odst_disc();
+                if (!odst)
+                    return 0;
+                continue;
+            }
             if (!choose_again(@"Halo 3 could not prepare this disc",
                               @"Choose a retail Halo 3 disc image or folder, or open the setup log for details.",
                               [data stringByAppendingPathComponent:@"setup.log"]))
