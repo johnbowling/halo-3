@@ -35,8 +35,8 @@ custom CA certificate.
 ## Launch from Finder
 
 After building the x86-64 executable and placing MoltenVK in its `lib` directory, run
-`port/build/macos/package.sh --x86_64 "$HOME/Applications/Halo 3 Intel.app"`. The packager builds the
-x86-64 asset tools with Odin when needed. Set `TOOLS_DIR` to use existing x86-64 or universal tools.
+`port/build/macos/package.sh --x86_64 "$HOME/Applications/Halo 3 Intel.app"`. Set `TOOLS_DIR` to use existing
+x86-64 or universal tools. The packager builds missing or incompatible asset tools with Odin for macOS 14.4.
 
 Open the app and select your extracted retail disc folder. The launcher prepares the game data and shaders
 on first launch and saves them under `~/Library/Application Support/Halo 3 macOS`. New profiles start at
