@@ -86,9 +86,29 @@ done
 clang -arch "$architecture" -mmacosx-version-min="$minimum_macos" -O2 -fobjc-arc -framework AppKit \
       "$here/launcher.m" -o "$contents/MacOS/Halo3Launcher"
 
+# Use the same artwork as the Windows and Linux packages.
+icon_svg=$repo/port/packaging/halo3.svg
+icon_png=$staging/halo3.png
+iconset=$staging/Halo3.iconset
+mkdir "$iconset"
+if ! sips -s format png "$icon_svg" --out "$icon_png" >/dev/null 2>&1; then
+    if ! command -v rsvg-convert >/dev/null; then
+        echo "package.sh: SVG conversion requires librsvg on this macOS version (brew install librsvg)" >&2
+        exit 1
+    fi
+    rsvg-convert -w 1024 -h 1024 "$icon_svg" -o "$icon_png"
+fi
+for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" "$icon_png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    retina_size=$((size * 2))
+    sips -z "$retina_size" "$retina_size" "$icon_png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$iconset" -o "$contents/Resources/Halo3.icns"
+
 cp "$here/Info.plist" "$contents/Info.plist"
 plist=/usr/libexec/PlistBuddy
 "$plist" -c 'Add :CFBundleExecutable string Halo3Launcher' "$contents/Info.plist"
+"$plist" -c 'Add :CFBundleIconFile string Halo3.icns' "$contents/Info.plist"
 "$plist" -c 'Add :CFBundlePackageType string APPL' "$contents/Info.plist"
 "$plist" -c 'Add :CFBundleShortVersionString string 0.1.0' "$contents/Info.plist"
 "$plist" -c 'Add :CFBundleVersion string 1' "$contents/Info.plist"
