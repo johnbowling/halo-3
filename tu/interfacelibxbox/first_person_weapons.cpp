@@ -109,6 +109,8 @@ __declspec(thread) void *g_first_person_weapon_orientation_data;
 #include "game/player_information_definition.h"
 #include "objects/object_header.h"
 #include "objects/object_node_matrices_inline.h"
+#include "game/player_control_constants.h"
+#include "camera/camera_crosshair_setting.h"
 
 struct first_person_weapon_attachment
 {
@@ -1740,9 +1742,16 @@ static __forceinline void first_person_weapons_compute_view_offset_matrix(long u
     const s_player_block *observer = &g_observer_globals->blocks[user_index];
     float tangent = tan(0.5f * observer->camera_result.vertical_field_of_view);
     float yaw = atan(0.0f);
-    float pitch = atan(tangent * observer->view_offset.vertical);
+    // PC: keep the authored downward viewmodel pitch when Crosshair Position is Centered so the weapon and left arm
+    // stay cleanly framed instead of pitching up into the middle of the screen.
+    float vertical_offset = observer->view_offset.vertical;
+    if (global_game_globals && global_game_globals->player_control.count() > 0)
+        vertical_offset = camera_crosshair_setting_viewmodel_vertical_offset(
+            vertical_offset, global_game_globals->player_control[0].crosshair_location.y);
+    float pitch = atan(tangent * vertical_offset);
     matrix3x3_rotation_from_angles(&view_matrix->rotation, -yaw, -pitch, 0.0f);
     view_matrix->position = *global_origin3d;
+    view_matrix->position.z = camera_crosshair_setting_viewmodel_z_offset();
     view_matrix->scale = 1.0f;
 }
 static __forceinline long first_person_weapons_get_rounds_total(long weapon_index, short magazine_index)

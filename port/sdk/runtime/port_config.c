@@ -65,6 +65,7 @@ static const char *const k_shadow_resolutions[] = { "512", "1024", "2048", 0 };
 static const char *const k_bot_backfill_modes[] = { "normal", "delay", "off", 0 };
 static const char *const k_kbm_presets[] = { "modern", "classic", 0 }; // port_kbm_preset's order
 static const char *const k_controller_aimings[] = { "original", "modern", 0 };
+static const char *const k_crosshair_positions[] = { "lowered", "centered", 0 };
 
 typedef struct {
     int section;
@@ -104,6 +105,9 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "split-screen HUD margins: 0 (retail TV overscan) or 1 (symmetric margins in each player's view)" },
     { k_section_display, "field_of_view", "HALO3_FOV", k_kind_number, 1, 70, 90, 0, "70",
       "the player's field of view in degrees: 70 (Halo 3's own) to 90; the weapon in hand widens with it" },
+    { k_section_display, "crosshair_position", "HALO3_CROSSHAIR_POSITION", k_kind_choice, 1, 0, 0,
+      k_crosshair_positions, "lowered",
+      "first-person crosshair position: lowered (Halo 3's own) or centered" },
     { k_section_audio, "backend", "HALO3_AUDIO_BACKEND", k_kind_text, 0, 0, 0, 0, "auto",
       "auto (the system's sound), null (no sound), pulse, alsa or pipe (Linux), wasapi or winmm (Windows)" },
     { k_section_audio, "microphone", "HALO3_MIC_DEVICE", k_kind_text, 1, 0, 0, 0, "off",
@@ -189,7 +193,7 @@ static int exported(int setting)
            setting != PORT_SETTING_DRAW_DISTANCE && setting != PORT_SETTING_ANISOTROPY &&
            setting != PORT_SETTING_SHADOW_RES && setting != PORT_SETTING_SPLITSCREEN_QUALITY &&
            setting != PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD && setting != PORT_SETTING_FIELD_OF_VIEW &&
-           setting != PORT_SETTING_MIC_DEVICE &&
+           setting != PORT_SETTING_CROSSHAIR_POSITION && setting != PORT_SETTING_MIC_DEVICE &&
            (setting < PORT_SETTING_VOLUME_MASTER || setting > PORT_SETTING_VOLUME_VOICE_CHAT) &&
            setting != PORT_SETTING_COOP_4P && setting != PORT_SETTING_BOT_BACKFILL &&
            setting != PORT_SETTING_CUSTOM_BOTS && setting != PORT_SETTING_UPNP;
@@ -1496,6 +1500,15 @@ PORT_MS_ABI float port_config_field_of_view(void)
     if (i == 0 || value[i] != 0 || degrees < 70 || degrees > 90)
         return 70.0f;
     return (float)degrees;
+}
+
+PORT_MS_ABI int port_config_centered_crosshair(void)
+{
+    char value[PORT_CONFIG_VALUE];
+    config_lock();
+    current(PORT_SETTING_CROSSHAIR_POSITION, value);
+    config_unlock();
+    return same(value, "centered") ? 1 : 0;
 }
 
 PORT_MS_ABI int port_config_coop_4p(void) { return flag_now(PORT_SETTING_COOP_4P, 1); }
