@@ -70,7 +70,7 @@ static BOOL cached_pack_valid(NSString *path)
     return valid;
 }
 
-static BOOL choose_again(NSString *message, NSString *detail)
+static BOOL choose_again(NSString *message, NSString *detail, NSString *log_path)
 {
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleWarning;
@@ -78,7 +78,12 @@ static BOOL choose_again(NSString *message, NSString *detail)
     alert.informativeText = detail;
     [alert addButtonWithTitle:@"Choose Again"];
     [alert addButtonWithTitle:@"Quit"];
-    return [alert runModal] == NSAlertFirstButtonReturn;
+    if (regular_file(log_path))
+        [alert addButtonWithTitle:@"Show Setup Log"];
+    NSModalResponse response;
+    while ((response = [alert runModal]) == NSAlertThirdButtonReturn)
+        [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:log_path]];
+    return response == NSAlertFirstButtonReturn;
 }
 
 static NSString *choose_disc(void)
@@ -94,7 +99,8 @@ static NSString *choose_disc(void)
         if (disc_valid(path) || disc_image(path))
             return path;
         if (!choose_again(@"Choose a Halo 3 disc",
-                          @"Choose your retail Halo 3 ISO or an extracted folder containing default.xex and maps/mainmenu.map."))
+                          @"Choose your retail Halo 3 ISO or an extracted folder containing default.xex and maps/mainmenu.map.",
+                          nil))
             break;
     }
     return nil;
@@ -261,7 +267,8 @@ int main(int argc, char **argv)
             if (setup.cancelled)
                 return 0;
             if (!choose_again(@"Halo 3 could not prepare this disc",
-                              [NSString stringWithFormat:@"Choose a retail Halo 3 disc image or folder. Setup details are in %@/setup.log.", data]))
+                              @"Choose a retail Halo 3 disc image or folder, or open the setup log for details.",
+                              [data stringByAppendingPathComponent:@"setup.log"]))
                 return 1;
             reselect = YES;
         }

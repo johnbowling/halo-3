@@ -124,11 +124,20 @@ if [ -n "${HALO3_PIPELINE_KEYS:-}" ]; then
 fi
 
 identity=${SIGN_IDENTITY:--}
-for nested in "$contents/Frameworks/libMoltenVK.dylib" "$contents/Resources/Tools/"*; do
-    codesign --force --sign "$identity" "$nested"
+sign=(codesign --force --sign "$identity")
+if [ "$identity" != - ]; then
+    sign+=(--timestamp)
+fi
+sign_executable=("${sign[@]}")
+if [ "$identity" != - ]; then
+    sign_executable+=(--options runtime)
+fi
+"${sign[@]}" "$contents/Frameworks/libMoltenVK.dylib"
+for tool in "$contents/Resources/Tools/"*; do
+    "${sign_executable[@]}" "$tool"
 done
-codesign --force --sign "$identity" --entitlements "$here/entitlements.plist" "$contents/MacOS/halo3-game"
-codesign --force --sign "$identity" "$app"
+"${sign_executable[@]}" --entitlements "$here/entitlements.plist" "$contents/MacOS/halo3-game"
+"${sign_executable[@]}" "$app"
 codesign --verify --deep --strict "$app"
 case "$destination" in
   *.app) mv "$app" "$destination" ;;
@@ -137,8 +146,12 @@ case "$destination" in
     mkdir "$image_root"
     mv "$app" "$image_root/Halo 3.app"
     ln -s /Applications "$image_root/Applications"
-    hdiutil create -quiet -volname "Halo 3" -format UDZO -srcfolder "$image_root" "$staging/Halo 3.dmg"
-    mv "$staging/Halo 3.dmg" "$destination"
+    disk_image="$staging/Halo 3.dmg"
+    hdiutil create -quiet -volname "Halo 3" -format UDZO -srcfolder "$image_root" "$disk_image"
+    if [ "$identity" != - ]; then
+        "${sign[@]}" --identifier io.github.madebyjordan.halo3.diskimage "$disk_image"
+    fi
+    mv "$disk_image" "$destination"
     ;;
 esac
 echo "package.sh: $destination"
