@@ -68,6 +68,10 @@ trap 'rm -r -- "$staging"' EXIT
 app=$staging/Halo3.app
 contents=$app/Contents
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources/Tools"
+mkdir "$contents/Resources/Licenses"
+cp "$repo/LICENSE" "$contents/Resources/Licenses/Halo 3.txt"
+cp "${MOLTENVK_LICENSE:-$here/licenses/MoltenVK.txt}" "$contents/Resources/Licenses/MoltenVK.txt"
+cp "$here/licenses/Odin.txt" "$contents/Resources/Licenses/Odin.txt"
 cp "$game" "$contents/MacOS/halo3-game"
 cp "$moltenvk" "$contents/Frameworks/libMoltenVK.dylib"
 for tool in xiso xex2pe shaderpack; do
