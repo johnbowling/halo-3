@@ -984,17 +984,43 @@ function rateMatch(session, xuid) {
             players.push({ xuid: x, mu, sigma, weight: rec.skill.weight, team: rec.skill.team,
                 place: rec.skill.score === null ? 0 : rec.skill.score, left: !rec.skill.finished });
         }
-    const bySide = new Map();
+    // Quitting is a loss, as the game warns when a player goes to leave: the sides are the teams (each player its own
+    // in free-for-all), placed by where their players who stayed finished; a side that everyone left comes below all
+    // of them. Quitters still count towards their team's strength, so the players who stayed are rated for the match
+    // as it was played. A quitter whose teammates stayed is then rated again, with their team placed below every
+    // other: the match as a loss for them, whichever team won.
+    const byTeam = new Map();
     for (const pl of players) {
-        const key = pl.team + '/' + pl.place;
-        if (!bySide.has(key))
-            bySide.set(key, { place: pl.place, players: [] });
-        bySide.get(key).players.push(pl);
+        if (!byTeam.has(pl.team))
+            byTeam.set(pl.team, []);
+        byTeam.get(pl.team).push(pl);
     }
-    const sides = [...bySide.values()];
-    if (sides.length < 2 || !players.some((pl) => !pl.left))
+    if (byTeam.size < 2 || !players.some((pl) => !pl.left))
         return;
-    rateSides(sides, session.skillSettings || SKILL_DEFAULTS);
+    const placeOf = new Map(), stayed = players.filter((pl) => !pl.left).map((pl) => pl.place);
+    const bottom = Math.min(...stayed) - 1;
+    for (const [team, members] of byTeam) {
+        const finished = members.filter((pl) => !pl.left);
+        placeOf.set(team, finished.length ? Math.max(...finished.map((pl) => pl.place)) : bottom);
+    }
+    const settings = session.skillSettings || SKILL_DEFAULTS;
+    const rateTeams = (place) => {
+        const copies = new Map(players.map((pl) => [pl, { mu: pl.mu, sigma: pl.sigma, weight: pl.weight }]));
+        rateSides([...byTeam].map(([team, members]) => ({ place: place(team), players: members.map((pl) => copies.get(pl)) })),
+            settings);
+        return copies;
+    };
+    const rated = rateTeams((team) => placeOf.get(team));
+    for (const pl of players)
+        [pl.newMu, pl.newSigma] = [rated.get(pl).newMu, rated.get(pl).newSigma];
+    for (const [team, members] of byTeam) {
+        if (!members.some((pl) => pl.left) || placeOf.get(team) === bottom)
+            continue; // no quitter here, or everyone on it left (already placed last)
+        const lost = rateTeams((t) => t === team ? bottom : placeOf.get(t));
+        for (const pl of members)
+            if (pl.left)
+                [pl.newMu, pl.newSigma] = [lost.get(pl).newMu, lost.get(pl).newSigma];
+    }
     let changed = false;
     for (const pl of players) {
         let theirs = stats.get(pl.xuid);

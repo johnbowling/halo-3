@@ -753,6 +753,26 @@ async function main() {
     assert.ok(Math.abs(halfMu - tau / pi) < 1e-9 && Math.abs(halfSigma - Math.sqrt(1 / pi)) < 1e-9,
         JSON.stringify([halfMu, halfSigma, tau / pi, Math.sqrt(1 / pi)]));
 
+    // quitting is a loss whichever team won: a and b on team 0 beat c on team 1, but b leaves before the end. a wins,
+    // and b loses at least what c does (more here: b's team was the bigger one, so its loss is the bigger upset). A
+    // quitter used to be a one-player side tied with c, and gained a lot.
+    [st] = await call('POST', `${T}/sessions/${ssid}/join`, { players: [{ xuid: b.xuid }] }, a.token);
+    assert.strictEqual(st, 200);
+    for (const t of [a.token, b.token, c.token]) {
+        await rankedWrite(t, a.xuid, 0, 0, 0, 6);
+        await rankedWrite(t, b.xuid, 0, 0, 0, 6);
+        await rankedWrite(t, c.xuid, 1, 0, 0, 6);
+    }
+    for (const t of [a.token, c.token]) {
+        await rankedWrite(t, a.xuid, 0, 1, 1, 6);
+        await rankedWrite(t, c.xuid, 1, 0, 1, 6);
+    }
+    [st, body] = await call('POST', `${T}/stats/read`, { xuids: [a.xuid, b.xuid, c.xuid],
+        specs: [{ viewId: 0xFFFF0004, columnIds: [63] }] }, a.token);
+    const quitMu = Object.fromEntries(body.views[0].rows.map((r) => [r.xuid, r.columns[0].value]));
+    assert.ok(quitMu[a.xuid] > 3 && quitMu[c.xuid] < 3 && quitMu[b.xuid] <= quitMu[c.xuid],
+        JSON.stringify(quitMu));
+
     // opt-in community bot telemetry (Tier 1 summaries + Tier 2 gzipped BREC recordings)
     [st] = await call('POST', '/xlive/v1/bots/telemetry', { version: 1, mapId: 380, engine: 2, durationSec: 300 });
     assert.strictEqual(st, 401, 'bot telemetry requires auth');
