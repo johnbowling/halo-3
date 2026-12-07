@@ -14,10 +14,10 @@ case "$architecture" in
   x86_64) game_name=halo3; odin_target=darwin_amd64 ;;
   *) echo "package.sh: unsupported architecture $architecture" >&2; exit 1 ;;
 esac
-destination=${1:?usage: package.sh [--arm64 | --x86_64] /path/to/Halo 3.app}
+destination=${1:?usage: package.sh [--arm64 | --x86_64] /path/to/Halo 3.app or /path/to/Halo 3.dmg}
 case "$destination" in
-  *.app) ;;
-  *) echo "package.sh: destination must end in .app" >&2; exit 1 ;;
+  *.app|*.dmg) ;;
+  *) echo "package.sh: destination must end in .app or .dmg" >&2; exit 1 ;;
 esac
 if [ -e "$destination" ] || [ -L "$destination" ]; then
     echo "package.sh: destination already exists: $destination" >&2
@@ -70,7 +70,7 @@ contents=$app/Contents
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources/Tools"
 cp "$game" "$contents/MacOS/halo3-game"
 cp "$moltenvk" "$contents/Frameworks/libMoltenVK.dylib"
-for tool in xex2pe shaderpack; do
+for tool in xiso xex2pe shaderpack; do
     bundled_tool=$contents/Resources/Tools/$tool
     if tool_is_compatible "$tools/$tool"; then
         cp "$tools/$tool" "$bundled_tool"
@@ -84,6 +84,7 @@ for tool in xex2pe shaderpack; do
     fi
 done
 clang -arch "$architecture" -mmacosx-version-min="$minimum_macos" -O2 -fobjc-arc -framework AppKit \
+      -framework UniformTypeIdentifiers -I"$repo/port/shaders" \
       "$here/launcher.m" -o "$contents/MacOS/Halo3Launcher"
 
 # Use the same artwork as the Windows and Linux packages.
@@ -129,5 +130,15 @@ done
 codesign --force --sign "$identity" --entitlements "$here/entitlements.plist" "$contents/MacOS/halo3-game"
 codesign --force --sign "$identity" "$app"
 codesign --verify --deep --strict "$app"
-mv "$app" "$destination"
+case "$destination" in
+  *.app) mv "$app" "$destination" ;;
+  *.dmg)
+    image_root=$staging/image
+    mkdir "$image_root"
+    mv "$app" "$image_root/Halo 3.app"
+    ln -s /Applications "$image_root/Applications"
+    hdiutil create -quiet -volname "Halo 3" -format UDZO -srcfolder "$image_root" "$staging/Halo 3.dmg"
+    mv "$staging/Halo 3.dmg" "$destination"
+    ;;
+esac
 echo "package.sh: $destination"
