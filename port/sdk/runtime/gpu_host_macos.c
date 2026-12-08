@@ -45,6 +45,11 @@ void port_gpu_monitor_destroy(s_port_gpu_monitor *monitor)
 void port_gpu_monitor_lock(s_port_gpu_monitor *monitor) { pthread_mutex_lock(&monitor->mutex); }
 void port_gpu_monitor_unlock(s_port_gpu_monitor *monitor) { pthread_mutex_unlock(&monitor->mutex); }
 void port_gpu_monitor_wait(s_port_gpu_monitor *monitor) { pthread_cond_wait(&monitor->condition, &monitor->mutex); }
+void port_gpu_monitor_wait_for(s_port_gpu_monitor *monitor, unsigned int milliseconds)
+{
+    const struct timespec duration = { milliseconds / 1000u, (milliseconds % 1000u) * 1000000u };
+    pthread_cond_timedwait_relative_np(&monitor->condition, &monitor->mutex, &duration);
+}
 void port_gpu_monitor_broadcast(s_port_gpu_monitor *monitor) { pthread_cond_broadcast(&monitor->condition); }
 
 struct s_thread_start {
