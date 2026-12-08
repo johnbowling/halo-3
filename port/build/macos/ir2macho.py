@@ -146,10 +146,7 @@ def windows_float_to_int(line, index):
     unsigned = opcode == 'fptoui'
     width = 64 if int_type == 'i64' or (unsigned and int_type == 'i32' and not lanes) else 32
 
-    # LLVM can still combine adjacent casts into vector IR with both vectorizers
-    # disabled. Signed i32 and narrow casts use the scalar rule per lane. The
-    # Windows backend can also use saturating packs for narrow casts depending
-    # on how their results are consumed.
+    # LLVM can still combine adjacent casts into vector IR with both vectorizers disabled.
     def shaped_type(element):
         return f'<{lanes} x {element}>' if lanes else element
 
@@ -190,8 +187,41 @@ def windows_float_to_int(line, index):
     elif element_int == int_type:
         signed_conversion(value, name, result)
     else:
-        signed_conversion(value, name, f'{name}.converted')
-        instructions.append(f'{result} = trunc {intermediate} {name}.converted to {result_type}')
+        narrowed = f'{name}.converted'
+        packing_type = intermediate
+        signed_conversion(value, name, narrowed)
+        if lanes and (int_type == 'i8' or (int_type == 'i16' and not unsigned and int(lanes) > 2)):
+            # SSE2 packed stores convert to signed dwords first. Two signed
+            # bytes use a word shuffle before PACKSSWB. Unsigned bytes use
+            # two PACKUSWB instructions. Wider signed stores use signed packing.
+            if int_type == 'i8' and (unsigned or lanes == '2'):
+                element_int = 'i16'
+                packing_type = shaped_type(element_int)
+                instructions.append(f'{name}.words = trunc {intermediate} {narrowed} to {packing_type}')
+                narrowed = f'{name}.words'
+            magnitude = 1 << (int(int_type[1:]) - (not unsigned))
+            lo = constant(element_int, 0 if unsigned else -magnitude)
+            hi = constant(element_int, magnitude - 1)
+            instructions.extend([
+                f'{name}.below = icmp slt {packing_type} {narrowed}, {lo}',
+                f'{name}.min = select {mask_type} {name}.below, {packing_type} {lo}, {packing_type} {narrowed}',
+                f'{name}.above = icmp sgt {packing_type} {name}.min, {hi}',
+                f'{name}.clamped = select {mask_type} {name}.above, {packing_type} {hi}, {packing_type} {name}.min',
+            ])
+            narrowed = f'{name}.clamped'
+            if unsigned:
+                # The second PACKUSWB reads the first one's packed bytes as
+                # signed words. A positive high byte fills the low byte unless
+                # its sign bit is set, in which case the output is zero.
+                wide = f'{name}.converted'
+                instructions.extend([
+                    f'{name}.high_nonzero = icmp sge {intermediate} {wide}, {constant("i32", 1 << 16)}',
+                    f'{name}.high_negative = icmp sge {intermediate} {wide}, {constant("i32", 1 << 23)}',
+                    f'{name}.from_high = select {mask_type} {name}.high_negative, {packing_type} {lo}, {packing_type} {hi}',
+                    f'{name}.packed = select {mask_type} {name}.high_nonzero, {packing_type} {name}.from_high, {packing_type} {narrowed}',
+                ])
+                narrowed = f'{name}.packed'
+        instructions.append(f'{result} = trunc {packing_type} {narrowed} to {result_type}')
     return [f'  {instruction}{metadata or ""}' for instruction in instructions]
 
 
