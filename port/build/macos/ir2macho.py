@@ -143,10 +143,13 @@ def windows_float_to_int(line, index):
     lanes = float_type.split()[0][1:] if float_type.startswith('<') else None
     fp_type = float_type.split()[-1].rstrip('>')
     int_type = result_type.split()[-1].rstrip('>')
-    width = 64 if int_type == 'i64' or (int_type == 'i32' and opcode == 'fptoui') else 32
+    unsigned = opcode == 'fptoui'
+    width = 64 if int_type == 'i64' or (unsigned and int_type == 'i32' and not lanes) else 32
 
-    # LLVM can still combine adjacent scalar casts into vector IR with both
-    # vectorizers disabled. Apply the scalar rule to each lane of those casts.
+    # LLVM can still combine adjacent casts into vector IR with both vectorizers
+    # disabled. Signed i32 and narrow casts use the scalar rule per lane. The
+    # Windows backend can also use saturating packs for narrow casts depending
+    # on how their results are consumed.
     def shaped_type(element):
         return f'<{lanes} x {element}>' if lanes else element
 
@@ -173,14 +176,14 @@ def windows_float_to_int(line, index):
             f'{output} = select {mask_type} {name}.valid, {intermediate} {name}.raw, {intermediate} {minimum}',
         ])
 
-    if width == 64 and opcode == 'fptoui' and int_type == 'i64':
-        # SSE2 lowers unsigned i64 using the sign of the first signed conversion
-        # to mask in the conversion of (value - 2^63).
+    if unsigned and (int_type == 'i64' or (lanes and int_type == 'i32')):
+        # For unsigned i64 and packed unsigned i32, SSE2 masks in a second
+        # signed conversion after subtracting 2^(width-1) from the input.
         signed_conversion(value, name, f'{name}.low')
         instructions.append(f'{name}.shifted = fsub {float_type} {value}, {upper}')
         signed_conversion(f'{name}.shifted', f'{name}.high', f'{name}.converted_high')
         instructions.extend([
-            f'{name}.mask = ashr {intermediate} {name}.low, {constant(element_int, 63)}',
+            f'{name}.mask = ashr {intermediate} {name}.low, {constant(element_int, width - 1)}',
             f'{name}.masked = and {intermediate} {name}.converted_high, {name}.mask',
             f'{result} = or {intermediate} {name}.low, {name}.masked',
         ])
