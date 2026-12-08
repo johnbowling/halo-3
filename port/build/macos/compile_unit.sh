@@ -20,7 +20,8 @@ case $arch in
       -U_X86_ -U__SSE__ -U__SSE2__ -U__MMX__) ;;
   arm64)
     guest=aarch64-pc-windows-msvc
-    flags+=(-DPORT_MACOS_ARM64=1) ;;
+    # SSE2 packed narrowing and unsigned i32 casts do not follow its scalar rules.
+    flags+=(-DPORT_MACOS_ARM64=1 -ffp-contract=off -fno-vectorize -fno-slp-vectorize) ;;
   *)
     echo "compile_unit.sh: unsupported architecture: $arch" >&2
     exit 2 ;;

@@ -66,8 +66,14 @@ double PORT_MS_ABI __fcfid(double integer_bits)
 
 double PORT_MS_ABI __fctidz(double value)
 {
-    long long truncated = value >= (double)0x7fffffffffffffffLL ? 0x7fffffffffffffffLL
-        : (value <= -(double)0x8000000000000000ULL ? (long long)0x8000000000000000ULL : (long long)value);
+    long long truncated;
+    // Match the x86-64 signed conversion on NaN and preserve the PPC range clamps.
+    if (value != value || value <= -0x1p63)
+        truncated = (-0x7fffffffffffffffLL - 1);
+    else if (value >= 0x1p63)
+        truncated = 0x7fffffffffffffffLL;
+    else
+        truncated = (long long)value;
     double bits;
     __builtin_memcpy(&bits, &truncated, sizeof(bits));
     return bits;

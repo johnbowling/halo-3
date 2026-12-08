@@ -88,7 +88,7 @@ fi
 # 2. Host code: the runtime (C and Objective-C), data conversion and the renderer, for the native ABI.
 mkdir -p "$obj"/{rt,data,gpu}
 host_arch=(-mstackrealign)
-if [ "$PORT_MACOS_GAME_ARCH" = arm64 ]; then host_arch=(-DPORT_MACOS_ARM64=1); fi
+if [ "$PORT_MACOS_GAME_ARCH" = arm64 ]; then host_arch=(-DPORT_MACOS_ARM64=1 -ffp-contract=off); fi
 host_c=(-fms-extensions -fno-builtin -include "$repo/port/sdk/runtime/port_abi.h" -DHALO3_64BIT=1 "${host_arch[@]}" -Wall -Wextra -Werror -O2)
 host_cpp=(-std=gnu++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -include "$repo/port/sdk/runtime/port_abi.h" -DHALO3_64BIT=1 "${host_arch[@]}" -Iinclude -O2)
 host_jobs=()

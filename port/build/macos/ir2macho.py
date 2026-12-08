@@ -110,9 +110,76 @@ def weaken(text: str, symbols) -> str:
     return '\n'.join(out)
 
 
+FUSED_CALL = re.compile(
+    rf'^  (%\S+) = (?:tail |notail )?call {FMF}(float|double|<\d+ x (?:float|double)>) '
+    r'@llvm\.fmuladd\.[\w.]+\((.*)\)(?: #\d+)?(, !.*)?$'
+)
+FP_FLAGS = re.compile(r'( = (?:fadd|fsub|fmul|fdiv|frem|fneg) )(' + FMF + r')')
+FLOAT_TO_INT = re.compile(r'^  (%\S+) = (fptosi|fptoui) (float|double) (.+?) to (i(?:8|16|32|64))(, !.*)?$')
+
+
+def split_multiply_add(line, index):
+    match = FUSED_CALL.fullmatch(line)
+    if not match:
+        raise ValueError(f'Unsupported fused multiply-add: {line}')
+    result, fp_type, arguments, metadata = match.groups()
+    prefix = fp_type + ' '
+    first, second, addend = re.split(', (?=' + re.escape(prefix) + ')', arguments)
+    product = f'%port.fmul.{index}'
+    return [
+        f'  {product} = fmul {first}, {second[len(prefix):]}{metadata or ""}',
+        f'  {result} = fadd {fp_type} {product}, {addend[len(prefix):]}{metadata or ""}',
+    ]
+
+
+def windows_float_to_int(line, index):
+    match = FLOAT_TO_INT.fullmatch(line)
+    if not match:
+        # The scalar SSE2 rules do not cover packed narrowing or packed unsigned i32.
+        raise ValueError(f'Unsupported Windows float-to-integer conversion: {line}')
+    result, opcode, fp_type, value, int_type, metadata = match.groups()
+    width = 64 if int_type == 'i64' or (int_type == 'i32' and opcode == 'fptoui') else 32
+    intermediate = f'i{width}'
+    minimum = -(1 << (width - 1))
+    upper = {32: '0x41E0000000000000', 64: '0x43E0000000000000'}[width]
+    lower = {32: '0xC1E0000000000000', 64: '0xC3E0000000000000'}[width]
+    name = f'%port.cvt.{index}'
+    instructions = []
+
+    def signed_conversion(operand, name, output):
+        # CVTT returns the signed minimum on overflow and NaN. The select also
+        # masks LLVM's poison from fptosi on these inputs.
+        instructions.extend([
+            f'{name}.lower = fcmp oge {fp_type} {operand}, {lower}',
+            f'{name}.upper = fcmp olt {fp_type} {operand}, {upper}',
+            f'{name}.valid = and i1 {name}.lower, {name}.upper',
+            f'{name}.raw = fptosi {fp_type} {operand} to {intermediate}',
+            f'{output} = select i1 {name}.valid, {intermediate} {name}.raw, {intermediate} {minimum}',
+        ])
+
+    if width == 64 and opcode == 'fptoui' and int_type == 'i64':
+        # SSE2 lowers unsigned i64 using the sign of the first signed conversion
+        # to mask in the conversion of (value - 2^63).
+        signed_conversion(value, name, f'{name}.low')
+        instructions.append(f'{name}.shifted = fsub {fp_type} {value}, {upper}')
+        signed_conversion(f'{name}.shifted', f'{name}.high', f'{name}.converted_high')
+        instructions.extend([
+            f'{name}.mask = ashr i64 {name}.low, 63',
+            f'{name}.masked = and i64 {name}.converted_high, {name}.mask',
+            f'{result} = or i64 {name}.low, {name}.masked',
+        ])
+    elif intermediate == int_type:
+        signed_conversion(value, name, result)
+    else:
+        signed_conversion(value, name, f'{name}.converted')
+        instructions.append(f'{result} = trunc {intermediate} {name}.converted to {int_type}')
+    return [f'  {instruction}{metadata or ""}' for instruction in instructions]
+
+
 def convert(text: str) -> str:
+    arm64 = 'target triple = "aarch64-' in text
     out = []
-    for line in text.split('\n'):
+    for index, line in enumerate(text.split('\n')):
         if line.startswith('target triple') or line.startswith('target datalayout'):
             continue
         if COMDAT_DEF.match(line):
@@ -124,6 +191,18 @@ def convert(text: str) -> str:
             line = fix_section(line)
         if line.startswith('module asm '):
             line = fix_asm_alias(line)
+        if arm64:
+            # Clang's float-control and optimize pragmas can re-enable contraction.
+            if '@llvm.fmuladd.' in line:
+                if not line.startswith('declare '):
+                    out.extend(split_multiply_add(line, index))
+                continue
+            if ' = fptosi ' in line or ' = fptoui ' in line:
+                out.extend(windows_float_to_int(line, index))
+                continue
+            line = FP_FLAGS.sub(lambda m: m[1] + ''.join(
+                flag + ' ' for flag in m[2].split() if flag not in ('contract', 'fast')
+            ), line, count=1)
         out.append(line)
     return '\n'.join(out)
 
