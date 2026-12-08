@@ -115,7 +115,10 @@ FUSED_CALL = re.compile(
     r'@llvm\.fmuladd\.[\w.]+\((.*)\)(?: #\d+)?(, !.*)?$'
 )
 FP_FLAGS = re.compile(r'( = (?:fadd|fsub|fmul|fdiv|frem|fneg) )(' + FMF + r')')
-FLOAT_TO_INT = re.compile(r'^  (%\S+) = (fptosi|fptoui) (float|double) (.+?) to (i(?:8|16|32|64))(, !.*)?$')
+FLOAT_TO_INT = re.compile(
+    r'^  (%\S+) = (fptosi|fptoui) (float|double|<\d+ x (?:float|double)>) (.+?) to '
+    r'(i(?:8|16|32|64)|<\d+ x i(?:8|16|32|64)>)(, !.*)?$'
+)
 
 
 def split_multiply_add(line, index):
@@ -135,14 +138,27 @@ def split_multiply_add(line, index):
 def windows_float_to_int(line, index):
     match = FLOAT_TO_INT.fullmatch(line)
     if not match:
-        # The scalar SSE2 rules do not cover packed narrowing or packed unsigned i32.
         raise ValueError(f'Unsupported Windows float-to-integer conversion: {line}')
-    result, opcode, fp_type, value, int_type, metadata = match.groups()
+    result, opcode, float_type, value, result_type, metadata = match.groups()
+    lanes = float_type.split()[0][1:] if float_type.startswith('<') else None
+    fp_type = float_type.split()[-1].rstrip('>')
+    int_type = result_type.split()[-1].rstrip('>')
     width = 64 if int_type == 'i64' or (int_type == 'i32' and opcode == 'fptoui') else 32
-    intermediate = f'i{width}'
-    minimum = -(1 << (width - 1))
-    upper = {32: '0x41E0000000000000', 64: '0x43E0000000000000'}[width]
-    lower = {32: '0xC1E0000000000000', 64: '0xC3E0000000000000'}[width]
+
+    # LLVM can still combine adjacent scalar casts into vector IR with both
+    # vectorizers disabled. Apply the scalar rule to each lane of those casts.
+    def shaped_type(element):
+        return f'<{lanes} x {element}>' if lanes else element
+
+    def constant(element, value):
+        return f'splat ({element} {value})' if lanes else value
+
+    element_int = f'i{width}'
+    intermediate = shaped_type(element_int)
+    mask_type = shaped_type('i1')
+    minimum = constant(element_int, -(1 << (width - 1)))
+    upper = constant(fp_type, {32: '0x41E0000000000000', 64: '0x43E0000000000000'}[width])
+    lower = constant(fp_type, {32: '0xC1E0000000000000', 64: '0xC3E0000000000000'}[width])
     name = f'%port.cvt.{index}'
     instructions = []
 
@@ -150,34 +166,34 @@ def windows_float_to_int(line, index):
         # CVTT returns the signed minimum on overflow and NaN. The select also
         # masks LLVM's poison from fptosi on these inputs.
         instructions.extend([
-            f'{name}.lower = fcmp oge {fp_type} {operand}, {lower}',
-            f'{name}.upper = fcmp olt {fp_type} {operand}, {upper}',
-            f'{name}.valid = and i1 {name}.lower, {name}.upper',
-            f'{name}.raw = fptosi {fp_type} {operand} to {intermediate}',
-            f'{output} = select i1 {name}.valid, {intermediate} {name}.raw, {intermediate} {minimum}',
+            f'{name}.lower = fcmp oge {float_type} {operand}, {lower}',
+            f'{name}.upper = fcmp olt {float_type} {operand}, {upper}',
+            f'{name}.valid = and {mask_type} {name}.lower, {name}.upper',
+            f'{name}.raw = fptosi {float_type} {operand} to {intermediate}',
+            f'{output} = select {mask_type} {name}.valid, {intermediate} {name}.raw, {intermediate} {minimum}',
         ])
 
     if width == 64 and opcode == 'fptoui' and int_type == 'i64':
         # SSE2 lowers unsigned i64 using the sign of the first signed conversion
         # to mask in the conversion of (value - 2^63).
         signed_conversion(value, name, f'{name}.low')
-        instructions.append(f'{name}.shifted = fsub {fp_type} {value}, {upper}')
+        instructions.append(f'{name}.shifted = fsub {float_type} {value}, {upper}')
         signed_conversion(f'{name}.shifted', f'{name}.high', f'{name}.converted_high')
         instructions.extend([
-            f'{name}.mask = ashr i64 {name}.low, 63',
-            f'{name}.masked = and i64 {name}.converted_high, {name}.mask',
-            f'{result} = or i64 {name}.low, {name}.masked',
+            f'{name}.mask = ashr {intermediate} {name}.low, {constant(element_int, 63)}',
+            f'{name}.masked = and {intermediate} {name}.converted_high, {name}.mask',
+            f'{result} = or {intermediate} {name}.low, {name}.masked',
         ])
-    elif intermediate == int_type:
+    elif element_int == int_type:
         signed_conversion(value, name, result)
     else:
         signed_conversion(value, name, f'{name}.converted')
-        instructions.append(f'{result} = trunc {intermediate} {name}.converted to {int_type}')
+        instructions.append(f'{result} = trunc {intermediate} {name}.converted to {result_type}')
     return [f'  {instruction}{metadata or ""}' for instruction in instructions]
 
 
 def convert(text: str) -> str:
-    arm64 = 'target triple = "aarch64-' in text
+    arm64 = re.search(r'^target triple = "(?:aarch64|arm64)-', text, re.M) is not None
     out = []
     for index, line in enumerate(text.split('\n')):
         if line.startswith('target triple') or line.startswith('target datalayout'):
