@@ -13,11 +13,11 @@
 #endif
 
 #ifdef HALO3_RC_GAME
-#define HALO3_RC_DESCRIPTION "Halo 3"
+#define HALO3_RC_DESCRIPTION "Halo 3 Reloaded"
 #define HALO3_RC_INTERNAL "halo3"
 #define HALO3_RC_ORIGINAL "halo3.exe"
 #else
-#define HALO3_RC_DESCRIPTION "Halo 3 (Native PC Port)"
+#define HALO3_RC_DESCRIPTION "Halo 3 Reloaded Launcher"
 #define HALO3_RC_INTERNAL "Halo3"
 #define HALO3_RC_ORIGINAL "Halo3.exe"
 #endif
@@ -35,12 +35,12 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "Halo 3 PC Port"
+            VALUE "CompanyName", "Halo 3 Reloaded"
             VALUE "FileDescription", HALO3_RC_DESCRIPTION
             VALUE "FileVersion", HALO3_RC_VER_STR
             VALUE "InternalName", HALO3_RC_INTERNAL
             VALUE "OriginalFilename", HALO3_RC_ORIGINAL
-            VALUE "ProductName", "Halo 3 PC Port"
+            VALUE "ProductName", "Halo 3 Reloaded"
             VALUE "ProductVersion", HALO3_RC_VER_STR
         END
     END

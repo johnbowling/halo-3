@@ -6541,7 +6541,7 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
     }
     const bool desktop = desktop_window_required();
     g_window = window != 0 && window[0] == '1' && window[1] == '\0';
-    if (g_window && !port_window_open("Halo 3", g_window_width, g_window_height)) {
+    if (g_window && !port_window_open("Halo 3 Reloaded", g_window_width, g_window_height)) {
         if (desktop)
             return fail("Game window", "macOS could not open the game window");
         log_text("no window (see above); rendering offscreen\n");

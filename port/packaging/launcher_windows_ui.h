@@ -359,7 +359,7 @@ static void build_background(HDC like) {
     stroke_fading(bottom, nb, COL_LINE, 0.92, 0.0f, (float)(UI_W / 2 * g_ui.scale));
     shapes_end();
 
-    draw_spaced(g_ui.bg_dc, g_ui.font_title, COL_TITLE, L"HALO 3", UI_W / 2, UI_TOP_Y, 2);
+    draw_spaced(g_ui.bg_dc, g_ui.font_title, COL_TITLE, L"HALO 3 RELOADED", UI_W / 2, UI_TOP_Y, 2);
     if (g_cfg.local_version[0] && wcscmp(g_cfg.local_version, L"unknown") != 0)
         draw_text(g_ui.bg_dc, g_ui.font_version, COL_TITLE, g_cfg.local_version, 800, UI_TOP_Y - 20, UI_RIGHT, UI_TOP_Y + 20,
                   DT_RIGHT);
@@ -695,7 +695,7 @@ static void ui_render(void) {
             draw_text(dc, g_ui.font_card, COL_LABEL, percent, 400, 365, UI_W - 400, 401, DT_CENTER);
             draw_text(dc, g_ui.font_text, COL_TEXT,
                       g_ui.updating == UPDATE_INSTALLING ? L"Nearly there. Halo 3 restarts by itself in a moment." :
-                      g_ui.updating ? L"Halo 3 restarts by itself when the update is in place." :
+                      g_ui.updating ? L"Halo 3 Reloaded restarts by itself when the update is in place." :
                       g_ui.publishing ? L"Nearly there. Saving the game files." :
                                         L"This is done once. It can take a few minutes.",
                       60, 475, UI_W - 60, 515, DT_CENTER);
@@ -1408,7 +1408,7 @@ static int run_setup_gui(HINSTANCE hInst, int auto_start) {
     RECT wr = { 0, 0, g_ui.width, g_ui.height };
     AdjustWindowRectEx(&wr, style, FALSE, WS_EX_ACCEPTFILES);
     int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
-    HWND hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, L"Halo3SetupWindow", L"Halo 3", style,
+    HWND hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, L"Halo3SetupWindow", L"Halo 3 Reloaded", style,
                                 work.left + (work.right - work.left - ww) / 2, work.top + (work.bottom - work.top - wh) / 2,
                                 ww, wh, NULL, NULL, hInst, NULL);
     g_ui.hwnd = hwnd;
@@ -1452,7 +1452,7 @@ static int run_setup_gui(HINSTANCE hInst, int auto_start) {
     g_ui.ready_to_play = check_setup_ready(NULL, 0);
     g_ui.dlc_loaded = check_odst_dlc_installed();
     wchar_t note[192] = {0};
-    if (g_cfg.just_updated) format_wide(note, 192, L"Halo 3 was updated to %ls.", g_cfg.local_version);
+    if (g_cfg.just_updated) format_wide(note, 192, L"Halo 3 Reloaded was updated to %ls.", g_cfg.local_version);
     ui_set_status(0, 0, L"", note);
     ui_refresh();
 

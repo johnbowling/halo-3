@@ -1,4 +1,4 @@
-# Reference Flatpak manifest for Halo 3 (Native 64-bit PC Port).
+# Reference Flatpak manifest for Halo 3 Reloaded (native 64-bit PC port of Halo 3).
 #
 # Reproducible single-file .flatpak bundles are assembled directly inside the pinned
 # Debian 11 build container by `port/build/container/build.sh flatpak` using the exact

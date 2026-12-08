@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=Halo 3
-Comment=Native 64-bit PC Port of Halo 3 (Xbox 360)
+Name=Halo 3 Reloaded
+Comment=The original Halo 3, rebuilt for PC
 Exec=halo3-launcher %f
 Icon=halo3
 Categories=Game;ActionGame;Shooter;
