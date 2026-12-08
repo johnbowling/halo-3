@@ -60,13 +60,25 @@
 #include "lobby_friends.h"
 
 extern "C" void port_write_error(const char *text);
-extern "C" int _stricmp(const char *a, const char *b);
 
 namespace {
 
 const unsigned long k_activity_every_milliseconds = 1000;
 
 // ---- text ----
+
+// Two gamertags are the same (ASCII letters in either case). Its own: the Linux build has no _stricmp.
+bool same_gamertag(const char *a, const char *b)
+{
+    for (;; a++, b++) {
+        const char x = *a >= 'A' && *a <= 'Z' ? (char)(*a + 32) : *a;
+        const char y = *b >= 'A' && *b <= 'Z' ? (char)(*b + 32) : *b;
+        if (x != y)
+            return false;
+        if (x == 0)
+            return true;
+    }
+}
 
 // UTF-16 to UTF-8, cut to fit (whole characters).
 void append_wide(char *out, unsigned long capacity, const wchar_t *wide, unsigned long wide_capacity)
@@ -530,7 +542,7 @@ bool read_roster(c_gui_screen_widget *top, const rectangle2d &viewport, s_templa
         }
         char tag[64] = "";
         append_wide(tag, sizeof(tag), name.text.text, NUMBEROF(name.text.text));
-        if (me[0] != 0 && _stricmp(tag, me) == 0) {
+        if (me[0] != 0 && same_gamertag(tag, me)) {
             memset(own, 0, sizeof(*own));
             own->tint = plate.bitmap.tint;
             if (has_emblem) {
