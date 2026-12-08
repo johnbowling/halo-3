@@ -75,32 +75,110 @@ if ($ApiUri.Scheme -eq 'https' -and $ApiUri.Host -eq 'api.github.com' -and $ApiU
     $Token = if ($env:HALO3_UPDATE_TOKEN) { $env:HALO3_UPDATE_TOKEN } elseif ($env:HALO3_GITHUB_TOKEN) { $env:HALO3_GITHUB_TOKEN } else { $env:GITHUB_TOKEN }
 }
 
+# GitHub's API answers one address only 60 times an hour, and an address can be shared (a household, a campus,
+# a VPN). Its website keeps no such count, so when the API does not answer the release is read from there.
+# HALO3_UPDATE_WEB_URL names another site with the same addresses. A release list given by
+# HALO3_UPDATE_API_URL is the only source unless that is set too.
+$WebUri = $null
+$WebUrl = if ($env:HALO3_UPDATE_WEB_URL) {
+    $env:HALO3_UPDATE_WEB_URL.TrimEnd('/')
+} elseif (-not $env:HALO3_UPDATE_API_URL) {
+    "https://github.com/$Repo"
+}
+if ($WebUrl -and (-not [uri]::TryCreate($WebUrl, [UriKind]::Absolute, [ref]$WebUri) -or
+        ($WebUri.Scheme -ne 'https' -and $WebUri.Scheme -ne 'http'))) {
+    $WebUri = $null
+}
+
+# One page: whether it was found, where it forwards to (unless -Follow goes there), and its text. Nothing
+# when it could not be read.
 # Use an explicit wall-clock wait because Windows PowerShell's web cmdlet
 # timeout can be exceeded by DNS resolution.
-$Client = $null
-$Response = $null
-try {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    Add-Type -AssemblyName System.Net.Http
-    $Client = [Net.Http.HttpClient]::new()
-    $Client.MaxResponseContentBufferSize = 1048576
-    $Client.DefaultRequestHeaders.UserAgent.ParseAdd('halo3-pc-updater')
-    $Client.DefaultRequestHeaders.Accept.ParseAdd('application/vnd.github+json')
-    if ($Token) {
-        $Client.DefaultRequestHeaders.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $Token)
-    }
+function Get-Page([uri]$Uri, [string]$Accept, [string]$Bearer, [switch]$Follow) {
+    $Handler = $null
+    $Client = $null
+    $Response = $null
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        Add-Type -AssemblyName System.Net.Http
+        $Handler = [Net.Http.HttpClientHandler]::new()
+        $Handler.AllowAutoRedirect = [bool]$Follow
+        $Client = [Net.Http.HttpClient]::new($Handler)
+        $Client.MaxResponseContentBufferSize = 1048576
+        $Client.DefaultRequestHeaders.UserAgent.ParseAdd('halo3-pc-updater')
+        $Client.DefaultRequestHeaders.Accept.ParseAdd($Accept)
+        if ($Bearer) {
+            $Client.DefaultRequestHeaders.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $Bearer)
+        }
 
-    $Request = $Client.GetAsync($ApiUri)
-    if (-not $Request.Wait(3000)) { exit $CheckFailed }
-    $Response = $Request.Result
-    if (-not $Response.IsSuccessStatusCode) { exit $CheckFailed }
-    $Release = $Response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
-} catch {
-    exit $CheckFailed
-} finally {
-    if ($Response) { $Response.Dispose() }
-    if ($Client) { $Client.Dispose() }
+        $Request = $Client.GetAsync($Uri)
+        if (-not $Request.Wait(3000)) { return $null }
+        $Response = $Request.Result
+        $Location = if ($Response.Headers.Location) { $Response.Headers.Location.OriginalString } else { "" }
+        return [pscustomobject]@{
+            Ok       = $Response.IsSuccessStatusCode
+            Location = $Location
+            Text     = $Response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        }
+    } catch {
+        return $null
+    } finally {
+        if ($Response) { $Response.Dispose() }
+        if ($Client) { $Client.Dispose() }
+        if ($Handler) { $Handler.Dispose() }
+    }
 }
+
+# The latest release as the website gives it. "releases/latest" forwards to the release's own page, whose
+# address ends in its tag, and a release's files sit at addresses made of the tag and the file's name.
+function Get-WebRelease {
+    $Page = Get-Page ([uri]"$WebUrl/releases/latest") 'text/html'
+    if (-not $Page) { return $null }
+    $Match = [regex]::Match($Page.Location, '/releases/tag/(v?[0-9]+\.[0-9]+\.[0-9]+)\z')
+    if (-not $Match.Success) { return $null }
+    $Tag = $Match.Groups[1].Value
+    $Assets = foreach ($Name in @("Halo3-Setup.exe", "Halo3-Setup.exe.sha256",
+            "Halo3-Windows-Portable.zip", "Halo3-Windows-Portable.zip.sha256")) {
+        [pscustomobject]@{ name = $Name; browser_download_url = "$WebUrl/releases/download/$Tag/$Name"; size = 0 }
+    }
+    return [pscustomobject]@{ tag_name = $Tag; assets = @($Assets); body = ""; from_web = $true }
+}
+
+# The website's notes for a release, from its feed of releases. They are HTML there: its marks are turned
+# into the line breaks and bullets the API's Markdown would have given. Empty when they could not be read.
+function Get-WebNotes([string]$Tag) {
+    $Page = Get-Page ([uri]"$WebUrl/releases.atom") 'application/atom+xml'
+    if (-not $Page -or -not $Page.Ok) { return "" }
+    foreach ($Entry in [regex]::Matches($Page.Text, '(?s)<entry>.*?</entry>')) {
+        if (-not $Entry.Value.Contains("/releases/tag/$Tag`"")) { continue }
+        $Content = [regex]::Match($Entry.Value, '(?s)<content[^>]*>(.*?)</content>')
+        if (-not $Content.Success) { return "" }
+        $Text = [Net.WebUtility]::HtmlDecode($Content.Groups[1].Value)
+        $Text = $Text -replace '\s+', ' '
+        $Text = $Text -replace '(?i)<br ?/?>', "`n"
+        $Text = $Text -replace '(?i)<li[^>]*>', ("`n" + [char]0x2022 + ' ')
+        $Text = $Text -replace '(?i)<(p|h[1-6]|pre|blockquote|tr)[^>]*>', "`n`n"
+        $Text = $Text -replace '(?i)</(p|ul|ol|pre|blockquote|table)>', "`n`n"
+        $Text = $Text -replace '<[^>]+>', ''
+        $Text = [Net.WebUtility]::HtmlDecode($Text)
+        return ($Text -replace '(?m)^[ \t]+', '')
+    }
+    return ""
+}
+
+$Release = $null
+$Page = Get-Page $ApiUri 'application/vnd.github+json' $Token -Follow
+if ($Page -and $Page.Ok) {
+    try { $Release = $Page.Text | ConvertFrom-Json } catch { }
+}
+if ((-not $Release -or -not $Release.tag_name) -and $WebUri) {
+    $Release = Get-WebRelease
+    # Nothing on the website needs the token, and it is never sent there.
+    if ($Release) { $Token = $null }
+}
+if (-not $Release) { exit $CheckFailed }
+# Plain http is for a test server only: never for a release found over https.
+$AllowHttp = if ($Release.from_web) { $WebUri.Scheme -eq 'http' } else { $ApiUri.Scheme -eq 'http' }
 
 $LatestVersion = Get-OrderedVersion $Release.tag_name
 if ($null -eq $LatestVersion -or $LatestVersion -le $LocalVersion) {
@@ -150,7 +228,8 @@ function Format-Notes([string]$Text) {
 }
 
 if ($CheckOnly) {
-    $Notes = Format-Notes ([string]$Release.body)
+    $Body = if ($Release.from_web) { Get-WebNotes $Release.tag_name } else { [string]$Release.body }
+    $Notes = Format-Notes $Body
     if ($Notes) { Send-Report ("NOTES " + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Notes))) }
     exit 20
 }
@@ -164,7 +243,7 @@ function Save-ReleaseAsset($Asset, [string]$Destination, [int]$Timeout, [switch]
     }
     $Uri = $null
     if (-not [uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$Uri) -or
-        ($Uri.Scheme -ne 'https' -and ($Uri.Scheme -ne 'http' -or $ApiUri.Scheme -ne 'http')) -or
+        ($Uri.Scheme -ne 'https' -and ($Uri.Scheme -ne 'http' -or -not $AllowHttp)) -or
         ($Token -and ($Uri.Host -ne 'api.github.com' -or -not $Uri.IsDefaultPort))) {
         throw "Invalid release asset URL"
     }

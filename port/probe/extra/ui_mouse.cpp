@@ -34,6 +34,7 @@
 #include "port_start_menu_settings.h"
 #include "xam/guide.h"
 #include "xam/xam_ui.h"
+#include "lobby_friends.h"
 
 namespace {
 
@@ -959,6 +960,17 @@ bool handle_pointer(c_gui_screen_widget *screen, e_window_index window, const po
         controller_event(_event_type_button_press, _controller_component_button_b);
         return true;
     }
+    // the lobby's friends panel (lobby_friends.h): its Invites are over the frame, not the screen's widgets
+    if (event.action == port_ui_mouse_move || event.action == port_ui_mouse_choose) {
+        const int width = c_rasterizer::render_globals.width, height = c_rasterizer::render_globals.height;
+        int target_w = width, target_h = height;
+        port_vk_presented_extent(&target_w, &target_h);
+        float u, v;
+        const bool in_frame = port_pointer_in_frame(event.x, event.y, event.width, event.height, target_w, target_h, &u, &v);
+        if (lobby_friends_pointer(in_frame ? u * (float)width : -1.0f, in_frame ? v * (float)height : -1.0f,
+                                  event.action == port_ui_mouse_choose))
+            return true;
+    }
     if (screen->m_suppress_focus)
         return false;
     c_font_cache_scope_lock render_lock; // the window manager publishes viewport and widget render state under this lock
@@ -1028,6 +1040,7 @@ bool handle_pointer(c_gui_screen_widget *screen, e_window_index window, const po
 
 void port_ui_mouse_tick()
 {
+    lobby_friends_update(); // after user_interface_update: this update's widgets
     e_window_index window = _console_window;
     c_gui_screen_widget *screen = input_abstraction_keyboard_screen(&window);
     // Keep cursor mode active while a title screen is underneath the Guide so closing the Guide

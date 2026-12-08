@@ -87,6 +87,9 @@ static const port_setting_descriptor k_network_rows[] = {
     { PORT_SETTING_UPNP, "Automatic Port Forwarding",
       "Asks your router (UPnP / NAT-PMP) to open the game's UDP port so other players connect to you directly.",
       { "1", "0" }, { "On", "Off" } },
+    { PORT_SETTING_LOBBY_FRIENDS, "Friends in Lobbies",
+      "Lists your friends online under the players in a lobby, with what they are doing and an Invite.",
+      { "0", "1" }, { "Off", "On" } },
 };
 
 // The Keyboard & Mouse page's settings ([input]): what the mouse does, the crouch key's mode and the preset the

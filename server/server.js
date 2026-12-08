@@ -547,6 +547,29 @@ function activeNotice() {
     return { id: n.id, title: n.title, text: n.text, ...(n.hint ? { hint: n.hint } : {}), ...(n.expiresAt > 0 ? { expiresAt: n.expiresAt } : {}) };
 }
 
+// What a player is doing, as their game says with each heartbeat ("activity": {"text": "FFA Slayer on Construct",
+// "matchSeconds": 264, "look": "1ff546e26..."}), for their friends' lobbies: the text (one line, at most ACTIVITY_MAX characters) and, in a
+// match, when it started (kept while the text stays the same, so the friends' match clocks do not jump with each
+// heartbeat's rounding). A game without it sends none: its friends see only online / in a match.
+const ACTIVITY_MAX = 48;
+function playerActivity(activity, before) {
+    if (!activity || typeof activity !== 'object' || typeof activity.text !== 'string')
+        return {};
+    const text = activity.text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').replace(/\s+/g, ' ').trim()
+        .slice(0, ACTIVITY_MAX);
+    if (!text)
+        return {};
+    // how their nameplate looks (colour, emblem, rank), opaque to the server: letters and digits only
+    const look = typeof activity.look === 'string' && /^[0-9A-Za-z]{1,79}$/.test(activity.look) ? activity.look : null;
+    const seconds = activity.matchSeconds;
+    if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0 || seconds > 86400)
+        return { activity: text, look };
+    const started = now() - Math.floor(seconds) * 1000;
+    const kept = before && before.activity === text && before.matchStarted &&
+        Math.abs(before.matchStarted - started) < 10000;
+    return { activity: text, look, matchStarted: kept ? before.matchStarted : started };
+}
+
 function routePlayers(req, body) {
     const xuid = upper(body.xuid || '');
     const machineId = upper(body.machineId || '');
@@ -573,6 +596,7 @@ function routePlayers(req, body) {
     players.set(xuid, {
         xuid, gamertag, machineId, mac: upper(body.macAddress || ''), lastSeen: now(),
         sponsor: guest === 0 ? null : sponsorOf(xuid), ip: plainIp(req.clientIp),
+        ...(guest === 0 ? playerActivity(body.activity, players.get(xuid)) : {}),
     });
     const notice = guest === 0 ? activeNotice() : null;
     return [200, notice ? { notice } : {}];
@@ -1372,11 +1396,38 @@ function requestsFor(xuid) {
         .sort((a, b) => b[1] - a[1]).map(([from]) => named(from));
 }
 
+// The sessions `xuid` is in (hosting or a member), not yet ended
+function sessionsOf(xuid) {
+    const ids = new Set();
+    for (const [sid, s] of sessions)
+        if (s.hostXuid === xuid || s.members.has(xuid))
+            ids.add(sid);
+    return ids;
+}
+
 function routeFriends(req) {
     const me = authAccount(req).xuid;
+    const mine = sessionsOf(me);
     const friends = [...(friendsOf.get(me) || [])].filter((x) => accounts.has(x)).map((x) => {
         const on = !!online(x);
-        return { ...named(x), online: on, state: !on ? 'offline' : inMatch(x) ? 'in_game' : 'online' };
+        const friend = { ...named(x), online: on, state: !on ? 'offline' : inMatch(x) ? 'in_game' : 'online' };
+        const p = on && players.get(x);
+        if (p && p.activity) { // what they are doing, as their game said; a match's clock as of now
+            friend.activity = p.activity;
+            if (p.matchStarted)
+                friend.matchSeconds = Math.max(0, Math.floor((now() - p.matchStarted) / 1000));
+            if (p.look)
+                friend.look = p.look;
+        }
+        const g = on && (stats.get(x) || {})[1];
+        if (g) { // what their rank is worked out from (as the website shows it), for games that send no look
+            friend.exp = statNumber(g[4]);
+            friend.expPenalty = statNumber(g[5]);
+            friend.highestSkill = statNumber(g[7]);
+        }
+        if (on && mine.size && [...sessionsOf(x)].some((sid) => mine.has(sid)))
+            friend.withYou = true; // in a session with this player (their lobby or match)
+        return friend;
     });
     friends.sort((a, b) => (b.online - a.online) || a.gamertag.localeCompare(b.gamertag));
     const sent = [];
