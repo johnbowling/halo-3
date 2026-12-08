@@ -143,6 +143,8 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "opt-in anonymous gameplay data sent after matches to improve Halo 3 bots: off (default), summary (~15 KB), or full (~400 KB)" },
     { k_section_network, "upnp", "HALO3_UPNP", k_kind_flag, 1, 0, 0, 0, "1",
       "ask the router (UPnP IGD or NAT-PMP) to forward the online UDP port so peers connect directly: 1 on, 0 off" },
+    { k_section_network, "lobby_friends", "HALO3_LOBBY_FRIENDS", k_kind_flag, 1, 0, 0, 0, "0",
+      "the lobbies list your friends online under the players, with what they are doing and an Invite: 1 on, 0 off" },
     { k_section_paths, "maps_dir", "HALO3_DISC", k_kind_path, 0, 0, 0, 0, "",
       "the game folder (with maps/ and bink/ in it), or its maps folder" },
     { k_section_paths, "shaders_pack", "HALO3_SHADER_PACK", k_kind_path, 0, 0, 0, 0, "",
@@ -200,7 +202,7 @@ static int exported(int setting)
            (setting < PORT_SETTING_VOLUME_MASTER || setting > PORT_SETTING_VOLUME_VOICE_CHAT) &&
            setting != PORT_SETTING_COOP_4P && setting != PORT_SETTING_BOT_BACKFILL &&
            setting != PORT_SETTING_CUSTOM_BOTS && setting != PORT_SETTING_BOT_TELEMETRY &&
-           setting != PORT_SETTING_UPNP;
+           setting != PORT_SETTING_UPNP && setting != PORT_SETTING_LOBBY_FRIENDS;
 }
 
 static const char k_file_comment[] =
@@ -1518,6 +1520,7 @@ PORT_MS_ABI int port_config_centered_crosshair(void)
 PORT_MS_ABI int port_config_coop_4p(void) { return flag_now(PORT_SETTING_COOP_4P, 1); }
 
 PORT_MS_ABI int port_config_upnp(void) { return flag_now(PORT_SETTING_UPNP, 1); }
+PORT_MS_ABI int port_config_lobby_friends(void) { return flag_now(PORT_SETTING_LOBBY_FRIENDS, 0); }
 
 PORT_MS_ABI int port_config_vibration(void)
 {
