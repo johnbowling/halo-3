@@ -535,8 +535,9 @@ bool simulation_campaign_starting_on_channel(c_network_channel *channel)
     if (type != _simulation_world_type_synchronous_authority && type != _simulation_world_type_synchronous_client)
         return false;
 
-    // The world can be active after its initial update while a peer is still loading the map.
-    return world->is_joining() || (world->is_active() && world->get_next_update_number() <= 1);
+    // Initial updates can arrive before the other peer finishes loading the first scene.
+    return world->is_joining() ||
+        (world->is_active() && world->get_next_update_number() <= game->options.game_tick_rate);
 }
 #endif
 
