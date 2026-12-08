@@ -2566,7 +2566,7 @@ function storageFile(rel) {
 
 function storageReply(sock, status, body) {
     countOut(body.length + 80);
-    const reason = { 200: 'OK', 404: 'Not Found', 400: 'Bad Request' }[status] || 'Error';
+    const reason = { 200: 'OK', 404: 'Not Found', 400: 'Bad Request', 500: 'Internal Server Error' }[status] || 'Error';
     sock.end(Buffer.concat([
         Buffer.from(`HTTP/1.1 ${status} ${reason}\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n`),
         body,
@@ -2592,6 +2592,318 @@ function uploadPart(head, body) {
     };
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// File Share, Bungie.net's part of the Service Record: each player's slots of maps, game types and screenshots, which
+// anyone can look through and download in game. The game asks /gameapi/Files*.ashx on this storage server, in plain
+// "Key: value" lines (tu/networkinglibxbox/online_files.cpp). It uploads each file already compressed (_blf, chdr, the
+// content chunk raw or as a _cmp, _eof) and gets the same bytes back on download. It checks nothing in a download, so
+// every upload is checked here before anyone else can have it. Films and clips are not taken: they would use up the
+// server's monthly data. The share is the free one retail had: 6 slots, 25 MB.
+const FILESHARE_FILE = path.join(DATA_DIR, 'fileshare.json');
+const FILESHARE_DIR = path.join(DATA_DIR, 'fileshare');
+const SHARE_SLOTS = 6;
+const SHARE_QUOTA_BYTES = 25 * 1024 * 1024; // of the files' uncompressed sizes, as the game counts it
+const SHARE_PARTIAL_MS = 3 * 24 * 3600 * 1000; // an upload that never came frees its slot
+const SHARE_TYPE_NAMES = ['', 'GameVariantCtf', 'GameVariantSlayer', 'GameVariantOddball', 'GameVariantKing',
+    'GameVariantJuggernaut', 'GameVariantTerritories', 'GameVariantAssault', 'GameVariantInfection', 'GameVariantVip',
+    'MapVariant', 'Film', 'FilmClip', 'Screenshot'];
+const fourcc = (s) => s.split('').reduce((v, c) => v * 256 + c.charCodeAt(0), 0); // the game's 'abcd' constants
+const BLF = { blf: fourcc('_blf'), eof: fourcc('_eof'), cmp: fourcc('_cmp'), chdr: fourcc('chdr'), athr: fourcc('athr'),
+    mpvr: fourcc('mpvr'), mapv: fourcc('mapv'), scnd: fourcc('scnd') };
+// what each file type may hold: its content chunk, and the largest that chunk and the uploaded file may be. A screenshot
+// is shown before download through a buffer of 0x4D800 bytes (simulation_view.cpp), so it can be no bigger.
+const shareKind = (type) => type >= 1 && type <= 9 ? { chunk: BLF.mpvr, chunkMax: 0x1000, fileMax: 0x2000 }
+    : type === 10 ? { chunk: BLF.mapv, chunkMax: 0x20000, fileMax: 0x20000 }
+    : type === 13 ? { chunk: BLF.scnd, chunkMax: 0x4D800, fileMax: 0x4D800 } : null;
+
+const shares = new Map(); // owner xuid -> Map: slot -> { serverId, state 'Partial' | 'Ready', fileType, size, fullSize, ... }
+try {
+    for (const [xuid, slots] of Object.entries(JSON.parse(fs.readFileSync(FILESHARE_FILE, 'utf8'))))
+        shares.set(xuid, new Map(Object.entries(slots).map(([slot, rec]) => [+slot, rec])));
+} catch (e) {
+    if (e.code !== 'ENOENT')
+        throw e;
+}
+let sharesTimer = null;
+function saveShares() {
+    if (sharesTimer)
+        return;
+    sharesTimer = setTimeout(() => {
+        sharesTimer = null;
+        const tmp = FILESHARE_FILE + '.tmp';
+        fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries([...shares].filter(([, slots]) => slots.size)
+            .map(([xuid, slots]) => [xuid, Object.fromEntries(slots)]))), { mode: 0o600 });
+        fs.renameSync(tmp, FILESHARE_FILE);
+    }, 1000);
+}
+const shareFilePath = (owner, serverId) => path.join(FILESHARE_DIR, owner, serverId + '.blf');
+
+// a player's slots, with uploads that never came dropped
+function shareOf(owner) {
+    const slots = shares.get(owner) || new Map();
+    for (const [slot, rec] of slots)
+        if (rec.state === 'Partial' && now() - rec.created > SHARE_PARTIAL_MS) {
+            slots.delete(slot);
+            saveShares();
+        }
+    return slots;
+}
+
+function deleteShareSlot(owner, slot) {
+    const rec = shareOf(owner).get(slot);
+    if (!rec)
+        return;
+    shares.get(owner).delete(slot);
+    saveShares();
+    fs.rm(shareFilePath(owner, rec.serverId), { force: true }, () => {});
+}
+
+// The metadata in a file's chdr chunk (s_saved_game_item_metadata_packed at +0x10), or a reason it is not one the game
+// itself would load (saved_game_metadata_is_valid: nothing after a string's end, padding zero, no survival).
+function shareMetadata(c) {
+    const m = c.subarray(0x10);
+    const zeroAfterEnd = (from, bytes, width) => {
+        let end = from;
+        while (end < from + bytes && (width === 2 ? m.readUInt16LE(end) : m[end]))
+            end += width;
+        return end < from + bytes && m.subarray(end, from + bytes).every((b) => b === 0) ? end : -1;
+    };
+    const nameEnd = zeroAfterEnd(0x08, 0x20, 2), descEnd = zeroAfterEnd(0x28, 0x80, 1),
+        authorEnd = zeroAfterEnd(0xa8, 0x10, 1);
+    if (nameEnd < 0 || descEnd < 0 || authorEnd < 0)
+        return 'a name, description or author runs over';
+    if (m[0xbd] || m[0xbe] || m[0xbf] || m.readInt16LE(0xee) !== 0)
+        return 'bad metadata padding';
+    const line = (s) => s.replace(/[\x00-\x1f\x7f]/g, ' '); // one line each in the catalogue
+    return {
+        uniqueId: m.readBigUInt64LE(0).toString(16).toUpperCase().padStart(16, '0'),
+        name: line(m.subarray(0x08, nameEnd).toString('utf16le')),
+        description: line(m.subarray(0x28, descEnd).toString('utf8')),
+        author: line(m.subarray(0xa8, authorEnd).toString('latin1')),
+        fileType: m.readInt32LE(0xb8),
+        authorOnline: m[0xbc] ? 1 : 0,
+        authorXuid: m.readBigInt64LE(0xc0).toString(),
+        sizeBytes: Number(m.readBigUInt64LE(0xc8)),
+        date: m.readBigInt64LE(0xd0).toString(),
+        lengthSeconds: m.readInt32LE(0xd8),
+        campaignId: m.readInt32LE(0xdc),
+        mapId: m.readInt32LE(0xe0),
+        gameEngineType: m.readInt32LE(0xe4),
+        campaignDifficulty: m.readInt32LE(0xe8),
+        gameId: m.readBigInt64LE(0xf0).toString(),
+    };
+}
+
+// Check an uploaded file the way the game will read it, and return its metadata or why it was turned down: one _blf
+// in this machine's byte order first, one valid chdr of the file type said, one content chunk of that type (raw, or a
+// _cmp that inflates to exactly it), maybe an athr, and last a plain (unauthenticated) _eof.
+// The game's upload file is written through a buffered writer that flushes whole 4 KB blocks, so the BLF is followed
+// by zeros up to a 4 KB boundary (seen: 9445 bytes of file in a 12288-byte upload). Cut the file at its _eof when
+// everything after it is zero; anything else is left for checkShareFile to turn down.
+function shareTrimPadding(data) {
+    let pos = 0;
+    while (pos + 12 <= data.length) {
+        const type = data.readUInt32LE(pos), size = data.readUInt32LE(pos + 4);
+        if (size < 12 || pos + size > data.length)
+            return data;
+        pos += size;
+        if (type === BLF.eof)
+            return data.subarray(pos).every((b) => b === 0) ? data.subarray(0, pos) : data;
+    }
+    return data;
+}
+
+function checkShareFile(data, fileType, fullSize) {
+    const kind = shareKind(fileType);
+    let meta = null, content = 0, pos = 0, ended = false;
+    while (pos < data.length) {
+        if (pos + 12 > data.length)
+            return 'a chunk runs past the end';
+        const type = data.readUInt32LE(pos), size = data.readUInt32LE(pos + 4), major = data.readInt16LE(pos + 8);
+        if (size < 12 || pos + size > data.length)
+            return 'a chunk runs past the end';
+        const c = data.subarray(pos, pos + size);
+        if (pos === 0) {
+            if (type !== BLF.blf || size !== 0x30 || major !== 1 || c.readInt16LE(12) !== -2)
+                return 'not a little-endian BLF file';
+        } else if (type === BLF.blf) {
+            return 'two _blf chunks';
+        } else if (type === BLF.eof) {
+            // total_file_size is not checked: the game writes the length before the footer when it copies a file
+            // (saved_game_files) but leaves it 0 in the files it saves itself, and only checks it for CRC or signed
+            // files. Uploads must carry no authentication (type 0, the 17-byte footer).
+            if (size !== 17 || pos + size !== data.length || c[16] !== 0)
+                return 'a bad _eof';
+        } else if (type === BLF.chdr) {
+            if (meta || major !== 9 || size !== 0x108)
+                return 'a bad chdr';
+            meta = shareMetadata(c);
+            if (typeof meta === 'string')
+                return meta;
+        } else if (type === BLF.athr) {
+            // who built the file: kept as it is
+        } else {
+            let inner = c;
+            if (type === BLF.cmp) {
+                const want = size >= 17 ? c.readUInt32LE(13) : 0;
+                if (size < 17 || c[12] !== 0 || want < 12 || want > kind.chunkMax)
+                    return 'a bad _cmp';
+                try {
+                    inner = zlib.inflateSync(c.subarray(17), { maxOutputLength: want });
+                } catch {
+                    return 'a _cmp that does not inflate';
+                }
+                if (inner.length !== want || inner.readUInt32LE(4) !== want)
+                    return 'a _cmp of the wrong size';
+            }
+            if (content++ || inner.readUInt32LE(0) !== kind.chunk || inner.length > kind.chunkMax)
+                return 'not the content its file type says';
+        }
+        pos += size;
+        ended = type === BLF.eof;
+    }
+    if (!ended)
+        return 'no _eof at the end';
+    if (!meta || !content)
+        return 'no chdr or no content';
+    if (meta.fileType !== fileType || meta.sizeBytes !== fullSize)
+        return 'its chdr does not match the upload';
+    return meta;
+}
+
+// the catalogue of one player's share, as the game parses it (online_files.cpp, in this order, CRLF lines)
+function shareCatalogue(owner) {
+    const slots = shareOf(owner);
+    const lines = [`QuotaBytes: ${SHARE_QUOTA_BYTES}`, `QuotaSlots: ${SHARE_SLOTS}`, `SlotCount: ${SHARE_SLOTS}`,
+        `VisibleSlots: ${SHARE_SLOTS}`, 'SubscriptionHash: 0', 'Message: '];
+    for (let slot = 0; slot < SHARE_SLOTS; slot++) {
+        const rec = slots.get(slot);
+        lines.push(`StartSlot: ${slot}`, `  Guid: ${rec ? rec.serverId : ''}`, `  State: ${rec ? rec.state : 'Empty'}`);
+        if (rec && rec.state === 'Partial')
+            lines.push(`  SizeBytes: ${rec.fullSize}`);
+        else if (rec) {
+            const m = rec.meta;
+            lines.push(`  Name: ${m.name}`, `  Description: ${m.description}`, `  Author: ${m.author}`,
+                `  AuthorXuid: ${m.authorXuid}`, `  AuthorXuidIsOnline: ${m.authorOnline}`, `  SizeBytes: ${m.sizeBytes}`,
+                `  FileType: ${SHARE_TYPE_NAMES[rec.fileType]}`, `  SecondsPast19700101: ${m.date}`,
+                `  LengthSeconds: ${m.lengthSeconds}`, `  CampaignID: ${m.campaignId}`, `  MapID: ${m.mapId}`,
+                `  GameEngineType: ${m.gameEngineType}`, `  CampaignDifficulty: ${m.campaignDifficulty}`,
+                `  GameID: ${m.gameId}`);
+        }
+        lines.push('EndSlot');
+    }
+    return Buffer.from(lines.join('\r\n') + '\r\n', 'utf8');
+}
+
+// One /gameapi request: [status, body]. 400 tells the game to give the transfer up for good, 500 to try it later.
+// Every caller must be a player with an account who is online from the address the request comes from; only a share's
+// owner may change it.
+function routeGameApi(name, query, headers, body, head, ip) {
+    const xuidOf = (s) => /^[0-9a-f]{16}$/i.test(s || '') ? s.toUpperCase() : null;
+    const arg = (key) => query.get(key) !== null ? query.get(key) : headers[key.toLowerCase()];
+    const user = xuidOf(arg('userId')), owner = xuidOf(arg('shareId'));
+    const slot = Number.parseInt(arg('slot'), 10), serverId = String(arg('serverId') || '').toUpperCase();
+    const text = (s) => [200, Buffer.from(s)];
+    const fail = (status, why) => {
+        if (why)
+            log('file share:', name, why, 'from', user ? (accounts.get(user) || {}).gamertag || user : '?');
+        return [status, Buffer.alloc(0)];
+    };
+    if (!user || !accounts.has(user) || guestNumber(user) !== 0 || !online(user) || players.get(user).ip !== ip)
+        return fail(404);
+    const own = owner === user;
+    const rec = owner && Number.isInteger(slot) ? shareOf(owner).get(slot) : null;
+    const found = rec && rec.serverId === serverId;
+    switch (name.toLowerCase()) {
+    case 'filesgetcatalog':
+        return owner ? [200, shareCatalogue(owner)] : fail(400);
+    case 'filesnewupload': {
+        const fileType = +query.get('fileType'), size = +query.get('compressedSize'),
+            fullSize = +query.get('uncompressedSize'), kind = shareKind(fileType);
+        if (!own || !(slot >= 0 && slot < SHARE_SLOTS))
+            return fail(400, 'not their own share');
+        if (!kind)
+            return fail(400, 'file type ' + fileType + ' not taken');
+        if (!(size > 0 && size <= kind.fileMax && fullSize > 0))
+            return fail(400, 'a file of ' + size + ' bytes');
+        if (rec && rec.state === 'Ready')
+            return fail(400, 'slot ' + slot + ' is taken');
+        const others = [...shareOf(owner)].filter(([s]) => s !== slot).map(([, r]) => r);
+        if (others.reduce((t, r) => t + r.fullSize, 0) + fullSize > SHARE_QUOTA_BYTES)
+            return fail(400, 'share full');
+        const id = crypto.randomBytes(8).toString('hex').toUpperCase();
+        if (!shares.has(owner))
+            shares.set(owner, new Map());
+        if (rec)
+            deleteShareSlot(owner, slot);
+        shares.get(owner).set(slot, { serverId: id, state: 'Partial', fileType, size, fullSize, created: now() });
+        saveShares();
+        return text(id); // the id alone: the game takes the whole body as it
+    }
+    case 'filesgetuploadprogress':
+        // always from the start: the game's resume of an upload reads past the end of its file for anything else
+        return own && found && rec.state === 'Partial' ? text('0') : fail(400);
+    case 'filesupload': {
+        if (!own || !found || rec.state !== 'Partial')
+            return fail(400, 'no upload waiting for ' + serverId);
+        const part = uploadPart(head, body);
+        const data = part.data.length === rec.size ? shareTrimPadding(part.data) : null;
+        const meta = data ? checkShareFile(data, rec.fileType, rec.fullSize) : 'not the size it said';
+        if (typeof meta === 'string') {
+            deleteShareSlot(owner, slot);
+            return fail(400, 'upload turned down: ' + meta);
+        }
+        const file = shareFilePath(owner, rec.serverId);
+        fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(file + '.tmp', data, { mode: 0o600 });
+        fs.renameSync(file + '.tmp', file);
+        Object.assign(rec, { state: 'Ready', size: data.length, meta, uploaded: now() });
+        saveShares();
+        log('file share:', JSON.stringify(accounts.get(user).gamertag), 'shared', SHARE_TYPE_NAMES[rec.fileType],
+            JSON.stringify(meta.name), 'in slot', slot);
+        return text('ok');
+    }
+    case 'filesstagefordownload':
+        if (!found || rec.state !== 'Ready')
+            return fail(400);
+        // the screenshot viewer fetches this with nothing else sent, so it names everything
+        return text(`Size: ${rec.size}\r\nFullSize: ${rec.fullSize}\r\nInitialUrl: /gameapi/FilesDownload.ashx?` +
+            `userId=${user}&shareId=${owner}&slot=${slot}&serverId=${rec.serverId}\r\n`);
+    case 'filesdownload':
+    case 'filesresumedownload': {
+        if (!found || rec.state !== 'Ready')
+            return fail(400);
+        if (MONTHLY_BYTES && usage.month === month() && usage.bytes >= MONTHLY_BYTES)
+            return fail(500); // the month's data is used up: the game tries again later
+        const start = Number.parseInt(headers.startposition || '0', 10);
+        let data;
+        try {
+            data = fs.readFileSync(shareFilePath(owner, rec.serverId));
+        } catch {
+            return fail(500, 'file missing: ' + rec.serverId);
+        }
+        return start >= 0 && start < data.length ? [200, data.subarray(start)] : fail(400);
+    }
+    case 'filesdelete':
+        if (own && found)
+            deleteShareSlot(owner, slot);
+        return text('ok');
+    default:
+        return fail(404);
+    }
+}
+
+// the extra lines the game sends with a transfer, name: "value" (http_stream.cpp)
+function requestHeaders(head) {
+    const out = {};
+    for (const line of head.split('\r\n').slice(1)) {
+        const m = /^([^:]+):\s*"?(.*?)"?\s*$/.exec(line);
+        if (m)
+            out[m[1].trim().toLowerCase()] = m[2];
+    }
+    return out;
+}
+
 const storage = net.createServer((sock) => {
     let buf = Buffer.alloc(0);
     sock.setTimeout(15000, () => sock.destroy());
@@ -2610,7 +2922,17 @@ const storage = net.createServer((sock) => {
             return; // wait for the whole POST body
         sock.removeAllListeners('data');
         const p = (target || '').split('?')[0];
-        if (method === 'GET') {
+        const api = /^\/gameapi\/(\w+)\.ashx$/i.exec(p);
+        if (api) {
+            let status = 500, reply = Buffer.alloc(0);
+            try {
+                [status, reply] = routeGameApi(api[1], new URLSearchParams(target.split('?')[1] || ''),
+                    requestHeaders(head), buf.subarray(end + 4, end + 4 + length), head, plainIp(sock.remoteAddress));
+            } catch (e) {
+                log('file share:', api[1], 'failed:', e.message);
+            }
+            storageReply(sock, status, reply);
+        } else if (method === 'GET') {
             const m = TITLE_PREFIX.exec(p);
             const data = m ? storageFile(m[1]) : null;
             storageReply(sock, data ? 200 : 404, data || Buffer.alloc(0));

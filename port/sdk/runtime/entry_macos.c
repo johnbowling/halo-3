@@ -9,6 +9,7 @@
 #include "port_runtime.h"
 
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -44,6 +45,8 @@ void PORT_MS_ABI port_run_atexit(void)
 // the settings (halo3.ini), which set the HALO3_* variables the launch left unset before anything reads them.
 __attribute__((constructor(101))) static void port_early_initialize(void)
 {
+    if (getenv("HALO3_MAC_APP"))
+        setvbuf(stdout, NULL, _IOLBF, 0);
     port_install_crash_handler();
 #ifdef PORT_MACOS_ARM64
     if (!port_guest_memory_init()) {
