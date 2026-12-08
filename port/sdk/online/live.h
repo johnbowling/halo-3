@@ -88,7 +88,7 @@ PORT_MS_ABI int port_live_signed_in(void);
 PORT_MS_ABI int port_live_startup(void);
 PORT_MS_ABI void port_live_cleanup(void);
 PORT_MS_ABI unsigned long long port_live_xuid(void);
-const char *port_live_gamertag(void);
+PORT_MS_ABI const char *port_live_gamertag(void);
 int port_live_user_enabled(unsigned int user_index);
 int port_live_user_signed_in(unsigned int user_index);
 int port_live_user_connecting(unsigned int user_index);
@@ -302,6 +302,42 @@ int port_live_invite_ack(const char *id, int accepted);
 // Whether the server has the routes (until it has answered 404).
 int port_live_invites_supported(void);
 int port_live_friends_supported(void);
+
+// ---- what friends are doing (the lobby's "Friends online" panel: port/probe/extra/lobby_friends.cpp) ----
+//
+// The game says what its player is doing, one line ("In the menus", "FFA Slayer on Construct") and how long the match
+// has run (-1 for none); it goes to the server with the player's heartbeat (a new line sooner), and friends see it.
+// Called from the game's main thread each UI update; cheap when nothing changed. "" sends none.
+PORT_MS_ABI void port_live_set_activity(const char *utf8, int match_seconds);
+// How the player's nameplate looks in a roster (colour, emblem, skill and rank: lobby_friends.cpp's encoding, letters
+// and digits only), sent with the activity so friends' lobbies draw them as their own; "" for none.
+#define PORT_LIVE_LOOK_MAX 80
+PORT_MS_ABI void port_live_set_look(const char *look);
+
+#define PORT_LIVE_ACTIVITY_MAX 64
+// A friend online, as the friends list was last read.
+typedef struct port_live_friend_presence {
+    unsigned long long xuid;
+    char gamertag[32];
+    char activity[PORT_LIVE_ACTIVITY_MAX]; // UTF-8, "" when their game sends none
+    char look[PORT_LIVE_LOOK_MAX];         // their nameplate (port_live_set_look), "" when their game sends none
+    int state;                             // PORT_LIVE_ONLINE or PORT_LIVE_IN_MATCH
+    int match_seconds;                     // how long their match has run, now; -1 for none
+    int with_you;                          // in a session with this player (their lobby or match)
+    int has_stats;                         // the server has their global statistics (below): their rank
+    int experience, experience_penalty, highest_skill; // as multiplayer_game_hopper_compute_experience_rank takes them
+    int pad;
+} port_live_friend_presence;
+typedef char port_live_friend_presence_size_check[sizeof(port_live_friend_presence) == 216 ? 1 : -1];
+
+// The friends online (in a match last), at most `capacity`, into `out`; returns how many, and *total (when given) how
+// many are online in all. While the panel calls this (at least every few seconds), the friends list is read again
+// every PORT_LIVE_PRESENCE_REFRESH_MS, off the game's thread. 0 when not signed in to Live.
+#define PORT_LIVE_PRESENCE_REFRESH_MS 10000u
+PORT_MS_ABI unsigned int port_live_friends_online(port_live_friend_presence *out, unsigned int capacity,
+    unsigned int *total);
+// Invites friend `xuid` to the lobby this player is in, off the caller's thread; a toast says how it went.
+PORT_MS_ABI void port_live_friend_invite(unsigned long long xuid, const char *gamertag);
 
 #ifdef __cplusplus
 }

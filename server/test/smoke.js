@@ -537,12 +537,35 @@ async function main() {
     assert.deepStrictEqual([st, body.error], [409, 'no_request']);
     [st, body] = await call('POST', '/xlive/v1/friends/answer', { xuid: a.xuid, accepted: true }, b.token);
     assert.deepStrictEqual([st, body.status], [200, 'friends']);
+    // the two are in one lobby (session sid): withYou
     assert.deepStrictEqual(await friends(a),
-        { friends: [{ xuid: b.xuid, gamertag: b.name, online: true, state: 'online' }], requests: [], sent: [] });
+        { friends: [{ xuid: b.xuid, gamertag: b.name, online: true, state: 'online', withYou: true,
+            exp: 1, expPenalty: 1, highestSkill: 1 }], requests: [],
+            sent: [] });
     for (const who of [a, b])
         assert.notStrictEqual((await call('GET', '/xlive/v1/invites/poll', undefined, who.token))[1].friendsStamp, stamp,
             'the poll tells both that their friends changed');
-    assert.deepStrictEqual((await friends(b)).friends, [{ xuid: a.xuid, gamertag: a.name, online: true, state: 'online' }]);
+    assert.deepStrictEqual((await friends(b)).friends,
+        [{ xuid: a.xuid, gamertag: a.name, online: true, state: 'online', withYou: true }]);
+    // what a friend is doing, as their heartbeat says: one line of text, and a match's clock
+    const beat = (who, activity) => call('POST', '/xlive/v1/players', { xuid: who.xuid, gamertag: who.name,
+        machineId: who.machineId, macAddress: who.macHex, hostAddress: '127.0.0.1', port: 3074, activity }, who.token);
+    [st] = await beat(a, { text: '  In the\nmenus  ' });
+    assert.strictEqual(st, 200);
+    let seen = (await friends(b)).friends[0];
+    assert.deepStrictEqual([seen.activity, seen.matchSeconds], ['In the menus', undefined]);
+    [st] = await beat(a, { text: 'FFA Slayer on Construct', matchSeconds: 264.6, look: '1ff546e26' });
+    seen = (await friends(b)).friends[0];
+    assert.strictEqual(seen.look, '1ff546e26');
+    assert.deepStrictEqual([seen.activity, seen.matchSeconds >= 264 && seen.matchSeconds <= 266], ['FFA Slayer on Construct', true]);
+    [st] = await beat(a, { text: 'x'.repeat(200), matchSeconds: -5, look: '<b>' });
+    seen = (await friends(b)).friends[0];
+    assert.strictEqual(seen.look, undefined, 'a look is letters and digits only');
+    assert.deepStrictEqual([seen.activity.length, seen.matchSeconds], [48, undefined]);
+    [st] = await beat(a, { text: 5 }); // not text: none
+    assert.strictEqual((await friends(b)).friends[0].activity, undefined);
+    [st] = await beat(a); // a game that sends none
+    assert.strictEqual((await friends(b)).friends[0].activity, undefined);
     // a request declined, and two players asking each other
     await call('POST', '/xlive/v1/friends/request', { xuid: a.xuid }, c.token);
     [st, body] = await call('POST', '/xlive/v1/friends/answer', { xuid: c.xuid, accepted: false }, a.token);
@@ -551,7 +574,10 @@ async function main() {
     await call('POST', '/xlive/v1/friends/request', { xuid: c.xuid }, b.token);
     [st, body] = await call('POST', '/xlive/v1/friends/request', { xuid: b.xuid }, c.token);
     assert.deepStrictEqual([st, body.status], [200, 'friends']);
-    assert.deepStrictEqual((await friends(c)).friends, [{ xuid: b.xuid, gamertag: b.name, online: true, state: 'online' }]);
+    // c hosts session bsid, which b joined
+    assert.deepStrictEqual((await friends(c)).friends,
+        [{ xuid: b.xuid, gamertag: b.name, online: true, state: 'online', withYou: true,
+            exp: 1, expPenalty: 1, highestSkill: 1 }]);
 
     // game invites: to friends only, delivered until answered, the newest from a player replacing the one before
     const lobby = { sessionId: sid, xnaddr: b64(36, 8), xnkey: b64(16, 10) };

@@ -798,6 +798,10 @@ void user_interface_dispose(void)
 }
 
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" void lobby_friends_render(long user_index, const rectangle2d *window_bounds, bool is_screenshot);
+#endif
+
 // @address 0x46eec8 user_interface_render_windows
 extern "C" void user_interface_render_windows(
     long user_index, long controller_index, long render_flags, const rectangle2d *window_bounds, long render_target, bool is_screenshot)
@@ -807,6 +811,11 @@ extern "C" void user_interface_render_windows(
     c_rasterizer::set_render_target(1, c_rasterizer::_surface_none);
     if (VALID_INDEX(render_flags, 5))
         window_manager_render_window(&g_window_manager, (e_window_index)render_flags, controller_index, window_bounds, is_screenshot);
+#if !defined(_XBOX) || defined(__clang__)
+    // PC: the lobby's friends online, drawn under its roster as more of its rows (port/probe/extra/lobby_friends.h)
+    if (render_flags == _console_window)
+        lobby_friends_render(controller_index, window_bounds, is_screenshot);
+#endif
     if (render_flags == 4 && TEST_BIT((unsigned long)g_user_interface_globals.flags.peek(), 0))
     {
         struct user_interface_safe_area

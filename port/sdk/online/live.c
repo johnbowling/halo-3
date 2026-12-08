@@ -36,6 +36,7 @@ extern double strtod(const char *, char **);
 #define LIVE_HTTP_TIMEOUT_MS 5000u
 #endif
 #define LIVE_HEARTBEAT_MS 15000u
+#define LIVE_ACTIVITY_MIN_MS 3000u // a heartbeat for a new activity follows the one before by at least this
 #define LIVE_INVITE_POLL_MS 5000u
 #define LIVE_INVITE_POLL_MAX_MS 60000u
 #define LIVE_RESP_BUF_SIZE (128 * 1024)
@@ -117,6 +118,22 @@ static void sb_json_str(sbuf *b, const char *s)
             sb_char(b, '\\');
             sb_char(b, (char)c);
         } else if (c >= 0x20 && c < 0x7f) {
+            sb_char(b, (char)c);
+        }
+    }
+    sb_char(b, '"');
+}
+
+// As sb_json_str, but bytes of UTF-8 sequences (0x80 and up) are kept: text shown to players (port_live_set_activity).
+static void sb_json_utf8(sbuf *b, const char *s)
+{
+    sb_char(b, '"');
+    while (s != 0 && *s) {
+        unsigned char c = (unsigned char)*s++;
+        if (c == '"' || c == '\\') {
+            sb_char(b, '\\');
+            sb_char(b, (char)c);
+        } else if ((c >= 0x20 && c < 0x7f) || c >= 0x80) {
             sb_char(b, (char)c);
         }
     }
@@ -585,6 +602,13 @@ static struct {
     int bot_telemetry_unsupported; // 1 after server returned 404 for /xlive/v1/bots/telemetry
     int bot_recording_unsupported; // 1 after server returned 404 for /xlive/v1/bots/recordings
     char last_notice_id[64];       // last server maintenance/announcement notice shown as an in-game toast
+
+    // what the player is doing (port_live_set_activity), under the lock: sent with each heartbeat; a new line is sent
+    // sooner (activity_changed)
+    char activity[PORT_LIVE_ACTIVITY_MAX];
+    char look[PORT_LIVE_LOOK_MAX];
+    int activity_seconds;
+    volatile int activity_changed;
 } g_live;
 
 static void live_log(const char *msg)
@@ -883,7 +907,7 @@ PORT_MS_ABI int port_live_enabled(void)
 
 PORT_MS_ABI int port_live_signed_in(void) { return port_live_user_signed_in(0); }
 PORT_MS_ABI u64 port_live_xuid(void) { return port_live_user_xuid(0); }
-const char *port_live_gamertag(void) { return port_live_user_gamertag(0); }
+PORT_MS_ABI const char *port_live_gamertag(void) { return port_live_user_gamertag(0); }
 
 int port_live_user_enabled(unsigned int user_index)
 {
@@ -1945,7 +1969,7 @@ static int register_player_for(u64 xuid, const char *gamertag, const char *token
     for (int i = 0; i < 6; i++)
         machine_id |= ((u64)mac[i]) << ((5 - i) * 8);
 
-    char body[512];
+    char body[768];
     sbuf b;
     sb_init(&b, body, sizeof(body));
     sb_str(&b, "{\"xuid\":\"");
@@ -1962,6 +1986,29 @@ static int register_player_for(u64 xuid, const char *gamertag, const char *token
     sb_u64(&b, port);
     if (new_instance)
         sb_str(&b, ",\"newInstance\":true");
+    if (token != 0 && token[0] != 0) { // an account's player (not a guest): what they are doing, for their friends
+        char activity[PORT_LIVE_ACTIVITY_MAX], look[PORT_LIVE_LOOK_MAX];
+        live_host_lock();
+        __builtin_memcpy(activity, g_live.activity, sizeof(activity));
+        __builtin_memcpy(look, g_live.look, sizeof(look));
+        look[sizeof(look) - 1] = 0;
+        const int seconds = g_live.activity_seconds;
+        live_host_unlock();
+        activity[sizeof(activity) - 1] = 0;
+        if (activity[0] != 0) {
+            sb_str(&b, ",\"activity\":{\"text\":");
+            sb_json_utf8(&b, activity);
+            if (seconds >= 0) {
+                sb_str(&b, ",\"matchSeconds\":");
+                sb_u64(&b, (u64)seconds);
+            }
+            if (look[0] != 0) {
+                sb_str(&b, ",\"look\":");
+                sb_json_str(&b, look);
+            }
+            sb_char(&b, '}');
+        }
+    }
     sb_str(&b, "}");
 
     char resp[1024];
@@ -2009,6 +2056,7 @@ static void register_local_guests(int new_instance)
 
 static int poll_invites(void);
 static void qos_listen_retry(void);
+static void presence_refresh_if_wanted(u64 now);
 
 // The heartbeat thread: the player's heartbeat (register_player) every LIVE_HEARTBEAT_MS, and the game invites poll
 // every LIVE_INVITE_POLL_MS (twice as long after each failure to reach the server, up to LIVE_INVITE_POLL_MAX_MS; never
@@ -2040,8 +2088,15 @@ static void heartbeat_thread(void *arg)
         const int u0 = port_live_signed_in();
         if (u0)
             refresh_relay_if_due();
+        // a new activity goes now rather than with the next heartbeat, a few seconds after the heartbeat before at least
+        if (u0 && __atomic_load_n(&g_live.activity_changed, __ATOMIC_ACQUIRE) &&
+            next_heartbeat <= now + (LIVE_HEARTBEAT_MS - LIVE_ACTIVITY_MIN_MS) * 1000ull)
+            next_heartbeat = now;
+        if (u0)
+            presence_refresh_if_wanted(now);
         if (now >= next_heartbeat) {
             next_heartbeat = now + LIVE_HEARTBEAT_MS * 1000ull;
+            __atomic_store_n(&g_live.activity_changed, 0, __ATOMIC_RELEASE); // this heartbeat carries it
             if (u0)
                 qos_listen_retry();
             for (unsigned int u = 0; u < 4; u++)
@@ -3192,6 +3247,55 @@ static void user_props_changed(u32 user_index)
     if (__atomic_exchange_n(&g_live.props_push_queued[user_index], 1, __ATOMIC_ACQ_REL))
         return;
     port_live_post(props_push_job, &user_index, sizeof(user_index));
+}
+
+PORT_MS_ABI void port_live_set_activity(const char *utf8, int match_seconds)
+{
+    char text[PORT_LIVE_ACTIVITY_MAX];
+    unsigned int n = 0;
+    while (utf8 != 0 && utf8[n] != 0 && n + 1 < sizeof(text)) {
+        text[n] = utf8[n];
+        n++;
+    }
+    if (utf8 != 0 && utf8[n] != 0) { // cut: before the UTF-8 sequence the cut fell in (or the last one)
+        while (n > 0 && ((unsigned char)text[n - 1] & 0xc0) == 0x80)
+            n--;
+        if (n > 0 && ((unsigned char)text[n - 1] & 0x80) != 0)
+            n--;
+    }
+    text[n] = 0;
+    if (match_seconds < 0)
+        match_seconds = -1;
+    live_host_lock();
+    const int changed = __builtin_strcmp(text, g_live.activity) != 0;
+    if (changed)
+        __builtin_memcpy(g_live.activity, text, n + 1);
+    g_live.activity_seconds = match_seconds;
+    live_host_unlock();
+    if (changed) {
+        __atomic_store_n(&g_live.activity_changed, 1, __ATOMIC_RELEASE);
+        live_log2("activity: ", text[0] != 0 ? text : "(none)");
+    }
+}
+
+PORT_MS_ABI void port_live_set_look(const char *look)
+{
+    char text[PORT_LIVE_LOOK_MAX];
+    unsigned int n = 0;
+    while (look != 0 && look[n] != 0 && n + 1 < sizeof(text)) {
+        const char c = look[n];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')))
+            break;
+        text[n++] = c;
+    }
+    text[n] = 0;
+    live_host_lock();
+    const int changed = __builtin_strcmp(text, g_live.look) != 0;
+    if (changed)
+        __builtin_memcpy(g_live.look, text, n + 1);
+    live_host_unlock();
+    if (changed)
+        __atomic_store_n(&g_live.activity_changed, 1, __ATOMIC_RELEASE);
 }
 
 void port_live_set_context(u32 user_index, u32 id, u32 value)
@@ -4721,6 +4825,127 @@ static void parse_friend_list(const char *resp, const char *key, int kind, port_
     }
 }
 
+static int read_friends(port_live_friend *out, unsigned int capacity, unsigned int *count_out, const u32 *stamp);
+
+// The friends online as the list was last read, for the lobby's panel (port_live_friends_online): under its own lock,
+// taken briefly; never with another held. `wanted_us`: when the panel last asked (the heartbeat thread reads the list
+// again every PORT_LIVE_PRESENCE_REFRESH_MS while it does).
+#define LIVE_PRESENCE_MAX 32
+#define LIVE_PRESENCE_WANTED_MS 5000u
+static struct {
+    volatile char busy;
+    u64 owner;
+    port_live_friend_presence online[LIVE_PRESENCE_MAX];
+    unsigned int count, total;
+    u64 read_us;            // when they were read (0: never, for this owner)
+    volatile u64 wanted_us;
+} g_presence;
+
+static void presence_lock(void)
+{
+    while (__atomic_test_and_set(&g_presence.busy, __ATOMIC_ACQUIRE))
+        __builtin_ia32_pause();
+}
+static void presence_unlock(void) { __atomic_clear(&g_presence.busy, __ATOMIC_RELEASE); }
+
+// The friends online of a friends list (the object `resp`), as their order there, those in a match last.
+static void read_presence(const char *resp, u64 owner)
+{
+    static port_live_friend_presence found[LIVE_PRESENCE_MAX]; // under the friends list's reading lock
+    unsigned int count = 0, total = 0;
+    const char *list = json_find_key(resp, "friends");
+    if (list != 0 && *(list = skip_ws(list)) == '[') {
+        list = skip_ws(list + 1);
+        while (*list == '{') {
+            port_live_friend f;
+            if (parse_friend(list, &f, PORT_LIVE_FRIEND) && f.online != PORT_LIVE_OFFLINE) {
+                total++;
+                if (count < LIVE_PRESENCE_MAX) {
+                    port_live_friend_presence *p = &found[count++];
+                    __builtin_memset(p, 0, sizeof(*p));
+                    p->xuid = f.xuid;
+                    __builtin_memcpy(p->gamertag, f.gamertag, sizeof(p->gamertag));
+                    p->state = f.online;
+                    p->match_seconds = -1;
+                    const char *v = json_find_key(list, "activity");
+                    if (v != 0)
+                        json_read_string(v, p->activity, sizeof(p->activity));
+                    if ((v = json_find_key(list, "look")) != 0 && json_string_fits(v, sizeof(p->look)))
+                        json_read_string(v, p->look, sizeof(p->look));
+                    u32 seconds = 0;
+                    if ((v = json_find_key(list, "matchSeconds")) != 0 && json_read_uint(v, &seconds))
+                        p->match_seconds = seconds > 86400u ? 86400 : (int)seconds;
+                    p->with_you = (v = json_find_key(list, "withYou")) != 0 && *skip_ws(v) == 't';
+                    u32 exp = 0, penalty = 0, skill = 0;
+                    if ((v = json_find_key(list, "exp")) != 0 && json_read_uint(v, &exp)) {
+                        p->has_stats = 1;
+                        p->experience = exp > 0x7fffffffu ? 0x7fffffff : (int)exp;
+                        if ((v = json_find_key(list, "expPenalty")) != 0 && json_read_uint(v, &penalty))
+                            p->experience_penalty = penalty > 0x7fffffffu ? 0x7fffffff : (int)penalty;
+                        if ((v = json_find_key(list, "highestSkill")) != 0 && json_read_uint(v, &skill))
+                            p->highest_skill = skill > 50u ? 50 : (int)skill;
+                    }
+                }
+            }
+            list = skip_ws(json_skip_value(list));
+            if (*list == ',')
+                list = skip_ws(list + 1);
+        }
+    }
+    presence_lock();
+    g_presence.owner = owner;
+    g_presence.count = 0;
+    for (int late = 0; late < 2; late++) // those not in a match first
+        for (unsigned int i = 0; i < count; i++)
+            if ((found[i].state == PORT_LIVE_IN_MATCH || found[i].match_seconds >= 0) == (late != 0))
+                g_presence.online[g_presence.count++] = found[i];
+    g_presence.total = total;
+    g_presence.read_us = lan_host_microseconds();
+    presence_unlock();
+}
+
+PORT_MS_ABI unsigned int port_live_friends_online(port_live_friend_presence *out, unsigned int capacity,
+    unsigned int *total)
+{
+    if (total != 0)
+        *total = 0;
+    const u64 owner = port_live_signed_in() ? port_live_xuid() : 0;
+    if (owner == 0)
+        return 0;
+    const u64 now = lan_host_microseconds();
+    __atomic_store_n(&g_presence.wanted_us, now, __ATOMIC_RELEASE);
+    unsigned int count = 0;
+    presence_lock();
+    if (g_presence.owner == owner) {
+        const int since = (int)((now - g_presence.read_us) / 1000000ull);
+        for (unsigned int i = 0; i < g_presence.count && count < capacity; i++) {
+            out[count] = g_presence.online[i];
+            if (out[count].match_seconds >= 0)
+                out[count].match_seconds += since;
+            count++;
+        }
+        if (total != 0)
+            *total = g_presence.total;
+    }
+    presence_unlock();
+    return count;
+}
+
+// The heartbeat thread: the friends list read again while the panel shows, every PORT_LIVE_PRESENCE_REFRESH_MS.
+static void presence_refresh_if_wanted(u64 now)
+{
+    static u64 next_us, next_owner; // the heartbeat thread's: the next read (whether this one reaches the server or not)
+    const u64 wanted = __atomic_load_n(&g_presence.wanted_us, __ATOMIC_ACQUIRE);
+    if (wanted == 0 || now - wanted > LIVE_PRESENCE_WANTED_MS * 1000ull || !port_live_friends_supported())
+        return;
+    const u64 owner = port_live_xuid();
+    if (owner == next_owner && now < next_us)
+        return;
+    next_owner = owner;
+    next_us = now + PORT_LIVE_PRESENCE_REFRESH_MS * 1000ull;
+    read_friends(0, 0, 0, 0);
+}
+
 // Reads the friends list, for the cache (as read for `stamp`) and, when `out` is given, for the caller.
 static int read_friends(port_live_friend *out, unsigned int capacity, unsigned int *count_out, const u32 *stamp)
 {
@@ -4748,6 +4973,7 @@ static int read_friends(port_live_friend *out, unsigned int capacity, unsigned i
             port_spin_wait_hint();
         unsigned int friends = 0;
         parse_friend_list(resp, "friends", PORT_LIVE_FRIEND, all, LIVE_FRIENDS_MAX, &friends);
+        read_presence(resp, owner);
         friends_lock();
         g_friends.owner = owner;
         g_friends.count = friends;
@@ -4932,6 +5158,43 @@ int port_live_invite_ack(const char *id, int accepted)
 
 int port_live_invites_supported(void) { return !__atomic_load_n(&g_live.invites_unsupported, __ATOMIC_ACQUIRE); }
 int port_live_friends_supported(void) { return !__atomic_load_n(&g_live.friends_unsupported, __ATOMIC_ACQUIRE); }
+
+// The lobby panel's Invite (port_live_friend_invite), on the Live worker: as the Guide's Invite to Game.
+typedef struct {
+    u64 xuid;
+    char gamertag[32];
+} live_friend_invite;
+
+static PORT_MS_ABI void friend_invite_job(const void *data)
+{
+    live_friend_invite job;
+    __builtin_memcpy(&job, data, sizeof(job));
+    job.gamertag[sizeof(job.gamertag) - 1] = 0;
+    port_invite_lobby lobby;
+    const char *why = "";
+    const int result = !port_invite_current_lobby(&lobby, &why)
+                           ? 1
+                           : port_live_invite_send(job.xuid, lobby.session, lobby.session_class);
+    if (result == 0)
+        guide_toast_post(GUIDE_TOAST_FRIEND, "Invite Sent", job.gamertag[0] != 0 ? job.gamertag : "Your friend", "", "");
+    else
+        guide_toast_post(GUIDE_TOAST_FRIEND, "Invite Not Sent",
+                         result == 1 && why != 0 && why[0] != 0     ? why
+                         : result == PORT_LIVE_UNSUPPORTED          ? "This Live server delivers no game invites."
+                                                                    : "The Live server could not be reached.",
+                         "", "");
+}
+
+PORT_MS_ABI void port_live_friend_invite(unsigned long long xuid, const char *gamertag)
+{
+    live_friend_invite job;
+    __builtin_memset(&job, 0, sizeof(job));
+    job.xuid = xuid;
+    for (unsigned int i = 0; gamertag != 0 && gamertag[i] != 0 && i + 1 < sizeof(job.gamertag); i++)
+        job.gamertag[i] = gamertag[i];
+    if (xuid != 0 && port_live_signed_in())
+        port_live_post(friend_invite_job, &job, sizeof(job));
+}
 
 // One poll (the heartbeat thread): each invite delivered goes to the inbox (invite.c drops one it has). Returns 0, -1
 // when the server could not be asked, PORT_LIVE_UNSUPPORTED.
