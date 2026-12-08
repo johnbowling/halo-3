@@ -29,6 +29,10 @@ extern "C" int PORT_MS_ABI QueryPerformanceFrequency(long long *frequency);
 extern "C" uint32_t PORT_MS_ABI GetCurrentThreadId(void);
 extern "C" void PORT_MS_ABI Sleep(uint32_t milliseconds);
 extern "C" PORT_MS_ABI unsigned int port_config_anisotropy(void);
+#if defined(__APPLE__)
+extern "C" bool PORT_MS_ABI port_campaign_can_service_network();
+extern "C" void PORT_MS_ABI port_campaign_service_network();
+#endif
 
 static_assert(sizeof(void *) != 8 || sizeof(s_xenos_texture_desc) == 28, "ABI size mismatch");
 static_assert(sizeof(void *) != 8 || (sizeof(s_port_d3d_texture_source) == 72 &&
@@ -1035,7 +1039,7 @@ void record_enqueue_request(s_record_request *r)
     port_gpu_monitor_broadcast(g_record.monitor);
 }
 
-template<class F> void record_sync(const F &f)
+template<class F> void record_sync(const F &f, [[maybe_unused]] bool service_campaign = false)
 {
     auto cmd = record_command(f);
     if (record_owner()) return record_wait(record_publish(cmd), "drain");
@@ -1044,7 +1048,20 @@ template<class F> void record_sync(const F &f)
     port_gpu_monitor_lock(g_record.monitor);
     s_record_request r = {cmd, record_head(), nullptr, false};
     record_enqueue_request(&r);
-    while (!r.done) port_gpu_monitor_wait(g_record.monitor);
+    while (!r.done) {
+#if defined(__APPLE__)
+        if (service_campaign) {
+            port_gpu_monitor_wait_for(g_record.monitor, 32);
+            if (!r.done) {
+                port_gpu_monitor_unlock(g_record.monitor);
+                port_campaign_service_network();
+                port_gpu_monitor_lock(g_record.monitor);
+            }
+            continue;
+        }
+#endif
+        port_gpu_monitor_wait(g_record.monitor);
+    }
     port_gpu_monitor_unlock(g_record.monitor);
 }
 
@@ -7866,10 +7883,15 @@ void PORT_MS_ABI port_vk_memory_streamed(const void *base, uint32_t size)
     if (record_remote()) {
         resource_touch_changed();
         record_drop_export_hints();
-        return record_dispatch([=] {
+        const auto invalidate = [=] {
             port_vk_memory_streamed(base, size);
             record_finish_export_invalidation();
-        });
+        };
+#if defined(__APPLE__)
+        if (!record_owner() && port_campaign_can_service_network())
+            return record_sync(invalidate, true);
+#endif
+        return record_dispatch(invalidate);
     }
     if (g_started <= 0 || base == 0 || size == 0)
         return;
