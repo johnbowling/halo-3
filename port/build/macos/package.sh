@@ -7,7 +7,7 @@ repo=$(cd "$here/../../.." && pwd)
 minimum_macos=14.4
 version=${HALO3_VERSION:-0.1.0}
 version=${version#v}
-update_repo=${HALO3_UPDATE_REPO:-madebyjordan/halo-3}
+update_repo=${HALO3_UPDATE_REPO:-madebyjordan/halo-3-reloaded}
 if [[ ! $version =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ||
       ! $update_repo =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
     echo "package.sh: use a numeric HALO3_VERSION (such as 1.2.3) and an owner/repo HALO3_UPDATE_REPO" >&2
