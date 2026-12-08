@@ -1,4 +1,4 @@
-; Halo 3 Native PC Port — Per-User Windows Installer (NSIS 3, Unicode, zero UAC)
+; Halo 3 Reloaded — Per-User Windows Installer (NSIS 3, Unicode, zero UAC)
 ;
 ; Installs to %LOCALAPPDATA%\Programs\Halo 3 without requiring administrator privileges.
 ; User game data (%LOCALAPPDATA%\halo3) and config (%APPDATA%\Halo3\halo3.ini) are
@@ -28,9 +28,9 @@ SetDateSave off
   !define OUT_FILE "Halo3-Setup.exe"
 !endif
 
-!define APP_NAME "Halo 3"
-!define APP_FULL_NAME "Halo 3 (Native PC Port)"
-!define APP_PUBLISHER "Halo 3 PC Port"
+!define APP_NAME "Halo 3 Reloaded"
+!define APP_FULL_NAME "Halo 3 Reloaded"
+!define APP_PUBLISHER "Halo 3 Reloaded"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Halo3PCPort"
 
 Name "${APP_NAME} ${APP_VERSION}"
@@ -38,7 +38,7 @@ Caption "${APP_FULL_NAME} Setup"
 OutFile "${OUT_FILE}"
 InstallDir "$LOCALAPPDATA\Programs\Halo 3"
 InstallDirRegKey HKCU "${UNINST_KEY}" "InstallLocation"
-BrandingText "Halo 3 Native PC Port"
+BrandingText "Halo 3 Reloaded"
 ShowInstDetails nevershow
 ShowUnInstDetails nevershow
 
@@ -48,10 +48,10 @@ ShowUnInstDetails nevershow
 !define MUI_ABORTWARNING
 
 !define MUI_WELCOMEPAGE_TITLE "Welcome to Halo 3 Setup"
-!define MUI_WELCOMEPAGE_TEXT "This wizard will install ${APP_FULL_NAME} (${APP_VERSION}) for your user account — no administrator permissions required.$\r$\n$\r$\nAfter installation, Halo 3 will guide you through selecting your retail Halo 3 Xbox 360 .iso and preparing your local game data.$\r$\n$\r$\nClick Next to continue."
+!define MUI_WELCOMEPAGE_TEXT "This wizard will install ${APP_FULL_NAME} (${APP_VERSION}) for your user account — no administrator permissions required.$\r$\n$\r$\nAfter installation, Halo 3 Reloaded will guide you through selecting your retail Halo 3 Xbox 360 .iso and preparing your local game data.$\r$\n$\r$\nClick Next to continue."
 
 !define MUI_FINISHPAGE_TITLE "Halo 3 is Installed"
-!define MUI_FINISHPAGE_TEXT "${APP_FULL_NAME} has been installed.$\r$\n$\r$\nClick Finish to launch Halo 3 and complete one-time disc setup."
+!define MUI_FINISHPAGE_TEXT "${APP_FULL_NAME} has been installed.$\r$\n$\r$\nClick Finish to launch Halo 3 Reloaded and complete one-time disc setup."
 !define MUI_FINISHPAGE_RUN "$INSTDIR\Halo3.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Launch Halo 3"
 

@@ -1,4 +1,4 @@
-// Halo 3 Native PC Port - Linux GUI Launcher & First-Run Setup (halo3-launcher)
+// Halo 3 Reloaded - Linux GUI Launcher & First-Run Setup (halo3-launcher)
 //
 // Shared by BOTH Halo3-x86_64.AppImage and Halo3-x86_64.flatpak.
 // Links ONLY against libc, libm, libpthread, libdl (GLIBC <= 2.31).
@@ -2139,10 +2139,10 @@ static void xgui_render(XGui *g) {
     int pad = 28;
     // 48x48 icon at y=23..71 (center y=47); title+subtitle block visually centered on y=47
     surf_draw_halo_badge(s, pad, 23);
-    surf_draw_text(s, pad + 64, 28, 26, COL_TEXT, "HALO 3", 0);
+    surf_draw_text(s, pad + 64, 28, 26, COL_TEXT, "HALO 3 RELOADED", 0);
 
     char sub[256];
-    snprintf(sub, sizeof(sub), "Native 64-bit PC Port - %s%s",
+    snprintf(sub, sizeof(sub), "%s%s",
              g_cfg.local_version[0] ? g_cfg.local_version : "Linux",
              g_cfg.is_flatpak ? "  (Flatpak)" : "");
     surf_draw_text(s, pad + 64, 55, 13, COL_TEXT_DIM, sub, s->w - pad * 2 - 64);
@@ -2405,7 +2405,7 @@ static int run_setup_gui(int auto_start, int error_only, const char *err_title, 
 
     g.win = g_x11.XCreateSimpleWindow(dpy, root, wx, wy, (unsigned int)g.surf.w, (unsigned int)g.surf.h,
                                       0, COL_BG, COL_BG);
-    g_x11.XStoreName(dpy, g.win, error_only ? "Halo 3 - Error" : "Halo 3");
+    g_x11.XStoreName(dpy, g.win, error_only ? "Halo 3 Reloaded - Error" : "Halo 3 Reloaded");
 
     // Fixed window size
     XSizeHints *hints = g_x11.XAllocSizeHints();
@@ -2822,7 +2822,7 @@ static void show_fatal_error(const char *title, const char *msg) {
 // Help / CLI / Defaults / Launch
 // ---------------------------------------------------------------------------
 static void print_version(void) {
-    printf("Halo 3 PC Port %s (x86_64%s, shader ABI %s)\n",
+    printf("Halo 3 Reloaded %s (x86_64%s, shader ABI %s)\n",
            g_cfg.local_version[0] ? g_cfg.local_version : "unknown",
            g_cfg.is_flatpak ? " Flatpak" : "",
            g_cfg.shader_abi[0] ? g_cfg.shader_abi : "unknown");
@@ -2830,7 +2830,7 @@ static void print_version(void) {
 
 static void print_help(void) {
     puts(
-        "Halo 3 - Native 64-bit PC Port (Linux)\n"
+        "Halo 3 Reloaded - native 64-bit PC port of Halo 3 (Linux)\n"
         "\n"
         "Usage:\n"
         "  Halo3-x86_64.AppImage [/path/to/Halo3.iso | /path/to/halo3-disc] [options]\n"

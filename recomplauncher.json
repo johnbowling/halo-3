@@ -1,8 +1,8 @@
 {
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
-  "name": "Halo 3 PC Port",
-  "repo": "madebyjordan/halo-3",
+  "name": "Halo 3 Reloaded",
+  "repo": "madebyjordan/halo-3-reloaded",
   "inputs": [
     {
       "id": "game",

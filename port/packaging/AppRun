@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AppRun entry point for Halo 3 (Native 64-bit x86_64 PC Port) AppImage.
+# AppRun entry point for the Halo 3 Reloaded AppImage (native 64-bit x86_64 PC port of Halo 3).
 #
 # Handles optional AppImage self-updates (when running from a writable .AppImage),
 # then hands off directly to usr/bin/halo3-launcher (native GUI setup, XDG Desktop
@@ -50,7 +50,7 @@ check_and_apply_update() {
   fi
   original_id="$(stat -Lc '%d:%i' -- "$APPIMAGE" 2>/dev/null)" || return 0
 
-  local repo="${HALO3_UPDATE_REPO:-madebyjordan/halo-3}"
+  local repo="${HALO3_UPDATE_REPO:-madebyjordan/halo-3-reloaded}"
   local api_url="${HALO3_UPDATE_API_URL:-https://api.github.com/repos/${repo}/releases/latest}"
   local token="${HALO3_UPDATE_TOKEN:-${HALO3_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}}"
   local protocols='=https' asset_url_key=browser_download_url

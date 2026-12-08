@@ -15,7 +15,7 @@ param(
     [string]$InstallDir,
 
     [string]$CurrentVersion = "unknown",
-    [string]$Repo = "madebyjordan/halo-3",
+    [string]$Repo = "madebyjordan/halo-3-reloaded",
     [switch]$Force,
     [switch]$Report,
     [switch]$CheckOnly,

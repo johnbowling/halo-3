@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
   <id>io.github.summers_aaron.Halo3</id>
-  <name>Halo 3</name>
-  <summary>Native 64-bit PC port of Halo 3 (Xbox 360)</summary>
+  <name>Halo 3 Reloaded</name>
+  <summary>The original Halo 3, rebuilt for PC</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>LicenseRef-proprietary</project_license>
   <launchable type="desktop-id">io.github.summers_aaron.Halo3.desktop</launchable>
   <description>
     <p>
-      Native 64-bit x86_64 Vulkan 1.3 PC port of Halo 3 (Xbox 360). On first launch,
+      Halo 3 Reloaded is a native 64-bit x86_64 Vulkan 1.3 PC port of Halo 3 (Xbox 360). On first launch,
       a guided setup window lets you select your retail Halo 3 Xbox 360 disc image (.iso)
       or extracted disc folder, automatically extracts game assets and translates retail
       Xenos shaders to Vulkan SPIR-V into your sandboxed user data directory, and launches

@@ -265,7 +265,7 @@ static unsigned enum_pulse(xhv_capture_device *out, unsigned capacity)
     if (ml == 0)
         return 0;
     void *api = g_pa.mainloop_get_api(ml);
-    void *ctx = api ? g_pa.context_new(api, "Halo 3") : 0;
+    void *ctx = api ? g_pa.context_new(api, "Halo 3 Reloaded") : 0;
     if (ctx == 0) {
         g_pa.mainloop_free(ml);
         return 0;
@@ -341,7 +341,7 @@ static int open_pulse(const char *device_id)
     if (ml == 0)
         return 0;
     void *api = g_pa.mainloop_get_api(ml);
-    void *ctx = api ? g_pa.context_new(api, "Halo 3") : 0;
+    void *ctx = api ? g_pa.context_new(api, "Halo 3 Reloaded") : 0;
     if (ctx == 0) {
         g_pa.mainloop_free(ml);
         return 0;

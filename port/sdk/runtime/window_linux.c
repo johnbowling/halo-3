@@ -355,7 +355,7 @@ static int try_inhibit_screensaver(void)
     if (msg == 0)
         return 0;
     dbus_iter_buf iter;
-    const char *app = "Halo 3", *reason = "Playing Halo 3";
+    const char *app = "Halo 3 Reloaded", *reason = "Playing Halo 3";
     g_inhibit.iter_init_append(msg, &iter);
     g_inhibit.iter_append_basic(&iter, 's', &app);
     g_inhibit.iter_append_basic(&iter, 's', &reason);
@@ -390,7 +390,7 @@ static int try_inhibit_power_management(void)
     if (msg == 0)
         return 0;
     dbus_iter_buf iter;
-    const char *app = "Halo 3", *reason = "Playing Halo 3";
+    const char *app = "Halo 3 Reloaded", *reason = "Playing Halo 3";
     g_inhibit.iter_init_append(msg, &iter);
     g_inhibit.iter_append_basic(&iter, 's', &app);
     g_inhibit.iter_append_basic(&iter, 's', &reason);
@@ -423,7 +423,7 @@ static int try_inhibit_gnome(uint32_t xid)
     if (msg == 0)
         return 0;
     dbus_iter_buf iter;
-    const char *app = "Halo 3", *reason = "Playing Halo 3";
+    const char *app = "Halo 3 Reloaded", *reason = "Playing Halo 3";
     uint32_t flags = 12u; // 4 = suspend | 8 = idle
     g_inhibit.iter_init_append(msg, &iter);
     g_inhibit.iter_append_basic(&iter, 's', &app);
@@ -2702,7 +2702,7 @@ static int wayland_window_open(const char *title, unsigned int width, unsigned i
     g_wl_api.proxy_add_listener(g_wl.xdg_toplevel, g_wl_xdg_toplevel_listener, 0);
 
     const char *app_id = access("/.flatpak-info", F_OK) == 0 ? "io.github.summers_aaron.Halo3" : "halo3";
-    g_wl_api.proxy_marshal(g_wl.xdg_toplevel, 2u, title != 0 ? title : "Halo 3");
+    g_wl_api.proxy_marshal(g_wl.xdg_toplevel, 2u, title != 0 ? title : "Halo 3 Reloaded");
     g_wl_api.proxy_marshal(g_wl.xdg_toplevel, 3u, app_id);
 
     if (g_wl.deco_mgr != 0) {
