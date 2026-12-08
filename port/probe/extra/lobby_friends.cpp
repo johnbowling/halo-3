@@ -219,6 +219,14 @@ void activity(char *out, unsigned long capacity, long *match_seconds)
 const long k_widget_name = 0x29c;       // the gamertag (_pregame_lobby_string_name)
 const long k_widget_emblem = 0x103b6;
 const long k_widget_rank_box = 0x103c6;
+// A row with the focus (the pointer on it, or the list's selection) fades these parts out and a larger set in, each
+// under its own name: c_gui_roster_list_widget::update.
+const long k_widget_plate_focused = 0x103b8;
+const long k_widget_name_focused = 0x103b5;
+const long k_widget_emblem_focused = 0x103b7;
+const long k_widget_skill_focused = 0x103bb;
+const long k_widget_rank_focused = 0x103bd;
+const long k_widget_rank_box_focused = 0x103c7;
 const long k_widget_players_in_game = 0x102c9; // the roster's heading: "1 Player (16 max)"
 
 const unsigned long k_text_ice = 0xff698cbc;     // the UI's text colours (user interface globals)
@@ -252,6 +260,28 @@ bool visible(const s_render &render)
 {
     const unsigned long color = render.base.type == _gui_text_widget ? render.text.color : render.bitmap.tint;
     return (color >> 24) != 0;
+}
+
+// A roster row's part as it looks without the focus: the row fades it out while its focused twin fades in, so it is
+// as visible as the more visible of the two. A part neither of which shows is not there (`*has` false).
+void unfocused(s_render *render, bool *has, unsigned long focused_alpha)
+{
+    if (!*has)
+        return;
+    const bool text = render->base.type == _gui_text_widget;
+    unsigned long color = text ? render->text.color : render->bitmap.tint;
+    unsigned long alpha = color >> 24;
+    if (focused_alpha > alpha)
+        alpha = focused_alpha;
+    if (alpha == 0) {
+        *has = false;
+        return;
+    }
+    color = (color & 0x00ffffff) | (alpha << 24);
+    if (text)
+        render->text.color = color;
+    else
+        render->bitmap.tint = color;
 }
 
 // A widget's render data, as the window manager assembles it (the widget's own kind).
@@ -489,16 +519,29 @@ bool read_roster(c_gui_screen_widget *top, const rectangle2d &viewport, s_templa
         s_render plate = {}, name = {}, emblem = {}, skill = {}, rank = {}, box = {};
         bool has_plate = false, has_name = false, has_emblem = false, has_skill = false, has_rank = false,
              has_box = false, rank_by_sequence = false;
+        // how far each part's focused twin has faded in (its alpha)
+        unsigned long plate_focus = 0, name_focus = 0, emblem_focus = 0, skill_focus = 0, rank_focus = 0, box_focus = 0;
         for (c_gui_widget *part = item->get_children(); part != nullptr; part = part->get_next()) {
             if (!part->should_render(nullptr))
                 continue;
             s_render render;
             assemble(part, viewport, &render);
-            if (!visible(render))
-                continue;
             const long id = part->get_name();
             const e_gui_widget_type type = part->get_type();
-            if (type == _gui_bitmap_widget && id == _roster_data_column_base_color && !has_plate)
+            const unsigned long alpha = (type == _gui_text_widget ? render.text.color : render.bitmap.tint) >> 24;
+            if (type == _gui_bitmap_widget && id == k_widget_plate_focused)
+                plate_focus = alpha > plate_focus ? alpha : plate_focus;
+            else if (type == _gui_text_widget && id == k_widget_name_focused)
+                name_focus = alpha > name_focus ? alpha : name_focus;
+            else if (type == _gui_bitmap_widget && id == k_widget_emblem_focused)
+                emblem_focus = alpha > emblem_focus ? alpha : emblem_focus;
+            else if (type == _gui_bitmap_widget && id == k_widget_skill_focused)
+                skill_focus = alpha > skill_focus ? alpha : skill_focus;
+            else if (type == _gui_bitmap_widget && id == k_widget_rank_focused)
+                rank_focus = alpha > rank_focus ? alpha : rank_focus;
+            else if (type == _gui_bitmap_widget && id == k_widget_rank_box_focused)
+                box_focus = alpha > box_focus ? alpha : box_focus;
+            else if (type == _gui_bitmap_widget && id == _roster_data_column_base_color && !has_plate)
                 plate = render, has_plate = true;
             else if (type == _gui_text_widget && id == k_widget_name && !has_name)
                 name = render, has_name = true;
@@ -516,6 +559,13 @@ bool read_roster(c_gui_screen_widget *top, const rectangle2d &viewport, s_templa
             else if (type == _gui_bitmap_widget && id == k_widget_rank_box && !has_box)
                 box = render, has_box = true;
         }
+        // a focused row is the same row: its parts are there, as visible as they or their focused twins are
+        unfocused(&plate, &has_plate, plate_focus);
+        unfocused(&name, &has_name, name_focus);
+        unfocused(&emblem, &has_emblem, emblem_focus);
+        unfocused(&skill, &has_skill, skill_focus);
+        unfocused(&rank, &has_rank, rank_focus);
+        unfocused(&box, &has_box, box_focus);
         if (!has_plate || !has_name)
             continue; // not a player's row ("press A to join", a search slot)
         float b[4];
