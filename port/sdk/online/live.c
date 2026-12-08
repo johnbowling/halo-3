@@ -4844,7 +4844,7 @@ static struct {
 static void presence_lock(void)
 {
     while (__atomic_test_and_set(&g_presence.busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
 }
 static void presence_unlock(void) { __atomic_clear(&g_presence.busy, __ATOMIC_RELEASE); }
 
