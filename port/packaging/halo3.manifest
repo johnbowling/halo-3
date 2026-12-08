@@ -5,7 +5,7 @@
     processorArchitecture="*"
     name="Halo3.PC.Port.Launcher"
     type="win32"/>
-  <description>Halo 3 Native PC Port</description>
+  <description>Halo 3 Reloaded</description>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity

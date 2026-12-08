@@ -6477,7 +6477,7 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
             log_text("HALO3_RES is not WxH; using the back buffer size\n");
     }
     g_window = window != 0 && window[0] == '1' && window[1] == '\0';
-    if (g_window && !port_window_open("Halo 3", g_window_width, g_window_height)) {
+    if (g_window && !port_window_open("Halo 3 Reloaded", g_window_width, g_window_height)) {
         log_text("no window (see above); rendering offscreen\n");
         g_window = 0;
     }

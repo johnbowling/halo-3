@@ -224,7 +224,7 @@ static int open_pulse(unsigned channels, port_audio_sink *sink)
     pa_buffer_attr_t attr = {(unsigned)-1, PORT_AUDIO_RATE * 60 / 1000 * frame_bytes, (unsigned)-1,
         512 * frame_bytes, (unsigned)-1};
     int error = 0;
-    g_pulse.stream = g_pulse.simple_new(0, "Halo 3", PA_STREAM_PLAYBACK, 0, "game audio", &spec,
+    g_pulse.stream = g_pulse.simple_new(0, "Halo 3 Reloaded", PA_STREAM_PLAYBACK, 0, "game audio", &spec,
         channels == 6 ? &map : 0, &attr, &error);
     if (g_pulse.stream == 0)
         return 0;

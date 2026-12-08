@@ -70,7 +70,7 @@ jobs:
               rel = json.loads(resp.read().decode("utf-8"))
 
           tag_name = rel.get("tag_name") or tag or "release"
-          title = (rel.get("name") or f"Halo 3 PC Port {tag_name}").strip()
+          title = (rel.get("name") or f"Halo 3 Reloaded {tag_name}").strip()
           html_url = rel.get("html_url") or f"https://github.com/{repo}/releases"
           body = (rel.get("body") or "").replace("\r\n", "\n").strip()
 

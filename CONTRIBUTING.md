@@ -1,6 +1,6 @@
-# Contributing to Halo 3 PC Port
+# Contributing to Halo 3 Reloaded
 
-Thanks for wanting to help improve the Halo 3 PC Port! Because this project combines a native PC platform layer, an online service, and a 100% byte-matching decompilation of retail Halo 3 (2007), please read these guidelines before opening a pull request.
+Thanks for wanting to help improve Halo 3 Reloaded! Because this project combines a native PC platform layer, an online service, and a 100% byte-matching decompilation of retail Halo 3 (2007), please read these guidelines before opening a pull request.
 
 ---
 

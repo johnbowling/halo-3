@@ -1,4 +1,4 @@
-// Halo 3 Native PC Port - Windows GUI Launcher & First-Run Setup (Halo3.exe)
+// Halo 3 Reloaded - Windows GUI Launcher & First-Run Setup (Halo3.exe)
 //
 // Zero-dependency Win32 GUI (/subsystem:windows, x86_64):
 //   - Zero black console window when double-clicked or launched from Start Menu / Desktop
@@ -655,14 +655,14 @@ static void print_version(void) {
     char ver[128], abi[64], buf[512];
     WideCharToMultiByte(CP_UTF8, 0, g_cfg.local_version, -1, ver, sizeof(ver), NULL, NULL);
     WideCharToMultiByte(CP_UTF8, 0, g_cfg.shader_abi, -1, abi, sizeof(abi), NULL, NULL);
-    snprintf(buf, sizeof(buf), "Halo 3 PC Port %s (Windows, shader ABI %s)\r\n",
+    snprintf(buf, sizeof(buf), "Halo 3 Reloaded %s (Windows, shader ABI %s)\r\n",
              ver[0] ? ver : "unknown", abi[0] ? abi : "unknown");
     write_console_or_stdout(buf);
 }
 
 static void print_help(void) {
     static const char *help =
-        "Halo 3 - Native 64-bit PC Port (Windows)\r\n"
+        "Halo 3 Reloaded - native 64-bit PC port of Halo 3 (Windows)\r\n"
         "\r\n"
         "Usage:\r\n"
         "  Halo3.exe [C:\\path\\to\\Halo3.iso | C:\\path\\to\\halo3-disc] [options]\r\n"

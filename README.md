@@ -1,15 +1,15 @@
-# Halo 3 PC Port
+# Halo 3 Reloaded
 
 Play the original **Halo 3 (2007)** natively on your PC, with online matchmaking on **Halo 3 Online**.
 
 News, the leaderboard and service records are on **[halo3online.net](https://halo3online.net)**.
 
 <p align="center">
-  <a href="https://github.com/madebyjordan/halo-3/releases/latest/download/Halo3-Windows-Portable.zip"><b>⬇ Download for Windows</b></a>
+  <a href="https://github.com/madebyjordan/halo-3-reloaded/releases/latest/download/Halo3-Windows-Portable.zip"><b>⬇ Download for Windows</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/madebyjordan/halo-3/releases/latest/download/Halo3-x86_64.AppImage"><b>⬇ Download for Linux</b></a>
+  <a href="https://github.com/madebyjordan/halo-3-reloaded/releases/latest/download/Halo3-x86_64.AppImage"><b>⬇ Download for Linux</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/madebyjordan/halo-3/releases/latest">Release notes</a>
+  <a href="https://github.com/madebyjordan/halo-3-reloaded/releases/latest">Release notes</a>
 </p>
 
 > You need your own copy of Halo 3 for Xbox 360 (as a disc image). No game files are included here.
@@ -28,7 +28,7 @@ News, the leaderboard and service records are on **[halo3online.net](https://hal
 
 ### Install on Windows
 
-1. **[Download the game](https://github.com/madebyjordan/halo-3/releases/latest/download/Halo3-Windows-Portable.zip)** (`Halo3-Windows-Portable.zip`).
+1. **[Download the game](https://github.com/madebyjordan/halo-3-reloaded/releases/latest/download/Halo3-Windows-Portable.zip)** (`Halo3-Windows-Portable.zip`).
 2. **Unzip it** somewhere you'll find it again, for example `Documents\Halo 3`.
 3. **Open `Halo3.exe`.**
    If Windows shows a blue "Windows protected your PC" box, click **More info → Run anyway**. This appears because the game isn't signed by a paid certificate.
@@ -39,15 +39,15 @@ News, the leaderboard and service records are on **[halo3online.net](https://hal
 
 When a new version is out, an **Update available** button appears under the version number. Click it and the game downloads the update and restarts itself; **What's new** shows what changed. With "Skip this screen" on, updates install themselves when you start the game.
 
-Prefer a normal installer with a Start menu shortcut? Download **[Halo3-Setup.exe](https://github.com/madebyjordan/halo-3/releases/latest/download/Halo3-Setup.exe)** instead and run it.
+Prefer a normal installer with a Start menu shortcut? Download **[Halo3-Setup.exe](https://github.com/madebyjordan/halo-3-reloaded/releases/latest/download/Halo3-Setup.exe)** instead and run it.
 
 ### Install on Linux
 
-1. **[Download the AppImage](https://github.com/madebyjordan/halo-3/releases/latest/download/Halo3-x86_64.AppImage)** (`Halo3-x86_64.AppImage`).
+1. **[Download the AppImage](https://github.com/madebyjordan/halo-3-reloaded/releases/latest/download/Halo3-x86_64.AppImage)** (`Halo3-x86_64.AppImage`).
 2. Make it runnable: right-click it → **Properties → Allow executing as program**, or run `chmod +x Halo3-x86_64.AppImage`.
 3. Open it and choose your Halo 3 `.iso`, the same as on Windows.
 
-The AppImage updates itself too. A Flatpak and a plain `.tar.gz` are also on the [release page](https://github.com/madebyjordan/halo-3/releases/latest). Linux needs glibc 2.31 or newer (Ubuntu 20.04, Debian 11, Fedora 32 or later).
+The AppImage updates itself too. A Flatpak and a plain `.tar.gz` are also on the [release page](https://github.com/madebyjordan/halo-3-reloaded/releases/latest). Linux needs glibc 2.31 or newer (Ubuntu 20.04, Debian 11, Fedora 32 or later).
 
 ### Play online
 
@@ -71,7 +71,7 @@ You can invite friends into your party too. You don't need to set up your router
 | It says the disc is bad or not found | Make sure it's a full Halo 3 `.iso` copied from your own disc, not a partial download. |
 | Matchmaking doesn't find a game | Try a busier playlist, or invite a friend. Some playlists need the ODST extra maps. |
 | Where are my saves? | Zip download: in the `data` folder next to `Halo3.exe`. Installer: `%LOCALAPPDATA%\halo3`. Linux: `~/.local/share/halo3`. |
-| How do I uninstall? | Zip download: delete the folder (this deletes your saves too). Installer: Windows Settings → Apps → "Halo 3 (Native PC Port)". |
+| How do I uninstall? | Zip download: delete the folder (this deletes your saves too). Installer: Windows Settings → Apps → "Halo 3 Reloaded". |
 
 **Can I play with people on Xbox 360?** No. Halo 3 Online is only for PC players.
 
