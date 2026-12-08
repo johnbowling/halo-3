@@ -84,14 +84,12 @@ static void sort_windows(unsigned char *base, size_t count, size_t width, port_m
 
         size_t left = 0;
         size_t right = last;
-        size_t right_before_scan;
         for (;;) {
             do {
                 if (++left == pivot)
                     ++left;
             } while (left < count && compare(base + left * width, base + pivot * width) <= 0);
 
-            right_before_scan = right;
             do {
                 --right;
             } while (right > pivot && compare(base + right * width, base + pivot * width) > 0);
@@ -104,7 +102,7 @@ static void sort_windows(unsigned char *base, size_t count, size_t width, port_m
         }
 
         // Skip the run that compares equal to the pivot, including the pivot itself.
-        size_t lower_last = right_before_scan;
+        size_t lower_last = right + 1;
         if (lower_last > pivot) {
             do {
                 --lower_last;
