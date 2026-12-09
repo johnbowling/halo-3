@@ -636,7 +636,7 @@ int main(int argc, char **argv)
         setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1", 0);
         NSString *bin_dir = NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent;
         NSString *game = [bin_dir stringByAppendingPathComponent:@"halo3-game"];
-        NSString *log_path = [data stringByAppendingPathComponent:@"game.log"];
+        NSString *log_path = [data stringByAppendingPathComponent:@"halo3.log"];
         int log = open(log_path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
         if (log < 0 || dup2(log, STDOUT_FILENO) < 0 || dup2(log, STDERR_FILENO) < 0) {
             int error_number = errno;

@@ -53,7 +53,7 @@ Your saves remain in Application Support. Set `HALO3_NO_UPDATE=1` to skip the au
 On first launch, choose your retail Halo 3 ISO or extracted disc folder in **Game Setup**. You can also select
 ODST Disc 2 here. Click **Set Up and Play** to prepare the game data and shaders under
 `~/Library/Application Support/Halo 3 macOS`. Later launches go straight to the game using the saved disc.
-The app writes stdout and stderr to `game.log` in that data folder. Each game launch replaces the previous log.
+The app writes stdout and stderr to `halo3.log` in that data folder. Each game launch replaces the previous log.
 To change discs, add maps, or check for updates, choose **Halo 3 → Game Setup** in the menu bar or hold Option
 while launching the app.
 
